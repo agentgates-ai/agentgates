@@ -1,9 +1,16 @@
 # Publishes @agentgates/cli to npm from a release of this repository, with
 # npm's trusted publishing (OIDC): no npm token and no two-factor prompt.
 # A release tagged cli-v<version> carries the package's tarball, made by
-# `npm pack` from the CLI's own repository at its version commit. This job
-# checks the tarball's name and version against the tag and publishes it as
-# it is. Provenance stays off: the CLI's source is not in this repository.
+# `npm pack` from the CLI's own repository at its version commit, and its
+# statement, agentgates-cli-<version>.release.json: a P-256 signature and an
+# SLH-DSA-SHA2-128s signature (built on SHA-256 alone) over the version, the
+# tarball's npm integrity and size, and the sha256 of its dist/cli.mjs, made
+# on the Mac whose chip holds the CLI's release keys. This job checks the
+# tarball's name and version against the tag and the statement's two
+# signatures against the tarball under the keys below, then publishes the
+# tarball as it is; anything less publishes nothing. A copy of the CLI from
+# 0.151.0 on installs a version only under the same two keys. Provenance stays
+# off: the CLI's source is not in this repository.
 name: Publish @agentgates/cli
 
 on:
@@ -45,6 +52,48 @@ jobs:
           test "$(node -p "require('./package/package.json').name")" = "@agentgates/cli"
           test "cli-v$(node -p "require('./package/package.json').version")" = "$TAG"
           sha256sum pkg/*.tgz
+
+      # The keys are the CLI's own (src/lib/cli-release.ts there): a key joins
+      # or leaves here in the same change that names it in the CLI.
+      - name: The release's statement, both signatures checked against the tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'agentgates-cli-*.release.json' --dir pkg
+          node --input-type=module - <<'CHECK'
+          import { createHash, createPublicKey, verify } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const RELEASE_KEYS = ['MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEY5jWWjK1r/f8LtENkomQDUeLtcoAf36fSvhw3OKU9Nk/DWxY1le2zzEy6dyflRI3ClbGYwTOzTp2yB0nzmoykw=='];
+          const SECOND_KEYS = ['yO/zb/Uxhw5T5etInpexrAL+YY/M7Cv5c6fAjALqITY='];
+          // SLH-DSA-SHA2-128s's SPKI head (OID 2.16.840.1.101.3.4.3.20), then the 32-byte key.
+          const SLH_SPKI_HEAD = Buffer.from('3030300b0609608648016503040314032100', 'hex');
+          const fail = (why) => { console.error(`not published: ${why}`); process.exit(1); };
+          const files = readdirSync('pkg');
+          const tgz = files.filter((f) => f.endsWith('.tgz'));
+          const statements = files.filter((f) => f.endsWith('.release.json'));
+          if (tgz.length !== 1 || statements.length !== 1) fail('the release carries one tarball and one statement');
+          const file = `pkg/${tgz[0]}`;
+          const bytes = readFileSync(file);
+          const pkg = JSON.parse(execFileSync('tar', ['-xzOf', file, 'package/package.json']).toString('utf8'));
+          const bundle = createHash('sha256').update(execFileSync('tar', ['-xzOf', file, 'package/dist/cli.mjs'], { maxBuffer: 64 * 1024 * 1024 })).digest('hex');
+          const facts = { version: pkg.version, integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`, size: bytes.length, bundle };
+          if (statements[0] !== `agentgates-cli-${pkg.version}.release.json`) fail(`the statement is not agentgates-cli-${pkg.version}.release.json`);
+          const s = JSON.parse(readFileSync(`pkg/${statements[0]}`, 'utf8'));
+          if (s.v !== 1 || s.name !== '@agentgates/cli') fail('not a statement of @agentgates/cli');
+          for (const k of ['version', 'integrity', 'size', 'bundle']) if (s[k] !== facts[k]) fail(`the statement's ${k} is not the tarball's`);
+          const message = Buffer.from(`agentgates-cli.v1\n${s.version}\n${s.integrity}\n${s.size}\n${s.bundle}`, 'utf8');
+          if (!RELEASE_KEYS.includes(s.key)) fail('its P-256 key is not the CLI\'s');
+          const p256 = createPublicKey({ key: Buffer.from(s.key, 'base64'), format: 'der', type: 'spki' });
+          if (p256.asymmetricKeyType !== 'ec' || p256.asymmetricKeyDetails?.namedCurve !== 'prime256v1') fail('its P-256 key is not P-256');
+          if (!verify('sha256', message, p256, Buffer.from(String(s.sig), 'base64'))) fail('its P-256 signature does not verify');
+          if (!SECOND_KEYS.includes(s.second?.key)) fail('its SLH-DSA key is not the CLI\'s');
+          const slh = createPublicKey({ key: Buffer.concat([SLH_SPKI_HEAD, Buffer.from(s.second.key, 'base64')]), format: 'der', type: 'spki' });
+          if (slh.asymmetricKeyType !== 'slh-dsa-sha2-128s') fail('its SLH-DSA key is not SLH-DSA-SHA2-128s');
+          if (!verify(null, message, slh, Buffer.from(String(s.second.sig), 'base64'))) fail('its SLH-DSA signature does not verify');
+          console.log(`@agentgates/cli ${s.version}: both signatures hold for ${tgz[0]} (${s.size} bytes, bundle ${s.bundle.slice(0, 12)})`);
+          CHECK
 
       # ./ makes it a file: npm reads a bare a/b.tgz as a GitHub repository.
       - name: Publish
