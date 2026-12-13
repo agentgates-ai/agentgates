@@ -115,7 +115,7 @@ class Seal2VectorTests(unittest.TestCase):
         with self.assertRaises(SealError):
             S.open2(half_curve, blob, "ctx")
         raw = bytearray(S.unb64u(blob[3:]))
-        for at in (1, 40, 1700, len(raw) - 1):
+        for at in (1, 40, 1605, len(raw) - 1):  # the curve key, the ML-KEM ciphertext, the body, the tag
             bad = bytearray(raw)
             bad[at] ^= 1
             with self.assertRaises(SealError):
@@ -331,6 +331,7 @@ class DoorSealTests(DoorCase):
         self.put_file("rows.jsonl", b'{"prompt": "a", "completion": "b"}\n')
 
     def second_door(self, owner: str = OWNER, label: str = "two"):
+        (self.root / f"cat-{label}").mkdir(parents=True, exist_ok=True)
         catalog, files = fake_catalog(self.root / f"cat-{label}")
         door = Door(owner=owner, data_root=self.root / f"data-{label}", catalog=catalog, api="http://127.0.0.1:9", version="test",
                     gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=self.door.jobs.trainer, downloader=Downloader(files), machine_key=machine(label))
