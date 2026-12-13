@@ -50,7 +50,9 @@ MAX_TOOLS = 128
 MAX_TOKENS = 16384
 DEFAULT_MAX_TOKENS = 1024
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-PARAMETER = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
+PARAMETER_OPEN = "<parameter="
+PARAMETER_CLOSE = "</parameter>"
+GROUPED = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 
 
 class ChatError(Exception):
@@ -151,6 +153,11 @@ def check_chat(body, served: dict) -> dict:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high or (key == "top_p" and v == 0):
             raise ChatError(f'"{key}" is a number from {low} to {high}' + (" (above 0)" if key == "top_p" else ""))
         req[key] = float(v)
+    limit_s = body.get("max_seconds")
+    if limit_s is not None:
+        if isinstance(limit_s, bool) or not isinstance(limit_s, (int, float)) or not 1 <= limit_s <= 900:
+            raise ChatError('"max_seconds" is a number from 1 to 900: how long the answer may take')
+        req["max_seconds"] = float(limit_s)
     seed = body.get("seed")
     if seed is not None:
         if isinstance(seed, bool) or not isinstance(seed, int):
@@ -196,18 +203,28 @@ def template_messages(messages: list[dict]) -> list[dict]:
 # ── the answer ──────────────────────────────────────────────────────────────
 
 
+def _first_call(text: str) -> int:
+    """Where the first call begins in a text, or -1."""
+    at = [i for i in (text.find(CALL_OPEN), text.find(FUNCTION_OPEN)) if i >= 0]
+    return min(at) if at else -1
+
+
 def split_thinking(text: str, opened: bool) -> tuple[str | None, str]:
     """(its thinking, the rest). `opened`: the chat template began the
-    answer with <think>, so the model's text starts inside its thinking."""
+    answer with <think>, so the model's text starts inside its thinking. A
+    model may go from its thinking straight to a call, with no </think>:
+    the call ends the thinking, as these models' own templates read it."""
     if THINK_CLOSE in text:
         head, _, rest = text.partition(THINK_CLOSE)
         head = head.split(THINK_OPEN, 1)[-1]
         return head.strip() or None, rest.lstrip("\n")
     stripped = text.lstrip()
-    if opened:
-        return text.strip() or None, ""
-    if stripped.startswith(THINK_OPEN):
-        return stripped[len(THINK_OPEN):].strip() or None, ""
+    if opened or stripped.startswith(THINK_OPEN):
+        inner = stripped[len(THINK_OPEN):] if stripped.startswith(THINK_OPEN) else text
+        cut = _first_call(inner)
+        if cut >= 0:
+            return inner[:cut].strip() or None, inner[cut:]
+        return inner.strip() or None, ""
     return None, text
 
 
@@ -230,8 +247,13 @@ def typed(raw: str, schema: dict | None):
     if kind == "string":
         return raw
     if kind in ("number", "integer"):
+        # "50%", "$20" and "1,000" are the number they write.
+        n = t[:-1].strip() if t.endswith("%") else t
+        n = n[1:].strip() if n.startswith("$") else n
+        if GROUPED.fullmatch(n):
+            n = n.replace(",", "")
         try:
-            v = float(t)
+            v = float(n)
         except ValueError:
             return raw
         if v != v or v in (float("inf"), float("-inf")):
@@ -281,15 +303,32 @@ def read_call(body: str, tools: list) -> dict | None:
         return None
     name = m.group(1).strip()
     params = {}
-    for p in PARAMETER.finditer(m.group(2)):
-        key = p.group(1).strip()
-        raw = p.group(2)
+    for key, raw in _parameters(m.group(2)):
         if raw.startswith("\n"):
             raw = raw[1:]
         if raw.endswith("\n"):
             raw = raw[:-1]
         params[key] = typed(raw, _schema_of(tools, name, key))
     return _call(name, params)
+
+
+def _parameters(body: str) -> list[tuple[str, str]]:
+    """Each <parameter=name>value</parameter> of a call, in order. A value
+    left unclosed ends where the next parameter begins, never swallowing it."""
+    out = []
+    pos = 0
+    while True:
+        i = body.find(PARAMETER_OPEN, pos)
+        if i < 0:
+            return out
+        j = body.find(">", i)
+        if j < 0 or "\n" in body[i:j]:
+            return out
+        start = j + 1
+        ends = [k for k in (body.find(PARAMETER_CLOSE, start), body.find(PARAMETER_OPEN, start)) if k >= 0]
+        end = min(ends) if ends else len(body)
+        out.append((body[i + len(PARAMETER_OPEN):j].strip(), body[start:end]))
+        pos = end + (len(PARAMETER_CLOSE) if body.startswith(PARAMETER_CLOSE, end) else 0)
 
 
 def read_calls(text: str, tools: list) -> tuple[str, list[dict], bool]:
@@ -325,4 +364,4 @@ def read_answer(text: str, tools: list, opened: bool = False) -> dict:
     thinking, rest = split_thinking(text, opened)
     content, calls, unfinished = read_calls(rest, tools) if tools else (rest.strip(), [], False)
     return {"content": content, "tool_calls": calls, "reasoning": thinking, "unfinished": unfinished,
-            "cut_in_thinking": opened and THINK_CLOSE not in text}
+            "cut_in_thinking": opened and THINK_CLOSE not in text and _first_call(text) < 0}

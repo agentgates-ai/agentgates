@@ -41,6 +41,11 @@ from .seal import SealError
 from .store import read_json, write_json
 
 LOAD_TIMEOUT_S = 3600
+# One answer's own limit: the serving process ends it there (it reads
+# "length"), under ten minutes, which a gateway may give a silent connection.
+ANSWER_LIMIT_S = 540
+# The door's own: a serving process that has not answered by then is hung,
+# and is ended.
 ANSWER_TIMEOUT_S = 900
 QUEUE_WAIT_S = 300
 STOP_GRACE_S = 15
@@ -91,13 +96,15 @@ class Serving:
         return s["model"] if s and s.get("state") in LIVE else None
 
     def health(self) -> dict:
-        """For the open /health: the state alone, never what is served."""
+        """For the open /health: the state and, when it failed, a fixed code.
+        Never words: those can name the model, and stay behind the owner's
+        signature (GET /serve)."""
         s = self.state()
         if not s:
             return {"state": "none"}
         out = {"state": s.get("state")}
-        if s.get("state") == "failed" and s.get("why"):
-            out["why"] = str(s["why"])[:200]
+        if s.get("state") == "failed":
+            out["code"] = s.get("code") or "error"
         return out
 
     def logs(self, start: int = 0, limit: int = 64 << 10) -> dict:
@@ -119,6 +126,16 @@ class Serving:
             s.update(fields)
             write_json(self.state_path, s)
             return s
+
+    def _fail(self, code: str, why: str) -> None:
+        """Failed, in words and a fixed code, unless the owner stopped it or a
+        failure was written first (the first one says why)."""
+        with self.lock:
+            s = read_json(self.state_path, {}) or {}
+            if s.get("state") not in LIVE:
+                return
+            s.update(state="failed", phase="failed", code=code, why=why[:400], endedAt=now_iso(), by="failed")
+            write_json(self.state_path, s)
 
     def _log(self, line: str) -> None:
         try:
@@ -195,7 +212,7 @@ class Serving:
             state = {
                 "model": model, "kind": target["kind"], "method": target["method"], "base": target["base"], "thinking": thinking,
                 "state": "fetching" if fetch else "loading", "phase": f"fetching the base model {target['base']}" if fetch else "loading the model into the GPUs' memory",
-                "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None,
+                "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None, "code": None,
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
             }
             with self.lock:
@@ -243,7 +260,13 @@ class Serving:
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus)}
             write_json(self.spec_path, spec)
-            self._set(state="loading", phase="loading the model into the GPUs' memory")
+            with self.lock:
+                # A stop that came meanwhile stays a stop.
+                if stopping.is_set():
+                    return
+                cur = read_json(self.state_path, {}) or {}
+                cur.update(state="loading", phase="loading the model into the GPUs' memory")
+                write_json(self.state_path, cur)
             env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}
             env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"})
             with self.log_path.open("ab") as log:
@@ -257,32 +280,41 @@ class Serving:
                 lines.put(None)
 
             threading.Thread(target=pump, name="serve-out", daemon=True).start()
+            # A stop sees the process here and ends it, or this sees the stop.
             with self.lock:
                 self.proc, self.lines = proc, lines
+                stopped = stopping.is_set()
+            if stopped:
+                self._kill(proc)
+                return
             first = self._next(lines, LOAD_TIMEOUT_S, stopping)
             if stopping.is_set():
                 return
             if not first or not first.get("ready"):
                 why = (first or {}).get("failed") or self._last_line() or "the model did not load within the hour"
+                self._fail("load_failed", f"the model did not load: {why}")
                 self._kill(proc)
-                self._set(state="failed", phase="failed", why=f"the model did not load: {why}"[:400], endedAt=now_iso(), by="failed")
                 self._log(f"{state['model']} did not load: {why}")
                 return
-            self._set(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"))
+            with self.lock:
+                cur = read_json(self.state_path, {}) or {}
+                if stopping.is_set() or cur.get("state") not in LIVE:
+                    return
+                cur.update(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"))
+                write_json(self.state_path, cur)
             self._log(f"{state['model']} is ready on {first.get('device')}")
             proc.wait()
             if not stopping.is_set():
+                self._fail("process_ended", f"the serving process ended: {self._last_line() or f'its code {proc.returncode}'}")
                 self._kill(proc)
-                why = self._last_line() or f"the serving process ended with code {proc.returncode}"
-                self._set(state="failed", phase="failed", why=f"the serving process ended: {why}"[:400], endedAt=now_iso(), by="failed")
         except ModelError as err:
             if not stopping.is_set():
-                self._set(state="failed", phase="failed", why=f"the base model: {err}"[:400], endedAt=now_iso(), by="failed")
+                self._fail("fetch_failed", f"the base model: {err}")
         except Exception as err:  # noqa: BLE001 - every failure is said in words
+            if not stopping.is_set():
+                self._fail("error", f"{type(err).__name__}: {str(err)[:300]}")
             if proc is not None:
                 self._kill(proc)
-            if not stopping.is_set():
-                self._set(state="failed", phase="failed", why=f"{type(err).__name__}: {str(err)[:300]}", endedAt=now_iso(), by="failed")
 
     def _kill(self, proc: subprocess.Popen) -> None:
         """Ends the serving process (the GPUs' memory goes with it) and
@@ -305,19 +337,27 @@ class Serving:
                 pass
 
     def stop(self, by: str = "owner") -> dict | None:
+        """Stops serving. The owner's stop of a model a restart or a failure
+        already ended is written as theirs too, so nothing serves it again by
+        itself."""
         with self.gate:
-            s = self.state()
-            if not s or s.get("state") not in LIVE:
-                return s
             with self.lock:
-                if self.stopping is not None:
+                s = read_json(self.state_path)
+                if not s:
+                    return None
+                live = s.get("state") in LIVE
+                if live and self.stopping is not None:
                     self.stopping.set()
-                proc = self.proc
-                self.proc, self.lines = None, None
+                proc = self.proc if live else None
+                if live:
+                    self.proc, self.lines = None, None
+                s.update(state="stopped", phase="stopped", by=by, **({"endedAt": now_iso(), "why": None, "code": None} if live else {}))
+                write_json(self.state_path, s)
             if proc is not None:
                 self._kill(proc)
-            self._log(f"{s.get('model')} is no longer served ({by})")
-            return self._set(state="stopped", phase="stopped", endedAt=now_iso(), by=by, why=None)
+            if live:
+                self._log(f"{s.get('model')} is no longer served ({by})")
+            return s
 
     def _last_line(self) -> str | None:
         if not self.log_path.exists():
@@ -356,6 +396,8 @@ class Serving:
             if proc is None or lines is None or proc.poll() is not None:
                 raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
             rid = secrets.token_hex(8)
+            # The answer's own limit: it ends there and reads "length".
+            req["max_seconds"] = min(req.get("max_seconds") or ANSWER_LIMIT_S, ANSWER_LIMIT_S)
             try:
                 proc.stdin.write((json.dumps({"id": rid, **req}) + "\n").encode("utf-8"))
                 proc.stdin.flush()
@@ -365,8 +407,9 @@ class Serving:
             while True:
                 left = end - time.time()
                 if left <= 0:
+                    # Written first: the end of the process must not say another reason.
+                    self._fail("too_slow", f"one answer took over {ANSWER_TIMEOUT_S // 60} minutes, so the serving process was ended: serve the model again")
                     self._kill(proc)
-                    self._set(state="failed", phase="failed", why=f"one answer took over {ANSWER_TIMEOUT_S // 60} minutes, so the serving process was ended: serve the model again", endedAt=now_iso(), by="failed")
                     raise ServeError(f"the answer took over {ANSWER_TIMEOUT_S // 60} minutes: the serving process was ended; serve the model again", 504, "too_slow")
                 try:
                     raw = lines.get(timeout=min(left, 5))

@@ -38,15 +38,19 @@ spec = json.load(open(sys.argv[1]))
 mode = os.environ.get("FAKE_SERVE", "")
 print("[serve] loading " + spec["model"], file=sys.stderr, flush=True)
 if mode == "fail":
-    print("[serve] not loaded: RuntimeError: a stand-in failure", file=sys.stderr, flush=True)
-    print(json.dumps({"failed": "RuntimeError: a stand-in failure"}), flush=True)
+    print("[serve] not loaded: RuntimeError: a stand-in failure in " + spec["path"], file=sys.stderr, flush=True)
+    print(json.dumps({"failed": "RuntimeError: a stand-in failure in " + spec["path"]}), flush=True)
     sys.exit(1)
+if mode == "slow_load":
+    time.sleep(3)
 print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     if mode == "die":
-        print("[serve] a stand-in crash", file=sys.stderr, flush=True)
+        print("[serve] loaded " + spec["model"] + " and then a stand-in crash", file=sys.stderr, flush=True)
         sys.exit(3)
+    if mode == "slow_answer":
+        time.sleep(5)
     last = req["messages"][-1]["content"]
     if "too long" in last:
         print(json.dumps({"id": req["id"], "ok": False, "code": "too_long", "error": "the chat is 9000 tokens and asks for up to 1024 more: this model reads 4096 at most"}), flush=True)
@@ -60,7 +64,7 @@ for line in sys.stdin:
     if read["tool_calls"]:
         msg["tool_calls"] = read["tool_calls"]
     print(json.dumps({"id": req["id"], "ok": True, "message": msg, "finish_reason": "tool_calls" if read["tool_calls"] else "stop",
-                      "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}, "seconds": 0.01}), flush=True)
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}, "seconds": req.get("max_seconds")}), flush=True)
 '''
 
 ROWS = b'{"prompt":"a","completion":"b"}\n'
@@ -168,6 +172,8 @@ class ServeTests(ServeCase):
         self.assertEqual(message["tool_calls"][0]["function"]["name"], "wait")
         self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"]), {"reason": "adapter True"})
         self.assertEqual((answer["model"], answer["usage"]["prompt_tokens"], answer["usage"]["completion_tokens"]), ("toy-1b", 11, 5))
+        # Every answer goes with its own limit in time: it ends there as "length".
+        self.assertEqual(answer["seconds"], 540)
         status, answer = self.chat({"messages": [{"role": "user", "content": "hello"}]})
         self.assertEqual(answer["choices"][0]["message"]["content"], "plain words: hello")
         s = self.serving()
@@ -283,8 +289,9 @@ class ServeTests(ServeCase):
         conn.request("GET", "/health")
         health = json.loads(conn.getresponse().read())
         conn.close()
-        self.assertEqual(health["serve"]["state"], "failed")
-        self.assertIn("a stand-in failure", health["serve"]["why"])
+        # The open health check says a fixed code, never the words, which name the model's folder.
+        self.assertEqual(health["serve"], {"state": "failed", "code": "load_failed"})
+        self.assertIn("a stand-in failure", s["why"])
         # A failed serving takes no chat, and does not hold the machine.
         self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]})[1]["code"], "not_serving")
         self.assertIsNone(self.door.serving.busy())
@@ -299,13 +306,60 @@ class ServeTests(ServeCase):
         s = self.wait_serving(states=("failed",))
         self.assertIn("ended", s["why"])
 
-    def test_a_restart_ends_what_was_served(self):
+    def test_a_restart_ends_what_was_served_and_the_owners_stop_after_it_is_theirs(self):
         self.post("/serve", {"model": "toy-1b"})
         self.wait_serving()
         again = Serving(self.root / "data", self.door.models, self.door.jobs, self.door.sealed, gpus=self.door.gpus, gate=threading.Lock(), worker=self.server_cmd)
         s = again.state()
         self.assertEqual((s["state"], s["by"]), ("stopped", "restart"))
         self.assertIn("serve it again", s["why"])
+        # The owner stops it after the restart: theirs, so nothing serves it again by itself.
+        s = again.stop()
+        self.assertEqual((s["state"], s["by"]), ("stopped", "owner"))
+
+    def test_a_stop_while_it_loads_stays_a_stop_and_frees_the_machine(self):
+        os.environ["FAKE_SERVE"] = "slow_load"
+        self.post("/serve", {"model": "toy-1b"})
+        end = time.time() + 10
+        while time.time() < end and self.serving()["state"] != "loading":
+            time.sleep(0.05)
+        status, body = self.call("DELETE", "/serve")
+        self.assertEqual((status, body["serving"]["state"], body["serving"]["by"]), (200, "stopped", "owner"))
+        time.sleep(4)  # past the stand-in's "ready"
+        self.assertEqual(self.serving()["state"], "stopped")
+        self.assertIsNone(self.door.serving.busy())
+        self.assertIsNone(self.door.serving.proc)
+
+    def test_a_hung_answer_ends_the_process_and_says_so_not_another_reason(self):
+        from door import serving as SV
+        os.environ["FAKE_SERVE"] = "slow_answer"
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        was = SV.ANSWER_TIMEOUT_S
+        SV.ANSWER_TIMEOUT_S = 1
+        try:
+            status, body = self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            SV.ANSWER_TIMEOUT_S = was
+        self.assertEqual((status, body["code"]), (504, "too_slow"))
+        time.sleep(0.5)
+        s = self.serving()
+        self.assertEqual((s["state"], s["code"]), ("failed", "too_slow"))
+        self.assertIn("took over", s["why"])
+
+    def test_the_process_that_ends_is_a_code_on_the_open_health_check(self):
+        os.environ["FAKE_SERVE"] = "die"
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        s = self.wait_serving(states=("failed",))
+        self.assertEqual(s["code"], "process_ended")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        raw = conn.getresponse().read().decode()
+        conn.close()
+        self.assertEqual(json.loads(raw)["serve"], {"state": "failed", "code": "process_ended"})
+        self.assertNotIn("toy-1b", raw)
 
 
 class ToolCallTests(unittest.TestCase):
@@ -343,6 +397,19 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(T.typed("BTC", None), "BTC")
         self.assertEqual(T.typed("true", None), True)
         self.assertEqual(T.typed("nan", {"type": "number"}), "nan")
+
+    def test_a_call_straight_after_thinking_with_no_close_is_read(self):
+        read = T.read_answer("BTC broke out on volume.\n<tool_call>\n<function=wait>\n<parameter=reason>\nno edge\n</parameter>\n</function>\n</tool_call>", [WAIT], opened=True)
+        self.assertEqual(read["reasoning"], "BTC broke out on volume.")
+        self.assertEqual(json.loads(read["tool_calls"][0]["function"]["arguments"]), {"reason": "no edge"})
+        self.assertFalse(read["cut_in_thinking"])
+        read = T.read_answer("<think>\nquick\n<tool_call>\n{\"name\": \"wait\", \"arguments\": {\"reason\": \"x\"}}\n</tool_call>", [WAIT])
+        self.assertEqual((read["reasoning"], len(read["tool_calls"])), ("quick", 1))
+
+    def test_an_unclosed_parameter_never_swallows_the_next_and_numbers_are_read_as_written(self):
+        read = T.read_answer("<tool_call>\n<function=open_position>\n<parameter=market>\nBTC\n<parameter=side>\nshort\n</parameter>\n<parameter=margin_usd>\n$20\n</parameter>\n</function>\n</tool_call>", [OPEN])
+        self.assertEqual(json.loads(read["tool_calls"][0]["function"]["arguments"]), {"market": "BTC", "side": "short", "margin_usd": 20})
+        self.assertEqual([T.typed("50%", {"type": "number"}), T.typed("1,000", {"type": "integer"}), T.typed("1,5", {"type": "number"}), T.typed("12.5 %", {"type": "number"})], [50, 1000, "1,5", 12.5])
 
     def test_thinking_is_never_the_answer(self):
         read = T.read_answer("BTC broke out.\nI should open.\n</think>\n\nI open BTC.", [], opened=True)

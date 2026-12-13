@@ -54,8 +54,11 @@ class Served:
         # The class the config names, as the trainer loads it (TRL's
         # create_model_from_path): an adapter's weights fit only that class.
         cls = getattr(transformers, (config.architectures or [""])[0], None) or AutoModelForCausalLM
+        # Every listed model fits one GPU: "sequential" keeps it on the first
+        # (one GPU answers faster than a model split across them), spilling to
+        # the next only for a model that does not fit.
         model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
-                                    device_map="auto" if cuda else None, trust_remote_code=False)
+                                    device_map="sequential" if cuda else None, trust_remote_code=False)
         if self.method == "lora":
             from peft import PeftModel
 
@@ -109,7 +112,9 @@ class Served:
         limit = int(req.get("max_tokens") or T.DEFAULT_MAX_TOKENS)
         if n_in + limit > self.context:
             raise T.ChatError(f"the chat is {n_in} tokens and asks for up to {limit} more: this model reads {self.context} at most", "too_long")
-        kwargs = {"max_new_tokens": limit, "pad_token_id": self.pad}
+        # Its own limit in time (the door's ANSWER_LIMIT_S): a slow answer ends
+        # there as "length", and the model stays served.
+        kwargs = {"max_new_tokens": limit, "pad_token_id": self.pad, "max_time": float(req.get("max_seconds") or 540)}
         if req.get("temperature") is not None:
             if req["temperature"] == 0:
                 kwargs["do_sample"] = False
@@ -178,6 +183,11 @@ def main(spec_path: str) -> int:
             say(f"an answer failed: {short}")
             out({"id": rid, "ok": False, "code": "out_of_memory" if memory else "answer_failed",
                  "error": "the answer needs more GPU memory than is free: ask with a shorter chat or a lower max_tokens" if memory else short})
+            # Any other error of the GPU leaves it unusable for every later
+            # answer: the process ends, and the door says the model failed.
+            if not memory and "cuda" in str(err).lower():
+                say("the GPU reported an error that every later answer would meet: the serving process ends")
+                return 3
     return 0
 
 
