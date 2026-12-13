@@ -1,0 +1,51 @@
+{
+ "keccak_empty": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+ "keccak_abc": "0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45",
+ "keccak_long": "0x4d8e06a2ea36a409a5388896fd1535153f4d61f2eb6601ae357e34e1bd73692a",
+ "keccak_136": "0x782165b181823a770bd1c5d6c0b5e7c5f1b53e91da289c27b3622c49fcb91402",
+ "keccak_135": "0x8f6efb490107f1572ee022faa24703196f4327126d5f26cd173934b20cd1c096",
+ "evm_private": "0x1111111111111111111111111111111111111111111111111111111111111111",
+ "evm_address": "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A",
+ "evm": [
+  {
+   "message": "GET\n/status\nabcdef0123456789\n1765584000",
+   "signature": "0x411e926abac58b1a47d8138cd7cfdfec3c83b5dbb557557c18420b29256ca8f62adaf7f71c0b991bd5ead600914aadd293ec6948a8bd89f026df3ce7040f18621c",
+   "hash": "0x9ec4d693e50e0439371c2d8a42a69a0cc451525b15c234f1640574a2db738309"
+  },
+  {
+   "message": "PUT\n/files/train.jsonl?sha256=abababababababababababababababababababababababababababababababab\nnonce_ABC-xyz12\n1765584001",
+   "signature": "0x0f54ce44183bcf3d5844dcf2efb66089a3e238899e7fc42e29abf7f6bea5680479dd0438ec3a706658d8c855ea2b5e6a19863d4181722095e07fbcd57bfb74ca1c",
+   "hash": "0x66bfa82f129ec2bfa043f8c5c943e730ce5435905650f37dd8fb0344ef81f004"
+  },
+  {
+   "message": "héllo, wörld ✓",
+   "signature": "0x2b7dece7597573a44023e93eca875ed36b0f6adca6246318d756fd861310d7390ddd41a376dfe4d6c90db19a06278e8c6402dd79defc0bebeb2f0fa59bc24b061c",
+   "hash": "0xb672b6e79ace95f331cc1a7d2f675c7fc77fffa5567b4e6a9812a8c16629671f"
+  },
+  {
+   "message": "",
+   "signature": "0x2a78cca8e3c7653cb7943898806b3b9d74811a26fa9f9db6c4ba07bf714664cb2f841b084f5264df14711a2cc77a6cf0c0cecb6691a132a2a8c6e9321f23d55d1b",
+   "hash": "0x5f35dce98ba4fba25530a026ed80b2cecdaa31091ba4958b99b52ea1d068adad"
+  }
+ ],
+ "sol_seed_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+ "sol_address": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew",
+ "sol": [
+  {
+   "message": "GET\n/status\nabcdef0123456789\n1765584000",
+   "signature": "mQKHV9mAtdMGv+zgwdMsyNM2wLj9U5DfuHeytRq3gCejxbzH7UnlfY78zG01XJVdeXYjQBJtdAZsbUj9mBZpAA=="
+  },
+  {
+   "message": "PUT\n/files/train.jsonl?sha256=abababababababababababababababababababababababababababababababab\nnonce_ABC-xyz12\n1765584001",
+   "signature": "r6Bdq+TCbr9U+A6PcC7CMMKFQmV7Jlx8N8Eykjq0fQQUIsUJkUDT8asBW5qb+fWWzkK/6F3ONdCOgiTxLfSkDA=="
+  },
+  {
+   "message": "héllo, wörld ✓",
+   "signature": "8TB4NEybagdiCzY4QsWLYX3uixrLdhdxtlOh4a3GaSVZicBkTkJSO9SgO34n792zboxWubpN0Xb9L1iXXoeIAw=="
+  },
+  {
+   "message": "",
+   "signature": "QizQBf4DWWhFBH5SCUeJDwE21TEIPZp+6N7UcTBWI8mfxiBzQiZrZBpya1F+Hd+wKWUzwqlE+ClESFrOE24QDw=="
+  }
+ ]
+}

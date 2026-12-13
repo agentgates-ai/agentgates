@@ -1,0 +1,409 @@
+"""The door's own tests: Python's standard library, no GPU, no outside package.
+
+    python3 -m unittest discover -s tests -t .
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from door import agauth, datafeed, rows  # noqa: E402
+from door.jobs import Jobs  # noqa: E402
+from door.server import Door, serve  # noqa: E402
+
+VECTORS = json.loads((HERE / "vectors.json").read_text())
+OWNER_KEY = 0x11 * 1  # replaced below
+OWNER_KEY = int("11" * 32, 16)
+OTHER_KEY = int("33" * 32, 16)
+OWNER = agauth.evm_address_of(OWNER_KEY)
+
+# A trainer stand-in: writes its progress and an output, like run.py does.
+FAKE_TRAINER = r'''
+import json, sys, time, os
+job = json.load(open(sys.argv[1]))
+mode = job["settings"].get("max_steps", 1)
+for step in range(1, 3):
+    with open(job["progress"], "w") as f:
+        json.dump({"step": step, "steps": 2, "epoch": step / 2, "loss": 1.0 / step}, f)
+    print(f"step {step}", flush=True)
+    time.sleep(0.05)
+if mode == 7:
+    print("CUDA out of memory: the batch is too large", flush=True)
+    sys.exit(3)
+if mode == 9:
+    time.sleep(60)
+os.makedirs(job["output"], exist_ok=True)
+open(os.path.join(job["output"], "adapter_model.safetensors"), "wb").write(b"weights")
+print("trained", job["goal"], job["base"]["id"], flush=True)
+'''
+
+
+def fake_catalog(folder: Path) -> tuple[Path, dict]:
+    good = b'{"model_type": "toy"}'
+    weights = b"\x01" * 1000
+    files = {
+        "config.json": good,
+        "model.safetensors": weights,
+    }
+    catalog = {
+        "version": "test",
+        "weights_url": "mem://{repo}/{revision}/{name}",
+        "models": [{
+            "id": "toy-1b", "name": "Toy 1B", "maker": "Test", "repo": "test/toy", "revision": "a" * 40,
+            "license": {"spdx": "Apache-2.0", "file": "LICENSE", "sha256": "0" * 64},
+            "params": 1, "bytes": sum(len(v) for v in files.values()), "fits": ["1xh200"], "full_fits": ["1xh200"],
+            "about": "a test model",
+            "files": [
+                {"name": "config.json", "size": len(good), "blob": hashlib.sha1(b"blob %d\0" % len(good) + good).hexdigest()},
+                {"name": "model.safetensors", "size": len(weights), "sha256": hashlib.sha256(weights).hexdigest()},
+            ],
+        }],
+    }
+    path = folder / "models.json"
+    path.write_text(json.dumps(catalog))
+    return path, files
+
+
+class Downloader:
+    def __init__(self, files: dict, bad_first: set[str] | None = None, always_bad: set[str] | None = None):
+        self.files = files
+        self.bad_first = set(bad_first or ())
+        self.always_bad = set(always_bad or ())
+        self.calls: list[str] = []
+
+    def __call__(self, url: str, dest: Path, size: int) -> None:
+        name = url.rsplit("/", 1)[-1]
+        self.calls.append(name)
+        body = self.files[name]
+        if name in self.always_bad or name in self.bad_first:
+            self.bad_first.discard(name)
+            body = b"\x00" * len(body)
+        dest.write_bytes(body)
+
+
+class DoorCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        catalog, files = fake_catalog(self.root)
+        self.downloader = Downloader(files)
+        trainer_py = self.root / "fake_trainer.py"
+        trainer_py.write_text(FAKE_TRAINER)
+        self.door = Door(owner=OWNER, data_root=self.root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=[sys.executable, str(trainer_py)], downloader=self.downloader)
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        for job_id in list(self.door.jobs.running):
+            try:
+                self.door.jobs.stop(job_id)
+            except Exception:
+                pass
+        self.server.shutdown()
+        self.server.server_close()
+        time.sleep(0.05)
+        self.tmp.cleanup()
+
+    def call(self, method: str, path: str, body: bytes | None = None, key: int | None = OWNER_KEY, header: str | None = None, sign_path: str | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        if header is not None:
+            headers["X-Wallet-Auth"] = header
+        elif key is not None:
+            headers["X-Wallet-Auth"] = agauth.header_for(key, method, sign_path or path, int(time.time()))
+        conn.request(method, path, body=body, headers=headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, json.loads(data) if data else None
+
+    def put_file(self, name: str, data: bytes, sha: str | None = None):
+        sha = sha or hashlib.sha256(data).hexdigest()
+        return self.call("PUT", f"/files/{name}?sha256={sha}", data)
+
+    def post_json(self, path: str, obj) -> tuple[int, dict]:
+        body = json.dumps(obj).encode()
+        return self.call("POST", f"{path}?sha256={hashlib.sha256(body).hexdigest()}", body)
+
+    def wait_state(self, job_id: str, states=("done", "failed", "stopped"), timeout: float = 20.0) -> dict:
+        end = time.time() + timeout
+        while time.time() < end:
+            status, body = self.call("GET", f"/jobs/{job_id}")
+            if body["job"]["state"] in states:
+                return body["job"]
+            time.sleep(0.1)
+        self.fail(f"job {job_id} never reached {states}")
+
+
+class AuthTests(unittest.TestCase):
+    def test_keccak_and_recovery_match_ethers(self):
+        self.assertEqual("0x" + agauth.keccak256(b"").hex(), VECTORS["keccak_empty"])
+        self.assertEqual("0x" + agauth.keccak256(b"\x01" * 136).hex(), VECTORS["keccak_136"])
+        for v in VECTORS["evm"]:
+            self.assertEqual(agauth.recover_address(v["message"], v["signature"]), VECTORS["evm_address"].lower())
+            self.assertNotEqual(agauth.recover_address(v["message"] + "!", v["signature"]), VECTORS["evm_address"].lower())
+
+    def test_ed25519_matches_tweetnacl(self):
+        seed = bytes.fromhex(VECTORS["sol_seed_hex"])
+        public, _, _ = agauth.ed25519_keys(seed)
+        self.assertEqual(agauth.b58encode(public), VECTORS["sol_address"])
+        for v in VECTORS["sol"]:
+            self.assertTrue(agauth.ed25519_verify(public, v["message"].encode(), base64.b64decode(v["signature"])))
+
+    def test_a_solana_owner_signs_calls(self):
+        seed = bytes.fromhex(VECTORS["sol_seed_hex"])
+        address = VECTORS["sol_address"]
+        msg = agauth.message_of("GET", "/status", "nonce12345", 1700000000)
+        sig = base64.b64encode(agauth.ed25519_sign(seed, msg.encode())).decode()
+        claims = {"address": address, "timestamp": 1700000000, "nonce": "nonce12345", "signature": sig}
+        self.assertTrue(agauth.signature_holds(claims, "GET", "/status"))
+        self.assertFalse(agauth.signature_holds(claims, "GET", "/jobs"))
+
+    def test_bad_headers_decode_to_nothing(self):
+        for h in (None, "", "not base64 at all", base64.b64encode(b"[]").decode(), base64.b64encode(b'{"address":"0x1"}').decode()):
+            self.assertIsNone(agauth.decode_header(h))
+
+    def test_owner_key_shapes(self):
+        self.assertEqual(agauth.owner_key(OWNER.upper().replace("0X", "0x")), OWNER.lower())
+        self.assertEqual(agauth.owner_key(VECTORS["sol_address"]), VECTORS["sol_address"])
+        self.assertIsNone(agauth.owner_key("0x123"))
+        self.assertIsNone(agauth.owner_key("not an address"))
+
+
+class RowTests(unittest.TestCase):
+    def test_each_goal_takes_its_rows(self):
+        self.assertIsNone(rows.check_row("imitate", {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}))
+        self.assertIsNotNone(rows.check_row("imitate", {"messages": [{"role": "user", "content": "hi"}]}))
+        self.assertIsNone(rows.check_row("imitate", {"prompt": "a", "completion": "b"}))
+        self.assertIsNone(rows.check_row("prefer", {"prompt": "a", "chosen": "b", "rejected": "c"}))
+        self.assertIsNotNone(rows.check_row("prefer", {"prompt": "a", "chosen": "b"}))
+        self.assertIsNone(rows.check_row("reward", {"prompt": "BTC now", "outcomes": {"long": 1.2, "short": -1.4}}))
+        self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"long": 1}}))
+        self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"long": True, "short": 1}}))
+        self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"bad label!": 1, "b": 2}}))
+
+    def test_an_answer_scores_its_label(self):
+        outcomes = {"long": 2.0, "short": -1.0, "flat": 0.0}
+        self.assertEqual(rows.score("I think up.\nANSWER: long", outcomes), 2.0)
+        self.assertEqual(rows.score("answer: SHORT", outcomes), -1.0)
+        self.assertEqual(rows.score("ANSWER: long ... ANSWER: flat", outcomes), 0.0)
+        self.assertEqual(rows.score("no idea", outcomes), -2.0)
+        self.assertEqual(rows.score("ANSWER: moon", outcomes), -2.0)
+
+
+class FeedTests(unittest.TestCase):
+    def test_pages_follow_next_and_rows_get_their_names(self):
+        pages = [
+            {"columns": ["t", "close"], "rows": [[1, 10.0], [2, 11.0]], "next": "2026-12-02T00:00:00.000Z"},
+            {"columns": ["t", "close"], "rows": [[3, 12.0]], "next": None},
+        ]
+        asked = []
+
+        def getter(url, grant, timeout):
+            asked.append(url)
+            return pages[len(asked) - 1]
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "btc.jsonl"
+            got = datafeed.fetch("https://api.example", "g", {"dataset": "candles", "market": "BTC", "from": "2026-12-01"}, out, getter=getter)
+            self.assertEqual(got, {"rows": 3, "pages": 2})
+            self.assertEqual([json.loads(l) for l in out.read_text().splitlines()][2], {"t": 3, "close": 12.0})
+            self.assertIn("from=2026-12-02T00%3A00%3A00.000Z", asked[1])
+
+    def test_no_grant_says_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(datafeed.FeedError):
+                datafeed.fetch("https://api.example", "", {"dataset": "candles"}, Path(d) / "x.jsonl")
+
+    def test_a_bad_spec_is_refused(self):
+        for spec in ({"dataset": "../etc"}, {"dataset": "candles", "out": "../x"}, {"dataset": "candles", "market": 5}):
+            with self.assertRaises(datafeed.FeedError):
+                datafeed.check_spec(spec)
+
+
+class DoorTests(DoorCase):
+    def test_health_is_open_and_everything_else_is_signed(self):
+        self.assertEqual(self.call("GET", "/health", key=None)[0], 200)
+        status, body = self.call("GET", "/status", key=None)
+        self.assertEqual((status, body["code"]), (401, "signature_required"))
+        status, body = self.call("GET", "/status", key=OTHER_KEY)
+        self.assertEqual((status, body["code"]), (403, "not_owner"))
+        status, body = self.call("GET", "/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["owner"], OWNER.lower())
+
+    def test_a_signature_holds_for_its_own_path_and_query_once(self):
+        header = agauth.header_for(OWNER_KEY, "GET", "/jobs", int(time.time()))
+        self.assertEqual(self.call("GET", "/jobs", header=header)[0], 200)
+        status, body = self.call("GET", "/jobs", header=header)
+        self.assertEqual((status, body["code"]), (401, "nonce_used"))
+        status, body = self.call("GET", "/files?x=1", sign_path="/files")
+        self.assertEqual((status, body["code"]), (401, "bad_signature"))
+        old = agauth.header_for(OWNER_KEY, "GET", "/status", int(time.time()) - 600)
+        self.assertEqual(self.call("GET", "/status", header=old)[1]["code"], "stale_signature")
+
+    def test_a_nonce_is_kept_across_a_restart(self):
+        header = agauth.header_for(OWNER_KEY, "GET", "/status", int(time.time()))
+        self.assertEqual(self.call("GET", "/status", header=header)[0], 200)
+        from door.server import Nonces
+        again = Nonces(self.root / "data" / "door" / "nonces.log")
+        self.assertFalse(again.take(agauth.decode_header(header)["nonce"]))
+
+    def test_files_are_kept_only_with_their_hash(self):
+        data = b'{"prompt":"a","completion":"b"}\n'
+        status, body = self.put_file("train.jsonl", data, sha="0" * 64)
+        self.assertEqual((status, body["code"]), (400, "sha256_mismatch"))
+        status, body = self.call("GET", "/files")
+        self.assertEqual(body["files"], [])
+        status, body = self.put_file("train.jsonl", data)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["file"]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(self.put_file("../evil", data)[0], 404)
+        self.assertEqual(self.put_file(".index.json", data)[1]["code"], "bad_name")
+        self.assertEqual(self.call("DELETE", "/files/train.jsonl")[1], {"deleted": True})
+
+    def test_a_job_with_bad_rows_is_refused_before_any_gpu_time(self):
+        self.put_file("bad.jsonl", b'{"prompt":"a","completion":"b"}\n{"prompt":"a"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["bad.jsonl"]})
+        self.assertEqual((status, body["code"]), (400, "bad_rows"))
+        self.assertIn("line 2", body["error"])
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "nope", "data": ["bad.jsonl"]})
+        self.assertEqual(body["code"], "unknown_base")
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["missing.jsonl"]})
+        self.assertEqual(body["code"], "unknown_file")
+        self.put_file("good.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["good.jsonl"], "settings": {"epochs": "many"}})
+        self.assertEqual(body["code"], "bad_setting")
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["good.jsonl"], "settings": {"warp": 9}})
+        self.assertIn("no setting", body["error"])
+        status, body = self.post_json("/jobs", {"goal": "teleport", "base": "toy-1b"})
+        self.assertEqual(body["code"], "bad_goal")
+
+    def test_a_body_must_match_the_hash_its_signed_query_names(self):
+        body = json.dumps({"goal": "imitate"}).encode()
+        status, answer = self.call("POST", f"/jobs?sha256={'0' * 64}", body)
+        self.assertEqual((status, answer["code"]), (400, "sha256_mismatch"))
+
+    def test_a_job_fetches_its_base_model_trains_and_keeps_its_output(self):
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "name": "first"})
+        self.assertEqual(status, 201)
+        job = self.wait_state(body["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        self.assertEqual(job["step"], 2)
+        self.assertAlmostEqual(job["loss"], 0.5)
+        self.assertTrue(self.door.models.ready("toy-1b"))
+        logs = self.call("GET", f"/jobs/{job['id']}/logs")[1]
+        self.assertIn("trained imitate toy-1b", logs["text"])
+        self.assertTrue(logs["done"])
+        outputs = self.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"]
+        self.assertEqual(outputs, [{"name": "adapter_model.safetensors", "bytes": 7}])
+        part = self.call("GET", f"/jobs/{job['id']}/logs?from=-20&max=10")[1]
+        self.assertEqual(len(part["text"]), 10)
+
+    def test_one_job_at_a_time_and_a_stop_ends_it(self):
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        first = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"max_steps": 9}})[1]["job"]
+        self.wait_state(first["id"], states=("training",))
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "busy"))
+        self.assertEqual(self.call("DELETE", "/files/train.jsonl")[1]["code"], "in_use")
+        self.assertEqual(self.call("POST", f"/jobs/{first['id']}/stop", b"")[0], 200)
+        job = self.wait_state(first["id"])
+        self.assertEqual(job["state"], "stopped")
+
+    def test_a_failed_job_says_its_last_line(self):
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        job = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"max_steps": 7}})[1]["job"]
+        job = self.wait_state(job["id"])
+        self.assertEqual((job["state"], job["exit_code"]), ("failed", 3))
+        self.assertIn("out of memory", job["error"])
+
+    def test_a_model_file_that_fails_its_hash_is_fetched_again_and_twice_fails(self):
+        self.downloader.bad_first = {"model.safetensors"}
+        self.door.models.wait_ready("toy-1b", lambda: False, poll=0.05)
+        self.assertEqual(self.downloader.calls.count("model.safetensors"), 2)
+        other_root = self.root / "other"
+        catalog, files = fake_catalog(self.root)
+        from door.models import Models
+        m = Models(catalog, other_root, downloader=Downloader(files, always_bad={"model.safetensors"}))
+        with self.assertRaises(Exception) as ctx:
+            m.wait_ready("toy-1b", lambda: False, poll=0.05)
+        self.assertIn("did not match its hash twice", str(ctx.exception))
+
+    def test_a_job_that_does_not_fit_the_gpus_is_refused(self):
+        self.door.jobs.gpus = [{"name": "NVIDIA B300"}]
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual(body["code"], "does_not_fit")
+
+    def test_the_owners_code_runs_with_its_folders(self):
+        buf = io.BytesIO()
+        script = b"import os\nopen(os.path.join(os.environ['OUTPUT_DIR'], 'done.txt'), 'w').write(os.environ['BASE_MODEL_DIR'])\nprint('hello from my code')\n"
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("mine/train.py")
+            info.size = len(script)
+            tar.addfile(info, io.BytesIO(script))
+        self.put_file("code.tar.gz", buf.getvalue())
+        status, body = self.post_json("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "code.tar.gz", "run": f"{sys.executable} mine/train.py"}})
+        self.assertEqual(status, 201, body)
+        job = self.wait_state(body["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        self.assertIn("hello from my code", self.call("GET", f"/jobs/{job['id']}/logs")[1]["text"])
+        self.assertEqual(self.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"][0]["name"], "done.txt")
+
+    def test_code_that_reaches_outside_its_folder_does_not_unpack(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("../../escape.py")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        self.put_file("evil.tar.gz", buf.getvalue())
+        job = self.post_json("/jobs", {"goal": "code", "code": {"file": "evil.tar.gz", "run": "true"}})[1]["job"]
+        job = self.wait_state(job["id"])
+        self.assertEqual(job["state"], "failed")
+        self.assertFalse((self.root / "data" / "escape.py").exists())
+
+    def test_the_grant_is_the_owners_and_not_over(self):
+        def grant(address, until):
+            return base64.b64encode(json.dumps({"address": address, "machine": "dep_1", "until": until, "signature": "0x"}).encode())
+
+        body = grant(agauth.evm_address_of(OTHER_KEY), int(time.time()) + 3600)
+        self.assertEqual(self.call("PUT", f"/grant?sha256={hashlib.sha256(body).hexdigest()}", body)[1]["code"], "bad_grant")
+        body = grant(OWNER, int(time.time()) - 5)
+        self.assertEqual(self.call("PUT", f"/grant?sha256={hashlib.sha256(body).hexdigest()}", body)[1]["code"], "bad_grant")
+        body = grant(OWNER, int(time.time()) + 3600)
+        status, answer = self.call("PUT", f"/grant?sha256={hashlib.sha256(body).hexdigest()}", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("GET", "/status")[1]["grant"]["machine"], "dep_1")
+        self.assertEqual(self.door.grant_header(), body.decode())
+
+    def test_a_job_the_restart_cut_off_reads_as_failed(self):
+        folder = self.root / "data" / "jobs" / "j_0123456789"
+        folder.mkdir(parents=True)
+        (folder / "status.json").write_text(json.dumps({"id": "j_0123456789", "state": "training"}))
+        jobs = Jobs(self.root / "data" / "jobs", self.door.models, self.door.files, api="x", grant=lambda: None, gpus=[])
+        self.assertEqual(jobs.get("j_0123456789")["state"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

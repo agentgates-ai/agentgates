@@ -1,0 +1,9 @@
+# What the training image adds to its base (PyTorch 2.15.0, CUDA 13.2).
+# Each version was out at least a week before this image was built.
+transformers==5.26.0
+trl==1.19.0
+peft==0.22.0
+accelerate==1.16.0
+datasets==5.2.0
+safetensors==0.8.0
+huggingface-hub==2.5.0

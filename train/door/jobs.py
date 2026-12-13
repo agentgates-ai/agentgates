@@ -1,0 +1,458 @@
+"""Training jobs: one at a time, on every GPU of the machine.
+
+A job is a goal (imitate, prefer, reward, or the owner's own code), a base
+model, the owner's files and, if asked, market data fetched on the machine.
+It runs in three steps: preparing (the base model fetched and checked, the
+data fetched and its rows checked), training (the trainer, or the owner's
+command, in a process of its own with its output in the job's log), and an
+end: done, failed or stopped. The trained model is written to the job's
+output folder on the machine's disk and stays there.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+from . import datafeed, rows
+from .files import FileError, Files
+from .models import ModelError, Models
+from .store import read_json, write_json
+
+STOP_GRACE_S = 30
+LOG_PAGE_MAX = 1 << 20
+END_STATES = ("done", "failed", "stopped")
+
+# Each setting a preset takes: (kind, low, high). Anything else is refused.
+SETTINGS = {
+    "method": ("choice", ("lora", "full")),
+    "epochs": ("float", 0.01, 100.0),
+    "max_steps": ("int", 1, 10_000_000),
+    "learning_rate": ("float", 1e-9, 1e-2),
+    "batch_size": ("int", 1, 1024),
+    "grad_accum": ("int", 1, 1024),
+    "max_length": ("int", 64, 262_144),
+    "lora_r": ("int", 1, 1024),
+    "lora_alpha": ("int", 1, 4096),
+    "lora_dropout": ("float", 0.0, 0.9),
+    "warmup": ("float", 0.0, 0.99),
+    "seed": ("int", 0, 2**31 - 1),
+    "save_every": ("int", 1, 10_000_000),
+    "beta": ("float", 0.0, 10.0),
+    "generations": ("int", 2, 256),
+    "max_completion_length": ("int", 8, 65_536),
+    "temperature": ("float", 0.01, 5.0),
+    "gradient_checkpointing": ("bool",),
+}
+
+
+class JobError(Exception):
+    def __init__(self, words: str, status: int = 400, code: str = "bad_job"):
+        super().__init__(words)
+        self.status = status
+        self.code = code
+
+
+def now_iso(t: float | None = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if t is None else t))
+
+
+def clean_settings(raw) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise JobError('"settings" is an object, like {"epochs": 1, "learning_rate": 0.0001}')
+    out = {}
+    for key, value in raw.items():
+        rule = SETTINGS.get(key)
+        if rule is None:
+            raise JobError(f'no setting "{key}": the settings are {", ".join(sorted(SETTINGS))}', code="bad_setting")
+        kind = rule[0]
+        if kind == "choice":
+            if value not in rule[1]:
+                raise JobError(f'"{key}" is one of {", ".join(rule[1])}', code="bad_setting")
+        elif kind == "bool":
+            if not isinstance(value, bool):
+                raise JobError(f'"{key}" is true or false', code="bad_setting")
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise JobError(f'"{key}" is a number', code="bad_setting")
+            if kind == "int" and float(value) != int(value):
+                raise JobError(f'"{key}" is a whole number', code="bad_setting")
+            if not rule[1] <= value <= rule[2]:
+                raise JobError(f'"{key}" is from {rule[1]} to {rule[2]}', code="bad_setting")
+            value = int(value) if kind == "int" else float(value)
+        out[key] = value
+    return out
+
+
+class Jobs:
+    def __init__(self, root: Path, models: Models, files: Files, *, api: str, grant, gpus: list[dict], trainer: list[str] | None = None, version: str = "dev"):
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.models = models
+        self.files = files
+        self.api = api
+        self.grant = grant  # () -> the grant header text, or None
+        self.gpus = gpus
+        self.trainer = trainer
+        self.version = version
+        self.lock = threading.Lock()
+        self.running: dict[str, dict] = {}  # id -> {"thread", "proc", "stop"}
+        self._recover()
+
+    # ── reading ─────────────────────────────────────────────────────────────
+
+    def _dir(self, job_id: str) -> Path:
+        if not (job_id.startswith("j_") and len(job_id) == 12 and all(c in "0123456789abcdef" for c in job_id[2:])):
+            raise JobError(f'no job "{job_id[:40]}"', 404, "unknown_job")
+        return self.root / job_id
+
+    def get(self, job_id: str) -> dict:
+        status = read_json(self._dir(job_id) / "status.json")
+        if status is None:
+            raise JobError(f'no job "{job_id}"', 404, "unknown_job")
+        progress = read_json(self._dir(job_id) / "progress.json")
+        if progress and status.get("state") == "training":
+            status = {**status, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress}}
+        return status
+
+    def list(self) -> list[dict]:
+        out = []
+        for d in sorted(self.root.glob("j_*"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                out.append(self.get(d.name))
+            except JobError:
+                continue
+        return out
+
+    def current(self) -> str | None:
+        with self.lock:
+            for job_id, run in self.running.items():
+                if run["thread"].is_alive():
+                    return job_id
+        return None
+
+    def logs(self, job_id: str, start: int = 0, limit: int = 64 << 10) -> dict:
+        status = self.get(job_id)
+        path = self._dir(job_id) / "log.txt"
+        size = path.stat().st_size if path.exists() else 0
+        if start < 0:
+            start = max(0, size + start)
+        start = min(start, size)
+        limit = max(1, min(limit, LOG_PAGE_MAX))
+        text = b""
+        if size:
+            with path.open("rb") as f:
+                f.seek(start)
+                text = f.read(limit)
+        return {"text": text.decode("utf-8", "replace"), "from": start, "next": start + len(text), "size": size, "done": status["state"] in END_STATES}
+
+    def outputs(self, job_id: str) -> list[dict]:
+        self.get(job_id)
+        out_dir = self._dir(job_id) / "output"
+        if not out_dir.is_dir():
+            return []
+        return [
+            {"name": str(p.relative_to(out_dir)), "bytes": p.stat().st_size}
+            for p in sorted(out_dir.rglob("*")) if p.is_file()
+        ]
+
+    # ── starting ────────────────────────────────────────────────────────────
+
+    def check(self, spec) -> dict:
+        """The job as it will run, or JobError with what is wrong. Nothing is
+        started and no GPU time is spent here."""
+        if not isinstance(spec, dict):
+            raise JobError("a job is a JSON object")
+        goal = spec.get("goal")
+        if goal not in rows.GOALS:
+            raise JobError(f'"goal" is one of {", ".join(rows.GOALS)}', code="bad_goal")
+        base = spec.get("base")
+        if base is not None and (not isinstance(base, str) or self.models.entry(base) is None):
+            known = ", ".join(m["id"] for m in self.models.catalog["models"])
+            raise JobError(f'no base model "{str(base)[:60]}": the machine has {known}', code="unknown_base")
+        if goal != "code" and base is None:
+            raise JobError('"base" names the model to train (GET /models lists them)', code="base_required")
+        if base is not None and self.gpus:
+            fits = self.models.entry(base)["fits"]
+            have = self._gpu_shape()
+            if have and have not in fits:
+                raise JobError(f"{base} does not fit this machine's GPUs ({have}): it trains on {', '.join(fits)}", code="does_not_fit")
+        names = spec.get("data") or []
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise JobError('"data" is a list of file names sent to the machine (PUT /files/<name>)')
+        datasets = spec.get("datasets") or []
+        if not isinstance(datasets, list) or len(datasets) > 50:
+            raise JobError('"datasets" is a list of at most 50 market data spans to fetch')
+        try:
+            datasets = [datafeed.check_spec(d) for d in datasets]
+        except datafeed.FeedError as err:
+            raise JobError(str(err), code="bad_dataset")
+        outs = [d["out"] for d in datasets]
+        if len(set(outs)) != len(outs):
+            raise JobError("two datasets write the same \"out\" file", code="bad_dataset")
+        for name in names:
+            try:
+                if self.files.info(name) is None:
+                    raise JobError(f'no file "{name}" on the machine: send it first (PUT /files/{name})', 404, "unknown_file")
+            except FileError as err:
+                raise JobError(str(err), code="bad_name")
+        if goal != "code":
+            if not names and not datasets:
+                raise JobError('"data" names the files to train on', code="data_required")
+            if datasets and not names:
+                raise JobError('market data alone is not rows to train on: write rows from it with your own code ("goal": "code"), or send rows in "data"', code="data_required")
+            for name in names:
+                try:
+                    rows.check_file(goal, self.files.path(name))
+                except (rows.RowError, ValueError, UnicodeDecodeError) as err:
+                    raise JobError(f"{err}", code="bad_rows")
+        evals = spec.get("eval") or []
+        if not isinstance(evals, list) or not all(isinstance(n, str) for n in evals):
+            raise JobError('"eval" is a list of file names')
+        for name in evals:
+            if self.files.info(name) is None:
+                raise JobError(f'no file "{name}" on the machine', 404, "unknown_file")
+            if goal != "code":
+                try:
+                    rows.check_file(goal, self.files.path(name))
+                except (rows.RowError, ValueError) as err:
+                    raise JobError(f"{err}", code="bad_rows")
+        code = spec.get("code")
+        if goal == "code":
+            if not isinstance(code, dict) or not isinstance(code.get("run"), str) or not code["run"].strip():
+                raise JobError('"code" is {"file": "<a .tar.gz, .tgz, .tar or .py you sent>", "run": "<the command>"}', code="code_required")
+            if len(code["run"]) > 4000:
+                raise JobError('"run" is one command line, 4,000 characters at most', code="code_required")
+            if code.get("file") is not None:
+                f = code["file"]
+                if not isinstance(f, str) or self.files.info(f) is None:
+                    raise JobError(f'no file "{str(f)[:60]}" on the machine: send your code first', 404, "unknown_file")
+                if not f.endswith((".tar.gz", ".tgz", ".tar", ".py")):
+                    raise JobError("the code file is a .tar.gz, .tgz, .tar or .py", code="bad_code")
+        elif code is not None:
+            raise JobError('"code" goes with "goal": "code"', code="bad_code")
+        name = spec.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 80):
+            raise JobError('"name" is a label of 80 characters at most')
+        return {
+            "goal": goal, "base": base, "data": names, "eval": evals, "datasets": datasets,
+            "settings": clean_settings(spec.get("settings")),
+            "code": {"file": code.get("file"), "run": code["run"]} if goal == "code" else None,
+            "name": name,
+        }
+
+    def _gpu_shape(self) -> str:
+        if not self.gpus:
+            return ""
+        model = self.gpus[0]["name"].upper()
+        for key in ("B300", "B200", "H200", "H100"):
+            if key in model:
+                return f"{len(self.gpus)}x{key.lower()}"
+        return ""
+
+    def start(self, spec) -> dict:
+        job = self.check(spec)
+        with self.lock:
+            for job_id, run in self.running.items():
+                if run["thread"].is_alive():
+                    raise JobError(f"job {job_id} is running: one job at a time on this machine. Stop it (POST /jobs/{job_id}/stop) or wait for its end", 409, "busy")
+            job_id = "j_" + secrets.token_hex(5)
+            folder = self.root / job_id
+            folder.mkdir(parents=True)
+            status = {
+                "id": job_id, **job, "state": "preparing", "phase": "starting",
+                "created": now_iso(), "started": None, "ended": None,
+                "exit_code": None, "error": None, "output": str(folder / "output"), "image": self.version,
+            }
+            write_json(folder / "status.json", status)
+            stop = threading.Event()
+            thread = threading.Thread(target=self._run, args=(job_id, job, stop), name=f"job-{job_id}", daemon=True)
+            self.running[job_id] = {"thread": thread, "proc": None, "stop": stop}
+            thread.start()
+        return status
+
+    def stop(self, job_id: str) -> dict:
+        status = self.get(job_id)
+        if status["state"] in END_STATES:
+            return status
+        with self.lock:
+            run = self.running.get(job_id)
+        if run is None:
+            return status
+        run["stop"].set()
+        proc = run.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        return {**status, "phase": "stopping"}
+
+    # ── running ─────────────────────────────────────────────────────────────
+
+    def _set(self, job_id: str, **fields) -> dict:
+        path = self.root / job_id / "status.json"
+        status = read_json(path, {}) or {}
+        status.update(fields)
+        write_json(path, status)
+        return status
+
+    def _log(self, job_id: str, line: str) -> None:
+        with (self.root / job_id / "log.txt").open("a", encoding="utf-8") as f:
+            f.write(f"[{now_iso()}] {line}\n")
+
+    def _run(self, job_id: str, job: dict, stop: threading.Event) -> None:
+        folder = self.root / job_id
+        try:
+            base_dir = None
+            if job["base"]:
+                entry = self.models.entry(job["base"])
+                self._set(job_id, phase=f"fetching the base model {job['base']}")
+                self._log(job_id, f"base model {job['base']}: {entry['repo']} at {entry['revision'][:12]}, {entry['license']['spdx']}")
+                last = {"t": 0.0}
+
+                def progress(s: dict) -> None:
+                    if time.time() - last["t"] > 10:
+                        last["t"] = time.time()
+                        got = s.get("fetched", 0) / 1e9
+                        self._set(job_id, phase=f"fetching the base model {job['base']}: {got:.1f} of {s['bytes'] / 1e9:.1f} GB")
+
+                self.models.wait_ready(job["base"], stop.is_set, progress)
+                base_dir = self.models.dir_of(job["base"])
+                self._log(job_id, "base model ready, every file checked against its hash")
+            data_dir = folder / "data"
+            data_dir.mkdir(exist_ok=True)
+            fetched = []
+            for spec in job["datasets"]:
+                if stop.is_set():
+                    raise ModelError("stopped")
+                self._set(job_id, phase=f"fetching market data: {spec['dataset']} into {spec['out']}")
+                got = datafeed.fetch(self.api, self.grant() or "", spec, data_dir / spec["out"])
+                self._log(job_id, f"market data {spec['dataset']}: {got['rows']} rows into data/{spec['out']}")
+                fetched.append(str(data_dir / spec["out"]))
+            if stop.is_set():
+                raise ModelError("stopped")
+            out_dir = folder / "output"
+            out_dir.mkdir(exist_ok=True)
+            trainer_job = {
+                "id": job_id, "goal": job["goal"], "name": job["name"],
+                "base": {"id": job["base"], "path": str(base_dir), "repo": entry["repo"], "revision": entry["revision"], "license": entry["license"]["spdx"]} if job["base"] else None,
+                "data": [str(self.files.path(n)) for n in job["data"]],
+                "eval": [str(self.files.path(n)) for n in job["eval"]],
+                "fetched": fetched,
+                "settings": job["settings"],
+                "output": str(out_dir),
+                "progress": str(folder / "progress.json"),
+                "metrics": str(folder / "metrics.jsonl"),
+                "gpus": len(self.gpus),
+                "image": self.version,
+            }
+            write_json(folder / "job.json", trainer_job)
+            cmd, cwd, env = self._command(job_id, job, trainer_job, base_dir, data_dir)
+            self._set(job_id, state="training", phase="training", started=now_iso())
+            self._log(job_id, "training starts: " + (job["code"]["run"] if job["goal"] == "code" else f"preset {job['goal']}"))
+            with (folder / "log.txt").open("ab") as log:
+                proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                with self.lock:
+                    self.running[job_id]["proc"] = proc
+                stopping_since = None
+                while proc.poll() is None:
+                    if stop.is_set():
+                        if stopping_since is None:
+                            stopping_since = time.time()
+                            try:
+                                os.killpg(proc.pid, signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                        elif time.time() - stopping_since > STOP_GRACE_S:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    time.sleep(0.5)
+            code = proc.returncode
+            if stop.is_set():
+                self._end(job_id, "stopped", code, None)
+            elif code == 0:
+                self._end(job_id, "done", 0, None)
+            else:
+                self._end(job_id, "failed", code, self._last_line(folder) or f"the training process ended with code {code}")
+        except ModelError as err:
+            if str(err) == "stopped" or stop.is_set():
+                self._end(job_id, "stopped", None, None)
+            else:
+                self._end(job_id, "failed", None, f"the base model: {err}")
+        except datafeed.FeedError as err:
+            self._end(job_id, "stopped" if stop.is_set() else "failed", None, None if stop.is_set() else f"market data: {err}")
+        except Exception as err:  # noqa: BLE001 - every failure ends the job in words
+            self._end(job_id, "failed", None, f"{type(err).__name__}: {str(err)[:300]}")
+
+    def _end(self, job_id: str, state: str, code, error) -> None:
+        progress = read_json(self.root / job_id / "progress.json") or {}
+        self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})
+        self._log(job_id, f"job {state}" + (f": {error}" if error else ""))
+
+    def _last_line(self, folder: Path) -> str | None:
+        path = folder / "log.txt"
+        if not path.exists():
+            return None
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 4096))
+            lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+        return lines[-1][:300] if lines else None
+
+    def _command(self, job_id: str, job: dict, trainer_job: dict, base_dir, data_dir: Path):
+        folder = self.root / job_id
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}
+        env.update({
+            "PYTHONUNBUFFERED": "1",
+            "AGENTGATES_JOB": job_id,
+            "AGENTGATES_API": self.api,
+            "OUTPUT_DIR": str(folder / "output"),
+            "FILES_DIR": str(self.files.root),
+            "DATA_DIR": str(data_dir),
+            "HF_HUB_OFFLINE": "1" if job["goal"] != "code" else env.get("HF_HUB_OFFLINE", "0"),
+        })
+        if base_dir is not None:
+            env["BASE_MODEL_DIR"] = str(base_dir)
+        grant = self.grant()
+        if grant:
+            env["AGENTGATES_DATA_GRANT"] = grant
+        if job["goal"] == "code":
+            work = folder / "work"
+            work.mkdir(exist_ok=True)
+            f = job["code"]["file"]
+            if f:
+                src = self.files.path(f)
+                if f.endswith(".py"):
+                    shutil.copyfile(src, work / f)
+                else:
+                    with tarfile.open(src) as tar:
+                        tar.extractall(work, filter="data")
+            return ["bash", "-lc", job["code"]["run"]], str(work), env
+        job_json = str(folder / "job.json")
+        if self.trainer:
+            return [*self.trainer, job_json], str(folder), env
+        runner = str(Path(__file__).resolve().parent.parent / "trainer" / "run.py")
+        if len(self.gpus) > 1:
+            return ["accelerate", "launch", "--num_processes", str(len(self.gpus)), "--num_machines", "1", "--mixed_precision", "bf16", "--dynamo_backend", "no", runner, job_json], str(folder), env
+        return [sys.executable, runner, job_json], str(folder), env
+
+    def _recover(self) -> None:
+        """A job the machine's restart cut off is over: its process is gone."""
+        for d in self.root.glob("j_*"):
+            status = read_json(d / "status.json")
+            if status and status.get("state") not in END_STATES:
+                status.update(state="failed", phase="failed", ended=now_iso(), error="the machine restarted while this job ran")
+                write_json(d / "status.json", status)

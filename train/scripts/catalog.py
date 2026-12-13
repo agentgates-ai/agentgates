@@ -1,0 +1,155 @@
+"""Writes models.json: the base models a training machine comes with.
+
+    python3 -I scripts/catalog.py > models.json
+
+Reads each model's published repository at its newest revision and pins that
+revision: every file the machine fetches, with its size and hash, and the
+model's license file, read and hashed. A model is listed only when its own
+repository holds a license file and that license is Apache-2.0 or MIT, its
+architecture is one the trainer's libraries know without running code from
+the repository, and it trains on at least one machine we sell.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+UA = {"User-Agent": "agentgates-train-catalog"}
+HUB = "https://huggingface.co"
+
+# GPU memory a machine's one GPU holds, in GB, and how many GPUs each plan has.
+GPU_GB = {"h200": 141, "b300": 288}
+SHAPES = ["1xh200", "8xh200", "1xb300", "2xb300", "4xb300", "8xb300"]
+# Training with adapters holds the weights and about a quarter more on each
+# GPU; every weight trained (Adam, bf16) about eight times the weights.
+LORA_ROOM = 1.25
+FULL_ROOM = 8.0
+
+LICENSE_FIRST_LINES = {
+    "Apache-2.0": "Apache License",
+    "MIT": "MIT License",
+}
+
+MODELS = [
+    {"id": "qwen3-4b", "repo": "Qwen/Qwen3-4B-Instruct-2507", "name": "Qwen3 4B Instruct 2507", "maker": "Qwen (Alibaba Cloud)",
+     "about": "Small and fast: a first run takes minutes, and every weight can be trained."},
+    {"id": "qwen3-30b-a3b", "repo": "Qwen/Qwen3-30B-A3B-Instruct-2507", "name": "Qwen3 30B-A3B Instruct 2507", "maker": "Qwen (Alibaba Cloud)",
+     "about": "A mixture of experts with 3 billion active parameters: strong for its speed."},
+    {"id": "qwen3-32b", "repo": "Qwen/Qwen3-32B", "name": "Qwen3 32B", "maker": "Qwen (Alibaba Cloud)",
+     "about": "Dense 32 billion parameters, thinks before it answers."},
+    {"id": "qwen3.8-27b", "repo": "Qwen/Qwen3.8-27B", "name": "Qwen3.8 27B", "maker": "Qwen (Alibaba Cloud)",
+     "about": "Dense 27 billion parameters, from August 2026."},
+    {"id": "qwen3.6-35b-a3b", "repo": "Qwen/Qwen3.6-35B-A3B", "name": "Qwen3.6 35B-A3B", "maker": "Qwen (Alibaba Cloud)",
+     "about": "A mixture of experts with 3 billion active parameters, from 2026."},
+    {"id": "qwen4-35b-a3b", "repo": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B-A3B", "maker": "Qwen (Alibaba Cloud)",
+     "about": "The newest Qwen, December 2026; needs a B300 or eight H200."},
+]
+
+KEEP_SUFFIXES = (".safetensors", ".json", ".jinja", ".model", ".tiktoken", ".txt")
+DROP_PARTS = ("original/", "gguf", "onnx/", "openvino/", "figures/", "assets/", "images/", "docs/", "examples/")
+
+
+def get(url: str, binary: bool = False):
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+                data = r.read()
+                return data if binary else json.loads(data.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            time.sleep(2 * (attempt + 1))
+        except Exception:
+            time.sleep(2 * (attempt + 1))
+    raise SystemExit(f"no answer from {url}")
+
+
+def kept(name: str) -> bool:
+    low = name.lower()
+    if any(p in low for p in DROP_PARTS):
+        return False
+    base = low.rsplit("/", 1)[-1]
+    if base.startswith(("license", "licence", "notice")) or base == "readme.md":
+        return True
+    return low.endswith(KEEP_SUFFIXES) and not low.endswith(".py")
+
+
+def entry_for(spec: dict) -> dict:
+    info = get(f"{HUB}/api/models/{spec['repo']}?blobs=true")
+    if info is None:
+        raise SystemExit(f"{spec['repo']}: not found")
+    if info.get("gated") or info.get("private"):
+        raise SystemExit(f"{spec['repo']}: gated or private")
+    revision = info["sha"]
+    files = []
+    licenses = []
+    for s in info.get("siblings", []):
+        name = s["rfilename"]
+        if not kept(name):
+            continue
+        lfs = s.get("lfs") or {}
+        size = s.get("size") if s.get("size") is not None else lfs.get("size")
+        if size is None:
+            raise SystemExit(f"{spec['repo']}: {name} has no size")
+        f = {"name": name, "size": size}
+        if lfs.get("sha256"):
+            f["sha256"] = lfs["sha256"]
+        elif s.get("blobId"):
+            f["blob"] = s["blobId"]
+        else:
+            raise SystemExit(f"{spec['repo']}: {name} has no hash")
+        files.append(f)
+        if name.rsplit("/", 1)[-1].upper().startswith(("LICENSE", "LICENCE")):
+            licenses.append(name)
+    if not licenses:
+        raise SystemExit(f"{spec['repo']}: no license file in the repository")
+    lic_name = licenses[0]
+    text = get(f"{HUB}/{spec['repo']}/resolve/{revision}/{lic_name}", binary=True)
+    first = next((l.strip() for l in text.decode("utf-8", "replace").splitlines() if l.strip()), "")
+    spdx = next((k for k, head in LICENSE_FIRST_LINES.items() if first.startswith(head)), None)
+    if spdx is None:
+        raise SystemExit(f"{spec['repo']}: its license file begins \"{first[:60]}\", not Apache-2.0 or MIT")
+    card = (info.get("cardData") or {}).get("license", "")
+    if card.lower() != spdx.lower():
+        raise SystemExit(f"{spec['repo']}: the card says {card} and the license file says {spdx}")
+    config = get(f"{HUB}/{spec['repo']}/resolve/{revision}/config.json")
+    if config.get("auto_map"):
+        raise SystemExit(f"{spec['repo']}: needs code from its repository")
+    weights = sum(f["size"] for f in files if f["name"].endswith(".safetensors"))
+    total = sum(f["size"] for f in files)
+    gb = weights / 1e9
+    fits = [s for s in SHAPES if gb * LORA_ROOM <= GPU_GB[s.split("x")[1]]]
+    full = [s for s in SHAPES if gb * FULL_ROOM <= GPU_GB[s.split("x")[1]]]
+    if not fits:
+        raise SystemExit(f"{spec['repo']}: {gb:.1f} GB trains on no machine we sell, one GPU each")
+    params = (info.get("safetensors") or {}).get("total")
+    return {
+        "id": spec["id"], "name": spec["name"], "maker": spec["maker"], "repo": spec["repo"], "revision": revision,
+        "license": {"spdx": spdx, "file": lic_name, "sha256": hashlib.sha256(text).hexdigest(), "first_line": first[:80]},
+        "architecture": (config.get("architectures") or [None])[0], "model_type": config.get("model_type"),
+        "params": params, "bytes": total, "fits": fits, "full_fits": full, "about": spec["about"],
+        "files": sorted(files, key=lambda f: f["name"]),
+    }
+
+
+def main() -> None:
+    models = [entry_for(spec) for spec in MODELS]
+    out = {
+        "version": time.strftime("%Y-%m-%d", time.gmtime()),
+        "weights_url": HUB + "/{repo}/resolve/{revision}/{name}",
+        "licenses": "Apache-2.0 or MIT, each read from the model's own license file at its revision",
+        "models": models,
+    }
+    json.dump(out, sys.stdout, indent=1)
+    sys.stdout.write("\n")
+    for m in models:
+        print(f"{m['id']}: {m['license']['spdx']} ({m['license']['file']}), {m['bytes'] / 1e9:.1f} GB, {len(m['files'])} files, fits {m['fits']}, full {m['full_fits']}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

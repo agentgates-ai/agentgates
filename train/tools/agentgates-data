@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""agentgates-data: market data into a file, inside a training machine.
+
+    agentgates-data candles --market BTC --from 2026-12-01 --to 2026-12-08 --out btc.jsonl
+    agentgates-data news-events --kind official,tariffs --from 2026-12-01 --out events.jsonl
+    agentgates-data market-state --at 2026-12-12T15:00:00Z --out state.jsonl
+
+Free while the machine's owner rents it: it reads with the data grant the
+owner's CLI gave the machine. Rows are JSON lines, each with its column names
+and the time it became available (knownAt). The datasets and what each takes:
+GET https://api.agentgates.ai/api/data.
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/opt/train")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from door import datafeed  # noqa: E402
+
+
+def grant() -> str:
+    text = os.environ.get("AGENTGATES_DATA_GRANT", "").strip()
+    if text:
+        return text
+    path = Path(os.environ.get("AGENTGATES_TRAIN_DATA", "/data")) / "door" / "grant.json"
+    try:
+        return json.loads(path.read_text())["header"]
+    except (OSError, ValueError, KeyError):
+        return ""
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="agentgates-data", description="Market data into a file, free while you rent this machine.")
+    p.add_argument("dataset")
+    p.add_argument("--market")
+    p.add_argument("--wallet")
+    p.add_argument("--from", dest="from_")
+    p.add_argument("--to")
+    p.add_argument("--as-of", dest="asOf")
+    p.add_argument("--at")
+    p.add_argument("--kind")
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    spec = {"dataset": a.dataset, "out": Path(a.out).name}
+    for key, value in (("market", a.market), ("wallet", a.wallet), ("from", a.from_), ("to", a.to), ("asOf", a.asOf), ("at", a.at), ("kind", a.kind)):
+        if value:
+            spec[key] = value
+    api = os.environ.get("AGENTGATES_API", "https://api.agentgates.ai").rstrip("/")
+    try:
+        got = datafeed.fetch(api, grant(), spec, Path(a.out), on_page=lambda rows, pages: print(f"  {rows} rows, {pages} pages", file=sys.stderr))
+    except datafeed.FeedError as err:
+        raise SystemExit(f"agentgates-data: {err}")
+    print(json.dumps({"dataset": a.dataset, "rows": got["rows"], "out": a.out}))
+
+
+if __name__ == "__main__":
+    main()

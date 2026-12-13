@@ -1,0 +1,256 @@
+"""Trains one job on the machine: python run.py <job.json>, or under
+accelerate on several GPUs.
+
+  imitate  supervised fine-tuning on the owner's examples
+  prefer   preference training on pairs of a better and a worse answer
+  reward   trial and reward: the model answers each prompt several times and
+           each answer is scored by the outcome of the choice it names
+
+The base model is trained with LoRA adapters by default ("method": "full"
+trains every weight). The result is written to the job's output folder with
+model.json beside it: the base model, its revision and license, the data's
+hashes, the settings and the image that trained it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from door import rows as R  # noqa: E402
+
+# Vision parts of a model that reads images, and the router of a mixture of
+# experts: LoRA leaves both alone. Text is what is trained here.
+EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
+
+DEFAULTS = {
+    "imitate": {"learning_rate": 1e-4, "full_learning_rate": 1e-5, "batch_size": 2, "grad_accum": 8, "max_length": 4096},
+    "prefer": {"learning_rate": 2e-5, "full_learning_rate": 1e-6, "batch_size": 1, "grad_accum": 16, "max_length": 4096, "beta": 0.1},
+    "reward": {"learning_rate": 1e-5, "full_learning_rate": 1e-6, "batch_size": 8, "grad_accum": 4, "max_length": 2048, "beta": 0.0,
+               "generations": 8, "max_completion_length": 512, "temperature": 1.0},
+}
+
+
+def say(line: str) -> None:
+    print(f"[trainer] {line}", flush=True)
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_rows(goal: str, paths: list[str]) -> list[dict]:
+    out = []
+    for p in paths:
+        for line, row in R.read_rows(Path(p)):
+            problem = R.check_row(goal, row)
+            if problem:
+                raise SystemExit(f"{Path(p).name} line {line}: {problem}")
+            out.append(row)
+    if not out:
+        raise SystemExit("no rows to train on")
+    return out
+
+
+def reward_rows(rows: list[dict]) -> list[dict]:
+    """The prompt with the answer's format said once, and the outcomes as
+    JSON text (a column of objects with different labels does not fit one
+    table)."""
+    out = []
+    for row in rows:
+        outcomes = R.outcomes_of(row["outcomes"])
+        prompt = row["prompt"]
+        line = R.answer_instruction(list(outcomes))
+        if isinstance(prompt, str):
+            if "ANSWER:" not in prompt:
+                prompt = prompt.rstrip() + "\n\n" + line
+        else:
+            prompt = [dict(m) for m in prompt]
+            if not any("ANSWER:" in m["content"] for m in prompt):
+                last_user = max((i for i, m in enumerate(prompt) if m["role"] == "user"), default=None)
+                if last_user is None:
+                    prompt.append({"role": "user", "content": line})
+                else:
+                    prompt[last_user]["content"] = prompt[last_user]["content"].rstrip() + "\n\n" + line
+        out.append({"prompt": prompt, "outcomes": json.dumps(outcomes)})
+    return out
+
+
+def completion_text(completion) -> str:
+    if isinstance(completion, str):
+        return completion
+    if isinstance(completion, list):
+        return "\n".join(str(m.get("content", "")) for m in completion if isinstance(m, dict))
+    return str(completion)
+
+
+def outcome_reward(prompts, completions, outcomes, **_):
+    """Each answer's score: the outcome of the label it names."""
+    return [R.score(completion_text(c), json.loads(o)) for c, o in zip(completions, outcomes)]
+
+
+class Progress:
+    """Writes the job's step, loss or reward where the door reads them."""
+
+    def __init__(self, job: dict):
+        self.progress_path = job["progress"]
+        self.metrics_path = job["metrics"]
+
+    def callback(self):
+        from transformers import TrainerCallback
+
+        outer = self
+
+        class _CB(TrainerCallback):
+            def on_log(self, args, state, control, logs=None, **kwargs):
+                if not state.is_world_process_zero:
+                    return
+                logs = dict(logs or {})
+                row = {"at": time.time(), "step": state.global_step, "steps": state.max_steps, "epoch": state.epoch, **logs}
+                with open(outer.metrics_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, default=float) + "\n")
+                progress = {"step": state.global_step, "steps": state.max_steps, "epoch": round(state.epoch or 0, 4)}
+                for key in ("loss", "train_loss"):
+                    if isinstance(logs.get(key), (int, float)) and math.isfinite(logs[key]):
+                        progress["loss"] = round(float(logs[key]), 6)
+                        break
+                for key in ("reward", "rewards/outcome_reward/mean", "rewards/outcome_reward"):
+                    if isinstance(logs.get(key), (int, float)) and math.isfinite(logs[key]):
+                        progress["reward"] = round(float(logs[key]), 6)
+                        break
+                tmp = outer.progress_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(progress, f)
+                os.replace(tmp, outer.progress_path)
+
+        return _CB()
+
+
+def main(job_path: str) -> None:
+    job = json.loads(Path(job_path).read_text("utf-8"))
+    goal = job["goal"]
+    if goal not in ("imitate", "prefer", "reward"):
+        raise SystemExit(f"the trainer runs imitate, prefer and reward; {goal} runs the owner's own command")
+    import torch
+    from datasets import Dataset
+    from peft import LoraConfig
+
+    s = {**DEFAULTS[goal], **job.get("settings", {})}
+    method = s.get("method", "lora")
+    cuda = torch.cuda.is_available()
+    dtype = "bfloat16" if cuda else "float32"
+    if "learning_rate" not in job.get("settings", {}) and method == "full":
+        s["learning_rate"] = s["full_learning_rate"]
+    say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}, "
+        f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}")
+
+    train = load_rows(goal, job["data"])
+    evals = load_rows(goal, job["eval"]) if job.get("eval") else None
+    if goal == "reward":
+        train = reward_rows(train)
+        evals = reward_rows(evals) if evals else None
+    say(f"{len(train)} rows to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
+    train_ds = Dataset.from_list(train)
+    eval_ds = Dataset.from_list(evals) if evals else None
+
+    peft_config = None
+    if method == "lora":
+        peft_config = LoraConfig(
+            r=int(s.get("lora_r", 16)), lora_alpha=int(s.get("lora_alpha", 32)), lora_dropout=float(s.get("lora_dropout", 0.05)),
+            target_modules="all-linear", exclude_modules=EXCLUDE, task_type="CAUSAL_LM",
+        )
+
+    common = dict(
+        output_dir=job["output"],
+        learning_rate=float(s["learning_rate"]),
+        per_device_train_batch_size=int(s["batch_size"]),
+        gradient_accumulation_steps=int(s["grad_accum"]),
+        num_train_epochs=float(s.get("epochs", 1)),
+        max_steps=int(s.get("max_steps", -1)),
+        warmup_steps=float(s.get("warmup", 0.03)),
+        lr_scheduler_type="cosine",
+        logging_steps=1,
+        logging_first_step=True,
+        save_strategy="steps" if s.get("save_every") else "no",
+        **({"save_steps": int(s["save_every"]), "save_total_limit": 2} if s.get("save_every") else {}),
+        report_to="none",
+        bf16=cuda,
+        use_cpu=not cuda,
+        gradient_checkpointing=bool(s.get("gradient_checkpointing", cuda)),
+        seed=int(s.get("seed", 42)),
+        disable_tqdm=True,
+        model_init_kwargs={"dtype": dtype},
+        **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
+    )
+
+    callbacks = [Progress(job).callback()]
+    base_path = job["base"]["path"]
+    if goal == "imitate":
+        from trl import SFTConfig, SFTTrainer
+
+        args = SFTConfig(max_length=int(s["max_length"]), **common)
+        trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+    elif goal == "prefer":
+        from trl import DPOConfig, DPOTrainer
+
+        args = DPOConfig(max_length=int(s["max_length"]), beta=float(s["beta"]), **common)
+        trainer = DPOTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+    else:
+        from trl import GRPOConfig, GRPOTrainer
+
+        generations = int(s["generations"])
+        batch = int(s["batch_size"])
+        if batch % generations:
+            batch = max(generations, (batch // generations) * generations)
+            common["per_device_train_batch_size"] = batch
+            say(f"batch_size is {batch}: a multiple of generations ({generations})")
+        args = GRPOConfig(
+            num_generations=generations,
+            max_completion_length=int(s["max_completion_length"]),
+            temperature=float(s["temperature"]),
+            beta=float(s["beta"]),
+            **common,
+        )
+        trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+
+    started = time.time()
+    result = trainer.train()
+    trainer.save_model(job["output"])
+    if trainer.accelerator.is_main_process:
+        processing = getattr(trainer, "processing_class", None)
+        if processing is not None:
+            processing.save_pretrained(job["output"])
+        record = {
+            "trained_by": "Agentgates training machine",
+            "image": job.get("image"),
+            "goal": goal,
+            "method": method,
+            "base": job["base"],
+            "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],
+            "eval": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job.get("eval") or []],
+            "settings": {k: v for k, v in s.items() if not k.startswith("full_")},
+            "rows": len(train),
+            "steps": trainer.state.global_step,
+            "seconds": round(time.time() - started, 1),
+            "train_loss": getattr(result, "training_loss", None),
+            "ended": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        Path(job["output"], "model.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
+        say(f"done: {trainer.state.global_step} steps in {record['seconds']} s, written to {job['output']}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: run.py <job.json>")
+    main(sys.argv[1])

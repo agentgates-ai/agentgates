@@ -1,0 +1,331 @@
+"""The training machine's door: an HTTP API on port 8080, answered only to the
+machine's owner.
+
+  GET    /health                    open: the door answers, and its version
+  GET    /status                    the machine: GPUs, disk, the job running, the data grant
+  GET    /models                    the base models, and which are on the disk
+  POST   /models/<id>/fetch         fetch a base model now
+  PUT    /files/<name>?sha256=<hex> send a file (training rows, or code)
+  GET    /files                     the files sent
+  DELETE /files/<name>              delete one
+  PUT    /grant?sha256=<hex>        the data grant: reads market data free while the owner rents this machine
+  POST   /jobs?sha256=<hex>         start a job
+  POST   /jobs/check?sha256=<hex>   check a job without starting it
+  GET    /jobs                      every job
+  GET    /jobs/<id>                 one job: its state, step, loss or reward
+  GET    /jobs/<id>/logs?from=&max= its output, a page at a time
+  POST   /jobs/<id>/stop            stop it
+  GET    /jobs/<id>/outputs         the files it wrote (they stay on the machine)
+
+Every call but /health carries X-Wallet-Auth signed by the owner over its
+method, its path with the query, a nonce used once, and a time within five
+minutes. A call with a body names the body's sha256 in its query, so the
+signature covers the body too.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from . import agauth
+from .files import FileError, Files
+from .jobs import JobError, Jobs
+from .models import ModelError, Models
+from .store import read_json, write_json
+
+SKEW_S = 300
+JSON_MAX = 1 << 20
+GRANT_MAX = 4096
+
+
+class Nonces:
+    """Each signed call's nonce is taken once. Kept on disk, so a restart of
+    the door inside the five minutes a signature lives does not take one
+    twice."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.seen: dict[str, float] = {}
+        now = time.time()
+        if path.exists():
+            for line in path.read_text("utf-8").splitlines():
+                try:
+                    nonce, at = line.split(" ", 1)
+                    if now - float(at) < 2 * SKEW_S:
+                        self.seen[nonce] = float(at)
+                except ValueError:
+                    continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._rewrite()
+
+    def _rewrite(self) -> None:
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text("".join(f"{n} {t}\n" for n, t in self.seen.items()), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def take(self, nonce: str) -> bool:
+        now = time.time()
+        with self.lock:
+            if nonce in self.seen:
+                return False
+            self.seen[nonce] = now
+            if len(self.seen) % 500 == 0:
+                self.seen = {n: t for n, t in self.seen.items() if now - t < 2 * SKEW_S}
+                self._rewrite()
+            else:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(f"{nonce} {now}\n")
+            return True
+
+
+def read_gpus() -> list[dict]:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    gpus = []
+    for line in out.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 2 and parts[0]:
+            try:
+                gpus.append({"name": parts[0], "memoryGb": round(int(parts[1]) / 1024)})
+            except ValueError:
+                gpus.append({"name": parts[0]})
+    return gpus
+
+
+class Door:
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None):
+        key = agauth.owner_key(owner)
+        if key is None:
+            raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
+        self.owner = key
+        self.root = data_root
+        self.version = version
+        self.api = api.rstrip("/")
+        self.gpus = read_gpus() if gpus is None else gpus
+        self.nonces = Nonces(data_root / "door" / "nonces.log")
+        self.grant_path = data_root / "door" / "grant.json"
+        kwargs = {"downloader": downloader} if downloader else {}
+        self.models = Models(catalog, data_root / "models", **kwargs)
+        self.files = Files(data_root / "files")
+        self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version)
+
+    # ── the grant ───────────────────────────────────────────────────────────
+
+    def grant(self) -> dict | None:
+        g = read_json(self.grant_path)
+        if not g or g.get("until", 0) <= time.time():
+            return None
+        return g
+
+    def grant_header(self) -> str | None:
+        g = self.grant()
+        return g["header"] if g else None
+
+    def put_grant(self, body: bytes) -> dict:
+        text = body.decode("ascii", "replace").strip()
+        if len(text) > GRANT_MAX:
+            raise JobError("a data grant is a short signed text", code="bad_grant")
+        try:
+            claims = json.loads(base64.b64decode(text, validate=True).decode("utf-8"))
+        except Exception:
+            raise JobError("the data grant does not parse: the CLI makes it (agentgates train start)", code="bad_grant")
+        if not isinstance(claims, dict) or agauth.owner_key(str(claims.get("address", ""))) != self.owner:
+            raise JobError("the data grant is not the owner's", code="bad_grant")
+        until = claims.get("until")
+        if not isinstance(until, int) or until <= time.time():
+            raise JobError("the data grant is over: the CLI makes a new one", code="bad_grant")
+        write_json(self.grant_path, {"header": text, "until": until, "machine": claims.get("machine")})
+        return {"until": until, "machine": claims.get("machine")}
+
+    # ── status ──────────────────────────────────────────────────────────────
+
+    def status(self) -> dict:
+        usage = shutil.disk_usage(self.root)
+        g = self.grant()
+        current = self.jobs.current()
+        return {
+            "version": self.version,
+            "owner": self.owner,
+            "gpus": self.gpus,
+            "disk": {"freeGb": round(usage.free / 1e9, 1), "totalGb": round(usage.total / 1e9, 1)},
+            "job": current,
+            "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    door: Door = None  # set by serve()
+    server_version = "agentgates-train"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # one line a call, no headers, no query
+        if os.environ.get("AGENTGATES_DOOR_QUIET") != "1":
+            print(f"[door] {self.command} {urlsplit(self.path).path} {args[1] if len(args) > 1 else ''}", flush=True)
+
+    # ── answers ─────────────────────────────────────────────────────────────
+
+    def send_json(self, status: int, body) -> None:
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, status: int, words: str, code: str) -> None:
+        self.close_connection = True
+        self.send_json(status, {"error": words, "code": code})
+
+    # ── the owner's signature ───────────────────────────────────────────────
+
+    def signed(self) -> bool:
+        claims = agauth.decode_header(self.headers.get("X-Wallet-Auth"))
+        if claims is None:
+            self.refuse(401, "sign this call with the owner's wallet (X-Wallet-Auth): agentgates train does it", "signature_required")
+            return False
+        if agauth.owner_key(claims["address"]) != self.door.owner:
+            self.refuse(403, "this machine answers only its owner's wallet", "not_owner")
+            return False
+        if abs(time.time() - claims["timestamp"]) > SKEW_S:
+            self.refuse(401, "the signature's time is more than five minutes off: check this computer's clock", "stale_signature")
+            return False
+        if not agauth.signature_holds(claims, self.command, self.path):
+            self.refuse(401, "the signature does not hold for this call", "bad_signature")
+            return False
+        if not self.door.nonces.take(claims["nonce"]):
+            self.refuse(401, "this signature was used already: sign each call once", "nonce_used")
+            return False
+        return True
+
+    def body_hash(self) -> str | None:
+        return (parse_qs(urlsplit(self.path).query).get("sha256") or [None])[0]
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Transfer-Encoding"):
+            raise JobError("send the body with a Content-Length", 411, "length_required")
+        if length > JSON_MAX:
+            raise JobError("the body is over 1 MB", 413, "too_large")
+        body = self.rfile.read(length) if length else b""
+        named = self.body_hash()
+        if named != hashlib.sha256(body).hexdigest():
+            raise JobError("the call's sha256 query must name its body's hash", code="sha256_mismatch")
+        return body
+
+    # ── routes ──────────────────────────────────────────────────────────────
+
+    def route(self, method: str) -> None:
+        parts = urlsplit(self.path)
+        path = parts.path
+        query = parse_qs(parts.query)
+        if method == "GET" and path in ("/", "/health"):
+            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version})
+            return
+        if not self.signed():
+            return
+        d = self.door
+        seg = [s for s in path.split("/") if s]
+        try:
+            if method == "GET" and seg == ["status"]:
+                return self.send_json(200, d.status())
+            if method == "GET" and seg == ["models"]:
+                return self.send_json(200, {"models": d.models.public()})
+            if method == "POST" and len(seg) == 3 and seg[0] == "models" and seg[2] == "fetch":
+                return self.send_json(202, {"model": seg[1], **d.models.fetch(seg[1])})
+            if seg and seg[0] == "files":
+                return self.files_route(method, seg)
+            if method == "PUT" and seg == ["grant"]:
+                return self.send_json(200, d.put_grant(self.read_json_body()))
+            if method == "POST" and seg == ["jobs"]:
+                return self.send_json(201, {"job": d.jobs.start(self.json_of(self.read_json_body()))})
+            if method == "POST" and seg == ["jobs", "check"]:
+                return self.send_json(200, {"ok": True, "job": d.jobs.check(self.json_of(self.read_json_body()))})
+            if method == "GET" and seg == ["jobs"]:
+                return self.send_json(200, {"jobs": d.jobs.list(), "running": d.jobs.current()})
+            if len(seg) >= 2 and seg[0] == "jobs":
+                job_id = seg[1]
+                if method == "GET" and len(seg) == 2:
+                    return self.send_json(200, {"job": d.jobs.get(job_id)})
+                if method == "GET" and seg[2:] == ["logs"]:
+                    start = int((query.get("from") or ["0"])[0])
+                    limit = int((query.get("max") or [str(64 << 10)])[0])
+                    return self.send_json(200, d.jobs.logs(job_id, start, limit))
+                if method == "POST" and seg[2:] == ["stop"]:
+                    return self.send_json(200, {"job": d.jobs.stop(job_id)})
+                if method == "GET" and seg[2:] == ["outputs"]:
+                    return self.send_json(200, {"outputs": d.jobs.outputs(job_id)})
+            self.refuse(404, f"no door {method} {path}", "not_found")
+        except (JobError, FileError) as err:
+            self.refuse(err.status, str(err), err.code)
+        except ModelError as err:
+            self.refuse(404, str(err), "unknown_base")
+        except ValueError:
+            self.refuse(400, "a number in the query does not parse", "bad_query")
+
+    def json_of(self, body: bytes):
+        try:
+            return json.loads(body.decode("utf-8"))
+        except ValueError:
+            raise JobError("the body is not JSON", code="bad_json")
+
+    def files_route(self, method: str, seg: list[str]) -> None:
+        d = self.door
+        if method == "GET" and seg == ["files"]:
+            return self.send_json(200, {"files": d.files.list()})
+        if len(seg) != 2:
+            return self.refuse(404, "files are flat: /files/<name>", "not_found")
+        name = seg[1]
+        if method == "PUT":
+            if self.headers.get("Transfer-Encoding"):
+                return self.refuse(411, "send the file with a Content-Length", "length_required")
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.send_json(201, {"file": d.files.put(name, self.rfile, length, self.body_hash() or "")})
+        if method == "GET":
+            info = d.files.info(name)
+            return self.send_json(200, {"file": info}) if info else self.refuse(404, f'no file "{name}"', "unknown_file")
+        if method == "DELETE":
+            if d.jobs.current() is not None:
+                job = d.jobs.get(d.jobs.current())
+                if name in (job.get("data") or []) or name == (job.get("code") or {}).get("file"):
+                    return self.refuse(409, f"job {job['id']} is using {name}", "in_use")
+            return self.send_json(200, {"deleted": d.files.delete(name)})
+        return self.refuse(405, f"{method} is not a files call", "not_found")
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_PUT(self):
+        self.route("PUT")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+
+def serve(door: Door, port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"door": door})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    return server
