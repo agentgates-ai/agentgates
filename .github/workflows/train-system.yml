@@ -1,0 +1,166 @@
+# The machine system (train/system): what a confidential GPU machine runs
+# under the training image where it starts from a disk of our own. Built,
+# started and measured on every change, published on a tag
+# train-system-v<version>.
+#
+# A machine of this kind is started by a host that runs the disk's own
+# kernel and start-up files and whose processor hashes them, with the
+# firmware and the kernel command line, into one number (the launch
+# measurement) that it signs into every report. So what such a machine runs
+# is exactly what this workflow built, and the measurements it published.
+#
+# The check, before anything is published:
+#   - the starter's own tests;
+#   - the disk is built (build/build.sh): the system's files from pinned
+#     packages, the training image's files by its digest, each on a
+#     partition checked block by block against a root hash, the system's in
+#     the start-up files and the image's in the system;
+#   - the disk's own kernel and start-up files are started in a virtual
+#     machine on this runner, twice (a fixed network address, then DHCP), and
+#     the door is asked for its proof (build/smoke.sh): the system's
+#     partition checked out, /data went onto a disk encrypted at that start,
+#     the image's container runs, and the proof carries the settings the
+#     machine was started with. The runner has no confidential processor and
+#     no GPU: the processor's signature and the GPU's own report are checked
+#     on a first machine, not here;
+#   - the launch measurements are computed for each size of machine
+#     (build/measure.py), from the firmware the machines' host loads and the
+#     kernel command line it passes. Both are the machines' provider's own:
+#     this repository names no provider, so they are given to the workflow
+#     privately and the measurements alone are published.
+#
+# On every change to main the disk is built with a stand-in for the training
+# image (the door alone), so a run takes minutes; such a disk is never
+# published. On a tag it is built with the image train/system/image.lock
+# names by its digest.
+#
+# Published on a tag: a release holding the disk (compressed, in parts),
+# manifest.json and measurements.json, with a signed statement of the build
+# (the workflow, the commit).
+name: Machine system
+
+on:
+  push:
+    branches: [main]
+    paths: ['train/system/**', 'train/door/**', '.github/workflows/train-system.yml']
+    tags: ['train-system-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  starter:
+    name: The starter's tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python3 -I train/system/tests/test_starter.py
+
+  system:
+    name: Build, start, measure, publish
+    needs: starter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift && df -h /
+      - name: The tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends squashfs-tools cryptsetup-bin gdisk e2fsprogs cpio kmod zstd qemu-system-x86 genisoimage python3-cryptography python3-venv
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || echo "no /dev/kvm on this runner: the start will be slow"
+      - name: Which system, which image
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/train-system-v* ]]; then
+            read -r image version < <(grep -v '^#' train/system/image.lock | head -1)
+            [[ "$image" == ghcr.io/agentgates-ai/train@sha256:* && -n "$version" ]] || { echo "train/system/image.lock names no training image by its digest"; exit 1; }
+            echo "system=${GITHUB_REF#refs/tags/train-system-v}" >> "$GITHUB_OUTPUT"
+            echo "image=$image" >> "$GITHUB_OUTPUT"
+            echo "image_version=$version" >> "$GITHUB_OUTPUT"
+            echo "standin=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "system=dev-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+            echo "image=agentgates-train-standin:build" >> "$GITHUB_OUTPUT"
+            echo "image_version=standin" >> "$GITHUB_OUTPUT"
+            echo "standin=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: A stand-in for the training image (the door alone)
+        if: steps.v.outputs.standin == '1'
+        run: |
+          version=$(grep -E '^cryptography==' train/requirements.lock | cut -d' ' -f1 | cut -d= -f3)
+          docker build --quiet --build-arg CRYPTOGRAPHY="$version" -f train/system/build/standin.Dockerfile -t agentgates-train-standin:build train
+      - name: Build the disk
+        run: |
+          sudo -E env "PATH=$PATH" STANDIN="${{ steps.v.outputs.standin }}" WORK="$RUNNER_TEMP/system-work" \
+            train/system/build/build.sh "${{ steps.v.outputs.image }}" "${{ steps.v.outputs.image_version }}" "${{ steps.v.outputs.system }}" "$PWD/out"
+          sudo rm -rf "$RUNNER_TEMP/system-work"
+          sudo chown -R "$USER" out
+          docker image prune -af >/dev/null || true
+          ls -la out && cat out/manifest.json && df -h /
+      - name: Start it, with a fixed network address
+        run: train/system/build/smoke.sh "$PWD/out" static
+      - name: Start it, with DHCP
+        run: train/system/build/smoke.sh "$PWD/out" dhcp
+      - name: The launch measurements
+        env:
+          FIRMWARE_URL: ${{ secrets.MACHINE_FIRMWARE_URL }}
+          FIRMWARE_SHA256: ${{ secrets.MACHINE_FIRMWARE_SHA256 }}
+          MACHINE_CMDLINE: ${{ secrets.MACHINE_CMDLINE }}
+        run: |
+          if [ -z "$FIRMWARE_URL" ] || [ -z "$FIRMWARE_SHA256" ] || [ -z "$MACHINE_CMDLINE" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/train-system-v* ]]; then echo "the machines' firmware and command line are not given to this repository: nothing is published unmeasured"; exit 1; fi
+            echo "the machines' firmware and command line are not given to this repository: not measured"; exit 0
+          fi
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/measure"
+          "$RUNNER_TEMP/measure/bin/pip" install --quiet --no-deps --require-hashes -r train/system/build/measure.lock
+          curl -fsSL -o "$RUNNER_TEMP/firmware.fd" "$FIRMWARE_URL"
+          echo "$FIRMWARE_SHA256  $RUNNER_TEMP/firmware.fd" | sha256sum -c - >/dev/null
+          PATH="$RUNNER_TEMP/measure/bin:$PATH" python3 train/system/build/measure.py "$PWD/out" "$RUNNER_TEMP/firmware.fd" > out/measurements.json
+          rm -f "$RUNNER_TEMP/firmware.fd"
+          cat out/measurements.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: machine-system
+          path: |
+            out/manifest.json
+            out/measurements.json
+          if-no-files-found: warn
+      - name: The disk, in parts
+        if: startsWith(github.ref, 'refs/tags/train-system-v')
+        run: |
+          cd out
+          zstd -q -T0 -10 disk.img -o disk.img.zst
+          split -b 1900M -d -a 2 disk.img.zst disk.img.zst.part-
+          rm disk.img.zst
+          sha256sum disk.img disk.img.zst.part-* vmlinuz initrd.img manifest.json measurements.json > SHA256SUMS
+          cat SHA256SUMS
+      - name: The build's signed statement
+        if: startsWith(github.ref, 'refs/tags/train-system-v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            out/disk.img
+            out/vmlinuz
+            out/initrd.img
+            out/measurements.json
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/train-system-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Machine system ${{ steps.v.outputs.system }}" \
+            --notes "The machine system ${{ steps.v.outputs.system }} with the training image ${{ steps.v.outputs.image_version }} (${{ steps.v.outputs.image }}). measurements.json holds the launch measurement of each size of machine; manifest.json what was built. Put the parts together with: cat disk.img.zst.part-* | zstd -d > disk.img, then check SHA256SUMS." \
+            disk.img.zst.part-* vmlinuz initrd.img manifest.json measurements.json SHA256SUMS

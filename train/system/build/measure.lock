@@ -1,0 +1,4 @@
+# The tool that computes a launch measurement, at one exact file (run by the
+# workflow in a fresh environment; its one dependency, a cryptography
+# library, is the runner's own package).
+sev-snp-measure==0.0.13 --hash=sha256:feda1aebe69dcbf38e9c636ed1d082bb7dc741fc6969f197d39faddb72b2762d

@@ -1,0 +1,17 @@
+virtio_net
+virtio_rng
+virtio_scsi
+sd_mod
+sr_mod
+cdrom
+ahci
+isofs
+vfat
+nls_utf8
+dm_crypt
+xts
+aesni_intel
+overlay
+sev-guest
+nf_tables
+nft_ct

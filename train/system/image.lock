@@ -1,0 +1,4 @@
+# The training image a published machine system is built with: its digest
+# and its version, on one line. Read by the workflow on a tag
+# train-system-v<version>; a system built on any other run carries a
+# stand-in and is never published.

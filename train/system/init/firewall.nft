@@ -1,0 +1,25 @@
+# The machine's firewall: nothing reaches it from outside but the training
+# image's door (8443) and the answers to what the machine itself asked for.
+# What leaves is not limited: the machine fetches base models and market
+# data, and asks the chip maker's and the GPU maker's services for the
+# certificates its proofs carry.
+flush ruleset
+
+table inet agentgates {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+    meta l4proto ipv6-icmp accept
+    udp sport 67 udp dport 68 accept
+    tcp dport 8443 accept
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+  }
+}

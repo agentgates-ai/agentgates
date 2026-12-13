@@ -1,0 +1,85 @@
+#!/bin/sh
+# The first program the machine runs: the start-up files' own (/init).
+#
+# The machine's launch measurement covers its firmware, its kernel, these
+# start-up files and the kernel command line. Everything else the machine
+# runs is on its disk, which the measurement does not cover. So this script
+# opens the system's partition through dm-verity with the root hash written
+# into these start-up files when they were built: every block read from it
+# is checked against that hash, and a block that does not check out stops
+# the machine. The system in turn holds the hash of the training image's
+# partition (the starter opens it the same way).
+#
+# It reads nothing from the kernel command line, takes no other root, and
+# gives no shell: whatever fails, the machine stops.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# No device manager runs here: the device mapper makes its own nodes.
+export DM_DISABLE_UDEV=1
+
+mount -t proc -o nosuid,noexec,nodev proc /proc
+mount -t sysfs -o nosuid,noexec,nodev sysfs /sys
+mount -t devtmpfs -o nosuid,mode=0755 dev /dev
+mount -t tmpfs -o nosuid,nodev,mode=0755 run /run
+
+say() { echo "[start] $*" > /dev/console 2>/dev/null || echo "[start] $*"; }
+
+stop() {
+  say "$1: the machine stops"
+  sync
+  sleep 3
+  poweroff -f
+  while :; do sleep 3600; done
+}
+
+for m in $(cat /etc/agentgates/modules 2>/dev/null); do
+  modprobe -q "$m" 2>/dev/null || true
+done
+
+# The system's partition, by the name the partition table gives it. A disk
+# anyone else attaches under the same name changes nothing: its blocks would
+# not check out against the root hash.
+find_part() {
+  i=0
+  while [ "$i" -lt 150 ]; do
+    for u in /sys/class/block/*/uevent; do
+      [ -r "$u" ] || continue
+      if grep -qx "PARTNAME=$1" "$u"; then
+        d="${u%/uevent}"
+        echo "/dev/${d##*/}"
+        return 0
+      fi
+    done
+    i=$((i + 1))
+    sleep 0.2
+  done
+  return 1
+}
+
+SYSTEM=$(find_part agentgates-system) || stop "no system partition on this machine's disk"
+ROOT_HASH=$(cat /etc/agentgates/system.roothash) || stop "these start-up files hold no root hash"
+HASH_OFFSET=$(cat /etc/agentgates/system.hashoffset) || stop "these start-up files hold no hash offset"
+
+veritysetup open --panic-on-corruption --hash-offset="$HASH_OFFSET" "$SYSTEM" agentgates-system "$SYSTEM" "$ROOT_HASH" \
+  || stop "the system partition does not check out against the root hash"
+
+mkdir -p /lower /upper /newroot
+mount -t squashfs -o ro,nodev /dev/mapper/agentgates-system /lower || stop "the system partition does not mount"
+# What the system writes while it runs lives in memory, on top of the
+# checked files, and is gone at the next start.
+mount -t tmpfs -o mode=0755,size=2g upper /upper || stop "no memory for the system's own files"
+mkdir -p /upper/u /upper/w
+mount -t overlay -o lowerdir=/lower,upperdir=/upper/u,workdir=/upper/w overlay /newroot || stop "the system does not mount"
+
+# Which partition the system was read from, for the starter: /data never
+# lands on the disk that holds it.
+echo "$SYSTEM" > /run/agentgates-system-partition
+
+for d in proc sys dev run; do
+  mkdir -p "/newroot/$d"
+  mount --move "/$d" "/newroot/$d" || stop "the system does not take over"
+done
+
+say "the system partition checks out against the start-up files' root hash"
+exec switch_root /newroot /sbin/agentgates-init
+stop "the system's first program did not start"
