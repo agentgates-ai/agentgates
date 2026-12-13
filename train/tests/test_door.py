@@ -179,7 +179,8 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(agauth.signature_holds(claims, "GET", "/jobs"))
 
     def test_bad_headers_decode_to_nothing(self):
-        for h in (None, "", "not base64 at all", base64.b64encode(b"[]").decode(), base64.b64encode(b'{"address":"0x1"}').decode()):
+        endless = base64.b64encode(json.dumps({"address": OWNER, "nonce": "nonce12345", "signature": "0x", "timestamp": 1e999}).encode()).decode()
+        for h in (None, "", "not base64 at all", base64.b64encode(b"[]").decode(), base64.b64encode(b'{"address":"0x1"}').decode(), endless):
             self.assertIsNone(agauth.decode_header(h))
 
     def test_owner_key_shapes(self):
@@ -200,6 +201,8 @@ class RowTests(unittest.TestCase):
         self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"long": 1}}))
         self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"long": True, "short": 1}}))
         self.assertIsNotNone(rows.check_row("reward", {"prompt": "x", "outcomes": {"bad label!": 1, "b": 2}}))
+        self.assertIsNotNone(rows.check_row("reward", {"prompt": "x" * 24_001, "outcomes": {"a": 1, "b": 2}}))
+        self.assertIsNone(rows.check_row("reward", {"prompt": "x" * 24_000, "outcomes": {"a": 1, "b": 2}}))
 
     def test_an_answer_scores_its_label(self):
         outcomes = {"long": 2.0, "short": -1.0, "flat": 0.0}
@@ -367,6 +370,48 @@ class DoorTests(DoorCase):
         self.assertIn('"method": "lora"', body["error"])
         status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"method": "lora"}})
         self.assertEqual(status, 200)
+
+    def test_a_jobs_output_is_read_back_by_its_owner_alone_and_never_outside_its_folder(self):
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        job = self.wait_state(self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})[1]["job"]["id"])
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        path = f"/jobs/{job['id']}/outputs/adapter_model.safetensors"
+        conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
+        res = conn.getresponse()
+        body = res.read()
+        self.assertEqual((res.status, body), (200, b"weights"))
+        self.assertEqual(res.getheader("X-Content-Sha256"), hashlib.sha256(b"weights").hexdigest())
+        conn.close()
+        for bad in ("../job.json", "..%2Fjob.json", "/etc/passwd", "nothing.bin"):
+            self.assertEqual(self.call("GET", f"/jobs/{job['id']}/outputs/{bad}")[0], 404, bad)
+        self.assertEqual(self.call("GET", path, key=OTHER_KEY)[0], 403)
+        names = [o["name"] for o in self.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"]]
+        self.assertEqual(names, ["adapter_model.safetensors"])
+
+    def test_with_no_gpu_seen_no_preset_runs(self):
+        self.door.jobs.gpus = []
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        prior = os.environ.pop("AGENTGATES_ALLOW_CPU", None)
+        try:
+            status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+            self.assertEqual((status, body["code"]), (503, "no_gpu"))
+        finally:
+            if prior is not None:
+                os.environ["AGENTGATES_ALLOW_CPU"] = prior
+
+    def test_a_mixture_of_experts_takes_no_adapter_dropout(self):
+        self.door.models.catalog["models"][0]["moe"] = True
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"lora_dropout": 0.1}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"))
+        self.assertEqual(self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"lora_dropout": 0}})[0], 200)
+
+    def test_a_full_disk_never_shuts_the_owner_out(self):
+        from door.server import Nonces
+        nonces = Nonces(self.root / "data" / "door" / "n2.log")
+        nonces.path = self.root / "no-such-folder" / "x" / "n.log"
+        self.assertTrue(nonces.take("nonce_full_disk_1"))
+        self.assertFalse(nonces.take("nonce_full_disk_1"))
 
     def test_the_owners_code_runs_with_its_folders(self):
         buf = io.BytesIO()

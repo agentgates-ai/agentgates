@@ -27,8 +27,21 @@ LABEL = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 ANSWER = re.compile(r"ANSWER\s*[:=]\s*([A-Za-z0-9_.-]{1,32})", re.IGNORECASE)
 
 
+# The longest prompt a reward row takes: eight answers to it are written at
+# once, and their memory grows with the prompt.
+REWARD_PROMPT_CHARS = 24_000
+
+
 class RowError(ValueError):
     pass
+
+
+def _chars(value) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(len(m.get("content", "")) for m in value if isinstance(m, dict) and isinstance(m.get("content"), str))
+    return 0
 
 
 def _messages_ok(value, need_assistant: bool) -> bool:
@@ -84,6 +97,8 @@ def check_row(goal: str, row) -> str | None:
     if goal == "reward":
         if not _text_or_messages(row.get("prompt")):
             return 'a row needs "prompt" (text or a list of messages)'
+        if _chars(row.get("prompt")) > REWARD_PROMPT_CHARS:
+            return f'"prompt" is over {REWARD_PROMPT_CHARS:,} characters (about 6,000 tokens): eight answers to it are written at once on the GPU'
         if outcomes_of(row.get("outcomes")) is None:
             return '"outcomes" must map 2 to 20 labels (letters, digits, _ . -) to numbers, like {"long": 1.8, "short": -2.1, "flat": 0}'
         return None

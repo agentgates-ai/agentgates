@@ -46,8 +46,6 @@ MODELS = [
      "about": "Dense 27 billion parameters, from August 2026."},
     {"id": "qwen3.6-35b-a3b", "repo": "Qwen/Qwen3.6-35B-A3B", "name": "Qwen3.6 35B-A3B", "maker": "Qwen (Alibaba Cloud)",
      "about": "A mixture of experts with 3 billion active parameters, from 2026."},
-    {"id": "qwen4-35b-a3b", "repo": "Qwen/Qwen4-35B-A3B", "name": "Qwen4 35B-A3B", "maker": "Qwen (Alibaba Cloud)",
-     "about": "The newest Qwen, December 2026; needs a B300 or eight H200."},
 ]
 
 KEEP_SUFFIXES = (".safetensors", ".json", ".jinja", ".model", ".tiktoken", ".txt")
@@ -120,6 +118,16 @@ def entry_for(spec: dict) -> dict:
     config = get(f"{HUB}/{spec['repo']}/resolve/{revision}/config.json")
     if config.get("auto_map"):
         raise SystemExit(f"{spec['repo']}: needs code from its repository")
+    # Its tokenizer and processor too: the trainer loads them with no code
+    # from the repository, and with no tokenizer package beyond the image's.
+    names = {f["name"] for f in files}
+    for side in ("tokenizer_config.json", "processor_config.json", "preprocessor_config.json"):
+        if side in names:
+            side_cfg = get(f"{HUB}/{spec['repo']}/resolve/{revision}/{side}") or {}
+            if side_cfg.get("auto_map"):
+                raise SystemExit(f"{spec['repo']}: its {side} needs code from its repository")
+    if "tokenizer.json" not in names:
+        raise SystemExit(f"{spec['repo']}: no tokenizer.json at its root (the trainer reads no other tokenizer format)")
     weights = sum(f["size"] for f in files if f["name"].endswith(".safetensors"))
     total = sum(f["size"] for f in files)
     gb = weights / 1e9
@@ -133,6 +141,9 @@ def entry_for(spec: dict) -> dict:
         "license": {"spdx": spdx, "file": lic_name, "sha256": hashlib.sha256(text).hexdigest(), "first_line": first[:80]},
         "architecture": (config.get("architectures") or [None])[0], "model_type": config.get("model_type"),
         "params": params, "bytes": total, "fits": fits, "full_fits": full, "about": spec["about"],
+        # A mixture of experts: adapters take no dropout there (PEFT wraps its
+        # fused experts, and refuses dropout on them).
+        "moe": "moe" in str(config.get("model_type", "")) or "moe" in str((config.get("text_config") or {}).get("model_type", "")),
         "files": sorted(files, key=lambda f: f["name"]),
     }
 

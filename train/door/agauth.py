@@ -372,7 +372,9 @@ def decode_header(header: str | None) -> dict | None:
     signature = claims.get("signature")
     try:
         timestamp = int(claims.get("timestamp"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if abs(timestamp) > 1 << 40:
         return None
     if not isinstance(address, str) or not isinstance(nonce, str) or not isinstance(signature, str):
         return None

@@ -12,6 +12,7 @@ agentgates train models                                  # the base models and t
 agentgates train start --base qwen3-4b --goal imitate --data examples.jsonl
 agentgates train status
 agentgates train logs --follow
+agentgates train download <job>                         # the trained adapter, onto your computer
 agentgates train stop
 ```
 
@@ -26,7 +27,6 @@ Listed in [`models.json`](models.json): each one at a fixed revision, every file
 | `qwen3-32b` | Qwen3 32B | Apache-2.0 | H200 and B300 machines |
 | `qwen3.8-27b` | Qwen3.8 27B | Apache-2.0 | H200 and B300 machines |
 | `qwen3.6-35b-a3b` | Qwen3.6 35B-A3B | Apache-2.0 | H200 and B300 machines |
-| `qwen4-35b-a3b` | Qwen4 35B-A3B | Apache-2.0 | B300 machines |
 
 ## The goals
 
@@ -70,8 +70,11 @@ Every call but `GET /health` carries `X-Wallet-Auth`: base64 JSON `{address, tim
 | `GET /jobs/<id>/logs?from=&max=` | the job's output, a page at a time |
 | `POST /jobs/<id>/stop` | stop it |
 | `GET /jobs/<id>/outputs` | the files it wrote |
+| `GET /jobs/<id>/outputs/<name>` | one of them, with its sha256 in `X-Content-Sha256` |
 
-One job runs at a time, on every GPU of the machine. A job's output folder holds the trained adapter (or model), its tokenizer, and `model.json`: the base model and its revision and license, the sha256 of each data file, the settings and the image that trained it.
+One job runs at a time, on every GPU of the machine. A job's output folder holds the trained adapter (or model), its tokenizer, and `model.json`: the base model and its revision and license, the sha256 of each data file, the settings and the image that trained it. The machine and its disk are deleted when its hours end: `agentgates train download <job>` copies the output to your computer before then.
+
+A model that is a mixture of experts takes no adapter dropout. For `reward`, eight answers are written at once and a prompt holds 24,000 characters at most; the model answers without thinking first.
 
 ## Check it yourself
 

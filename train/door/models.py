@@ -77,6 +77,10 @@ def _download(url: str, dest: Path, size: int, timeout: float = 120.0) -> None:
         with part.open("ab" if resumed else "wb") as f:
             for chunk in iter(lambda: r.read(CHUNK), b""):
                 f.write(chunk)
+    # A stream that ended early is kept as a part, to go on from next time.
+    got = part.stat().st_size
+    if got != size:
+        raise OSError(f"{dest.name}: {got} of {size} bytes arrived")
     part.replace(dest)
 
 
@@ -182,7 +186,16 @@ class Models:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 url = self.catalog["weights_url"].format(repo=m["repo"], revision=m["revision"], name=f["name"])
                 for attempt in range(2):
-                    self.download(url, dest, f["size"])
+                    # A broken stream is taken up again where it stopped,
+                    # five times, before the fetch fails.
+                    for tries in range(5):
+                        try:
+                            self.download(url, dest, f["size"])
+                            break
+                        except Exception:
+                            if tries == 4:
+                                raise
+                            time.sleep(min(60, 2 ** (tries + 1)))
                     if file_holds(dest, f):
                         with self.lock:
                             done["bytes"] += f["size"]

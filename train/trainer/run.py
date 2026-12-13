@@ -152,7 +152,11 @@ def main(job_path: str) -> None:
     s = {**DEFAULTS[goal], **job.get("settings", {})}
     method = s.get("method", "lora")
     cuda = torch.cuda.is_available()
-    dtype = "bfloat16" if cuda else "float32"
+    if not cuda and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
+        raise SystemExit("this machine's GPUs are not visible to the trainer, so nothing is trained")
+    # Every weight trained is kept in float32 (a bf16 weight drops most small
+    # steps); adapters train on bf16 base weights.
+    dtype = "bfloat16" if cuda and method == "lora" else "float32"
     if "learning_rate" not in job.get("settings", {}) and method == "full":
         s["learning_rate"] = s["full_learning_rate"]
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}, "
@@ -220,11 +224,18 @@ def main(job_path: str) -> None:
             batch = max(generations, (batch // generations) * generations)
             common["per_device_train_batch_size"] = batch
             say(f"batch_size is {batch}: a multiple of generations ({generations})")
+        # One batch of answers written at a time (the memory of eight answers
+        # to one prompt, not of every accumulated step's), the evaluation
+        # batch a whole group too, and no thinking before the answer: the
+        # answer must reach its ANSWER line within max_completion_length.
         args = GRPOConfig(
             num_generations=generations,
             max_completion_length=int(s["max_completion_length"]),
             temperature=float(s["temperature"]),
             beta=float(s["beta"]),
+            steps_per_generation=1,
+            per_device_eval_batch_size=batch,
+            chat_template_kwargs={"enable_thinking": False},
             **common,
         )
         trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)

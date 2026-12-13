@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import sys
 import tarfile
 import tempfile
@@ -23,6 +24,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, "/opt/train")
+# The build has no GPU: the door and the trainer are told it may train on CPU.
+os.environ["AGENTGATES_ALLOW_CPU"] = "1"
 
 from door import agauth  # noqa: E402
 from door.server import Door, serve  # noqa: E402
@@ -125,6 +128,42 @@ def wait(client: Client, job_id: str, timeout: float = 900) -> dict:
     raise SystemExit(f"{job_id} did not end in {timeout} s")
 
 
+def listed_models_load(work: Path) -> list[str]:
+    """Each listed model's own tokenizer, processor, config and chat
+    template, fetched at its pinned revision and checked against their
+    hashes, loaded the way the trainer loads them: no code from the
+    repository. The weights are not fetched."""
+    from transformers import AutoConfig, AutoProcessor, AutoTokenizer
+    from door.models import file_holds
+
+    listed = json.loads(Path("/opt/train/models.json").read_text())
+    failures = []
+    for m in listed["models"]:
+        folder = work / "listed" / m["id"]
+        small = [f for f in m["files"] if not f["name"].endswith(".safetensors") and f["size"] < 64 << 20]
+        try:
+            for f in small:
+                dest = folder / f["name"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                url = listed["weights_url"].format(repo=m["repo"], revision=m["revision"], name=f["name"])
+                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "agentgates-train-smoke"}), timeout=120) as r:
+                    dest.write_bytes(r.read())
+                if not file_holds(dest, f):
+                    raise RuntimeError(f"{f['name']} does not match its hash")
+            AutoConfig.from_pretrained(folder, trust_remote_code=False)
+            tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=False)
+            text = tok.apply_chat_template([{"role": "user", "content": "BTC moved 2% in the hour. ANSWER: long | short | flat"}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            if not isinstance(text, str) or "BTC moved" not in text:
+                raise RuntimeError("its chat template wrote no prompt")
+            names = {f["name"] for f in m["files"]}
+            if names & {"processor_config.json", "preprocessor_config.json"}:
+                AutoProcessor.from_pretrained(folder, trust_remote_code=False)
+            print(f"{m['id']:40} tokenizer, config, template{' and processor' if names & {'processor_config.json', 'preprocessor_config.json'} else ''} load")
+        except Exception as err:  # noqa: BLE001
+            failures.append(f"{m['id']}: {type(err).__name__}: {str(err)[:400]}")
+    return failures
+
+
 def main() -> None:
     work = Path(tempfile.mkdtemp(prefix="smoke-"))
     catalog = tiny_catalog(work)
@@ -148,6 +187,22 @@ def main() -> None:
     client.put("mine.tar.gz", buf.getvalue())
     models = [m["id"] for m in json.loads(catalog.read_text())["models"]]
     results = []
+    # Checkpointing on, rows to evaluate on, and the output read back.
+    status, body = client.post("/jobs", {"goal": "imitate", "base": models[0], "data": ["imitate.jsonl"], "eval": ["imitate.jsonl"],
+                                         "settings": {**SETTINGS, "gradient_checkpointing": True, "epochs": 1}, "name": "smoke checkpointing"})
+    job = wait(client, body["job"]["id"]) if status == 201 else {"state": f"refused {body}"}
+    got = None
+    if job.get("state") == "done":
+        conn = http.client.HTTPConnection("127.0.0.1", client.port, timeout=60)
+        path = f"/jobs/{job['id']}/outputs/model.json"
+        conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(KEY, "GET", path, int(time.time()))})
+        res = conn.getresponse()
+        data = res.read()
+        got = res.status == 200 and res.getheader("X-Content-Sha256") == hashlib.sha256(data).hexdigest() and json.loads(data)["goal"] == "imitate"
+        conn.close()
+    results.append(f"{models[0]:40} imitate  {job.get('state')} with checkpointing and eval rows; output read back: {got}")
+    if job.get("state") != "done" or not got:
+        failures.append(f"checkpointing and eval: {job}")
     for model in models:
         for goal in ("imitate", "prefer", "reward"):
             t = time.time()
@@ -168,6 +223,7 @@ def main() -> None:
         if job["state"] != "done":
             logs = client.call("GET", "/jobs/" + job["id"] + "/logs")[1]["text"][-3000:]
             failures.append(f"{model} code: {job.get('error')}\n{logs}")
+    failures.extend(listed_models_load(work))
     print("\n".join(results))
     if failures:
         print("\nFAILED\n" + "\n\n".join(failures))

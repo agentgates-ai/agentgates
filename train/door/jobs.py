@@ -157,6 +157,16 @@ class Jobs:
                 text = f.read(limit)
         return {"text": text.decode("utf-8", "replace"), "from": start, "next": start + len(text), "size": size, "done": status["state"] in END_STATES}
 
+    def output_file(self, job_id: str, name: str) -> Path:
+        """One file a job wrote, by its name under the output folder; never
+        a path outside it."""
+        self.get(job_id)
+        out_dir = (self._dir(job_id) / "output").resolve()
+        path = (out_dir / name).resolve()
+        if out_dir not in path.parents or not path.is_file():
+            raise JobError(f'no output "{name[:80]}" in job {job_id}', 404, "unknown_output")
+        return path
+
     def outputs(self, job_id: str) -> list[dict]:
         self.get(job_id)
         out_dir = self._dir(job_id) / "output"
@@ -164,7 +174,7 @@ class Jobs:
             return []
         return [
             {"name": str(p.relative_to(out_dir)), "bytes": p.stat().st_size}
-            for p in sorted(out_dir.rglob("*")) if p.is_file()
+            for p in sorted(out_dir.rglob("*")) if p.is_file() and not (p.name.startswith(".") and p.name.endswith(".sha256"))
         ]
 
     # ── starting ────────────────────────────────────────────────────────────
@@ -183,6 +193,8 @@ class Jobs:
             raise JobError(f'no base model "{str(base)[:60]}": the machine has {known}', code="unknown_base")
         if goal != "code" and base is None:
             raise JobError('"base" names the model to train (GET /models lists them)', code="base_required")
+        if goal != "code" and not self.gpus and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
+            raise JobError("this machine sees no GPU, so nothing is trained: the machine is told to us, and the GPUs should come back with a restart of the machine", 503, "no_gpu")
         if base is not None and self.gpus:
             fits = self.models.entry(base)["fits"]
             have = self._gpu_shape()
@@ -246,6 +258,8 @@ class Jobs:
         if name is not None and (not isinstance(name, str) or len(name) > 80):
             raise JobError('"name" is a label of 80 characters at most')
         settings = clean_settings(spec.get("settings"))
+        if base is not None and self.models.entry(base).get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
+            raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
         if settings.get("method") == "full" and base is not None and self.gpus:
             full = self.models.entry(base).get("full_fits") or []
             have = self._gpu_shape()

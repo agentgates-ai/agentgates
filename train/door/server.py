@@ -82,12 +82,17 @@ class Nonces:
             if nonce in self.seen:
                 return False
             self.seen[nonce] = now
-            if len(self.seen) % 500 == 0:
-                self.seen = {n: t for n, t in self.seen.items() if now - t < 2 * SKEW_S}
-                self._rewrite()
-            else:
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(f"{nonce} {now}\n")
+            # A full disk must not shut the owner out (a stop, a delete): the
+            # nonce is kept in memory, and on disk again once there is room.
+            try:
+                if len(self.seen) % 500 == 0:
+                    self.seen = {n: t for n, t in self.seen.items() if now - t < 2 * SKEW_S}
+                    self._rewrite()
+                else:
+                    with self.path.open("a", encoding="utf-8") as f:
+                        f.write(f"{nonce} {now}\n")
+            except OSError as err:
+                print(f"[door] a nonce was not written to the disk: {err}", flush=True)
             return True
 
 
@@ -176,6 +181,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "agentgates-train"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    # A connection silent this long is closed (a slow upload sends on).
+    timeout = 120
 
     def log_message(self, fmt, *args):  # one line a call, no headers, no query
         if os.environ.get("AGENTGATES_DOOR_QUIET") != "1":
@@ -191,6 +198,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def send_file(self, path: Path) -> None:
+        """A file of the owner's, streamed, with its sha256 in a header the
+        CLI checks (computed once and kept beside it)."""
+        size = path.stat().st_size
+        mark = path.with_name("." + path.name + ".sha256")
+        if mark.exists() and mark.stat().st_mtime >= path.stat().st_mtime:
+            digest = mark.read_text().strip()
+        else:
+            h = hashlib.sha256()
+            with path.open("rb") as f:
+                for chunk in iter(lambda: f.read(8 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            try:
+                mark.write_text(digest)
+            except OSError:
+                pass
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header("X-Content-Sha256", digest)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with path.open("rb") as f:
+            shutil.copyfileobj(f, self.wfile, 8 << 20)
 
     def refuse(self, status: int, words: str, code: str) -> None:
         self.close_connection = True
@@ -241,8 +274,9 @@ class Handler(BaseHTTPRequestHandler):
             self._route(method)
         finally:
             # A body this call did not read would be read as the next call on
-            # the same connection: close it instead.
-            if not self.body_read and int(self.headers.get("Content-Length") or 0) > 0:
+            # the same connection: close it instead. A chunked body is never
+            # read here.
+            if self.headers.get("Transfer-Encoding") or (not self.body_read and int(self.headers.get("Content-Length") or 0) > 0):
                 self.close_connection = True
 
     def _route(self, method: str) -> None:
@@ -285,6 +319,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"job": d.jobs.stop(job_id)})
                 if method == "GET" and seg[2:] == ["outputs"]:
                     return self.send_json(200, {"outputs": d.jobs.outputs(job_id)})
+                if method == "GET" and len(seg) >= 4 and seg[2] == "outputs":
+                    return self.send_file(d.jobs.output_file(job_id, "/".join(seg[3:])))
             self.refuse(404, f"no door {method} {path}", "not_found")
         except (JobError, FileError) as err:
             self.refuse(err.status, str(err), err.code)
