@@ -513,6 +513,29 @@ def main() -> None:
             if not ok:
                 logs = client.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"]
                 failures.append(f"{model} turns: {job['state']} {job.get('error')} record {record}\n{logs}")
+        # A run of one step learns: its adapter's second matrices begin at
+        # zero and leave it only when the step ran at a learning rate above
+        # zero (a warm-up would spend the only step at zero).
+        if model == models[0]:
+            status, body = client.post("/jobs", {"goal": "imitate", "base": model, "data": ["turns.jsonl"],
+                                                 "settings": {**{k: v for k, v in SETTINGS.items() if k != "max_steps"}, "max_steps": 1, "max_length": 4096}, "name": "smoke one step"})
+            job = wait(client, body["job"]["id"]) if status == 201 else {"state": f"refused {body}", "id": None}
+            moved = None
+            if job.get("state") == "done":
+                from safetensors.torch import load as load_tensors
+
+                got_status, data = client.raw("GET", f"/jobs/{job['id']}/outputs/adapter_model.safetensors")
+                if got_status == 200:
+                    tensors = load_tensors(data)
+                    second = [t for k, t in tensors.items() if "lora_B" in k]
+                    moved = bool(second) and any(float(t.abs().sum()) > 0 for t in second)
+            results.append(f"{model:40} one step {job.get('state')}; its adapter left zero: {moved}")
+            if not moved:
+                failures.append(f"{model} one step: {job.get('state')} {job.get('error')}; its adapter left zero: {moved}")
+            with urllib.request.urlopen(f"http://127.0.0.1:{client.port}/health", timeout=30) as r:
+                health = json.loads(r.read())
+            if health.get("job", {}).get("state") != "done" or not health["job"].get("n"):
+                failures.append(f"the open health check after a done job: {health}")
         status, body = client.post("/jobs", {"goal": "code", "base": model, "code": {"file": "mine.tar.gz", "run": "python3 mine.py"}})
         job = wait(client, body["job"]["id"])
         results.append(f"{model:40} code     {job['state']}")

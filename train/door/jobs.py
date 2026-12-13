@@ -140,6 +140,20 @@ class Jobs:
             status = {**status, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress}}
         return status
 
+    def health(self) -> dict:
+        """For the open /health: how many jobs this machine has taken and the
+        state of the newest, so the sweep that watches training machines tells
+        the founder when a job ends or fails. Never its words, its name or its
+        model: those stay behind the owner's signature."""
+        dirs = sorted(self.root.glob("j_*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        state = "none"
+        for d in dirs:
+            status = read_json(d / "status.json")
+            if status and isinstance(status.get("state"), str):
+                state = status["state"] if status["state"] in ("preparing", "training", "sealing", *END_STATES) else "other"
+                break
+        return {"n": len(dirs), "state": state}
+
     def list(self) -> list[dict]:
         out = []
         for d in sorted(self.root.glob("j_*"), key=lambda p: p.stat().st_mtime, reverse=True):

@@ -50,8 +50,23 @@ DEFAULTS = {
 }
 
 
+# A warm-up of 3% rounds up to one whole step under this many steps.
+WARMUP_FROM_STEPS = 34
+
+
 def say(line: str) -> None:
     print(f"[trainer] {line}", flush=True)
+
+
+def planned_steps(goal: str, rows: int, s: dict, devices: int = 1) -> int:
+    """About how many steps a run takes: the settings' max_steps, else its
+    rows (each written `generations` times by reward) over what one step
+    reads on every GPU, times its passes."""
+    if int(s.get("max_steps", -1)) > 0:
+        return int(s["max_steps"])
+    per_row = int(s.get("generations", 1)) if goal == "reward" else 1
+    per_step = max(1, int(s["batch_size"]) * int(s["grad_accum"]) * max(1, devices))
+    return max(1, math.ceil(math.ceil(rows * per_row / per_step) * float(s.get("epochs", 1))))
 
 
 def sha256_file(path: str) -> str:
@@ -250,8 +265,22 @@ def main(job_path: str) -> None:
         if "batch_size" not in named:
             s["batch_size"] = 1
         if "grad_accum" not in named:
-            s["grad_accum"] = 16
+            s["grad_accum"] = 4
+        # An agent's kept turns are few (tens to hundreds of answers): passes
+        # enough for about sixty steps, five at most, unless the settings say.
+        if "epochs" not in named and "max_steps" not in named:
+            per_pass = max(1, math.ceil(len(train) / (int(s["batch_size"]) * int(s["grad_accum"]) * max(1, torch.cuda.device_count()))))
+            s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
+            if s["epochs"] > 1:
+                say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
     say(f"{len(train)} rows to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
+    # A short run with a warm-up spends its first step at a learning rate of
+    # zero (a run of one step learns nothing): under 34 steps there is none,
+    # unless the settings name one.
+    steps = planned_steps(goal, len(train), s, max(1, torch.cuda.device_count()))
+    if "warmup" not in job.get("settings", {}) and steps < WARMUP_FROM_STEPS:
+        s["warmup"] = 0.0
+        say(f"about {steps} steps: no warm-up")
     train_ds = Dataset.from_list(train)
     eval_ds = Dataset.from_list(evals) if evals else None
 

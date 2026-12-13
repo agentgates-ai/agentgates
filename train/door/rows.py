@@ -264,8 +264,10 @@ def read_rows(path: Path):
 
 def check_file(goal: str, path: Path, sample: int | None = 200) -> int:
     """Checks the rows of one file for a goal: the first `sample` rows, or
-    every row with None. Returns how many rows it read; raises RowError with
-    the file, the line and what is wrong."""
+    every row with None; every row of a file that holds chats with tools (an
+    agent's kept turns: megabytes, and one call that does not parse would
+    end the job after its base model was fetched). Returns how many rows it
+    read; raises RowError with the file, the line and what is wrong."""
     n = 0
     with_tools = plain = None
     for line, row in read_rows(path):
@@ -280,7 +282,7 @@ def check_file(goal: str, path: Path, sample: int | None = 200) -> int:
             if with_tools and plain:
                 raise RowError(f"{path.name} line {max(with_tools, plain)}: {MIXED}")
         n += 1
-        if sample is not None and n >= sample:
+        if sample is not None and n >= sample and not with_tools:
             break
     if n == 0:
         raise RowError(f"{path.name} holds no rows")

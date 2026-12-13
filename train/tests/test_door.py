@@ -289,6 +289,23 @@ class ToolRowTests(unittest.TestCase):
                 rows.check_file("imitate", mixed)
             self.assertIn("line 2", str(err.exception))
 
+    def test_every_row_of_a_file_of_chats_with_tools_is_checked_and_a_plain_file_by_its_first_rows(self):
+        bad_call = {**TURN, "messages": [TURN["messages"][1], {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": "{not json"}}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            turns = Path(tmp) / "turns.jsonl"
+            turns.write_text("".join(json.dumps(TURN) + "\n" for _ in range(249)) + json.dumps(bad_call) + "\n")
+            with self.assertRaises(rows.RowError) as err:
+                rows.check_file("imitate", turns)
+            self.assertIn("line 250", str(err.exception))
+            self.assertIn("arguments", str(err.exception))
+            good = Path(tmp) / "good.jsonl"
+            good.write_text("".join(json.dumps(TURN) + "\n" for _ in range(250)))
+            self.assertEqual(rows.check_file("imitate", good), 250)
+            # A file of plain rows is still read by its first 200.
+            plain = Path(tmp) / "plain.jsonl"
+            plain.write_text("".join(json.dumps({"prompt": "a", "completion": "b"}) + "\n" for _ in range(249)) + "{}\n")
+            self.assertEqual(rows.check_file("imitate", plain), 200)
+
     def test_each_answer_is_one_example_written_as_the_model_is_served(self):
         for block in (False, True):
             render = chat_template(block)
@@ -330,6 +347,30 @@ class ToolRowTests(unittest.TestCase):
 
         with self.assertRaises(rows.RowError):
             rows.tool_examples([TURN], other_header)
+
+
+class TrainerPlanTests(unittest.TestCase):
+    """The trainer's own arithmetic, read from its file (no package of it runs here)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("agentgates_trainer_run", HERE.parent / "trainer" / "run.py")
+        cls.trainer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.trainer)
+
+    def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
+        steps = self.trainer.planned_steps
+        self.assertEqual(steps("imitate", 84, {"batch_size": 1, "grad_accum": 4, "epochs": 3}), 63)
+        self.assertEqual(steps("imitate", 7, {"batch_size": 1, "grad_accum": 16}), 1)
+        self.assertEqual(steps("imitate", 1000, {"batch_size": 2, "grad_accum": 8, "max_steps": 5}), 5)
+        self.assertEqual(steps("imitate", 100, {"batch_size": 2, "grad_accum": 8}, devices=8), 1)
+        # Reward writes each row several times.
+        self.assertEqual(steps("reward", 100, {"batch_size": 8, "grad_accum": 4, "generations": 8}), 25)
+        # A run this short takes no warm-up: its first step would learn nothing.
+        self.assertLess(steps("imitate", 84, {"batch_size": 1, "grad_accum": 16}), self.trainer.WARMUP_FROM_STEPS)
+        self.assertGreaterEqual(steps("imitate", 2000, {"batch_size": 2, "grad_accum": 8}), self.trainer.WARMUP_FROM_STEPS)
 
 
 class FeedTests(unittest.TestCase):
@@ -592,6 +633,18 @@ class DoorTests(DoorCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.call("GET", "/status")[1]["grant"]["machine"], "dep_1")
         self.assertEqual(self.door.grant_header(), body.decode())
+
+    def test_the_open_health_check_says_the_newest_jobs_state_and_never_its_words(self):
+        status, body = self.call("GET", "/health", key=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["job"], {"n": 0, "state": "none"})
+        self.put_file("rows.jsonl", b'{"prompt": "a", "completion": "b"}\n')
+        job = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["rows.jsonl"], "name": "a private name", "settings": {"max_steps": 7}})[1]["job"]
+        self.assertEqual(self.wait_state(job["id"])["state"], "failed")
+        health = self.call("GET", "/health", key=None)[1]
+        self.assertEqual(health["job"], {"n": 1, "state": "failed"})
+        self.assertNotIn("private", json.dumps(health))
+        self.assertNotIn("CUDA", json.dumps(health))
 
     def test_a_job_the_restart_cut_off_reads_as_failed(self):
         folder = self.root / "data" / "jobs" / "j_0123456789"

@@ -1,7 +1,8 @@
 """The training machine's door: an HTTP API on port 8080, answered only to the
 machine's owner.
 
-  GET    /health                    open: the door answers, its version, and whether its seal key has a quote
+  GET    /health                    open: the door answers, its version, whether its seal key has a quote, and its
+                                    newest job's state (never its words)
   GET    /status                    the machine: GPUs, disk, the job running, the data grant
   GET    /models                    the base models, and which are on the disk
   POST   /models/<id>/fetch         fetch a base model now
@@ -323,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         query = parse_qs(parts.query)
         if method == "GET" and path in ("/", "/health"):
-            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health(), "serve": self.door.serving.health()})
+            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health()})
             return
         if not self.signed():
             return
