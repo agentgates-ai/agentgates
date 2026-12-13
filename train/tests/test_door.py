@@ -1043,6 +1043,204 @@ class TokenProofTests(unittest.TestCase):
         self.assertEqual(seen["body"], {"audience": "https://agentgates.ai/train-door", "token_type": "OIDC", "nonces": ["k1" + "0" * 64, self.PIN]})
 
 
+class GpuShapeTests(unittest.TestCase):
+    """Which machine this is, read off the driver's own name for its GPUs."""
+
+    def shape(self, gpus):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        catalog, files = fake_catalog(root)
+        door = Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=gpus,
+                    downloader=Downloader(files), machine_key=FakeMachineKey())
+        return door.jobs._gpu_shape()
+
+    def test_the_machines_sold(self):
+        self.assertEqual(self.shape([{"name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "memoryGb": 96}]), "1xrtxpro6000")
+        self.assertEqual(self.shape([{"name": "NVIDIA B200"}] * 4), "4xb200")
+        self.assertEqual(self.shape([{"name": "NVIDIA B300"}] * 8), "8xb300")
+        self.assertEqual(self.shape([{"name": "NVIDIA H200"}]), "1xh200")
+        self.assertEqual(self.shape([{"name": "NVIDIA H100 80GB HBM3"}]), "1xh100")
+
+    def test_a_gpu_it_does_not_know_and_none(self):
+        self.assertEqual(self.shape([{"name": "NVIDIA RTX 6000 Ada Generation"}]), "")
+        self.assertEqual(self.shape([]), "")
+
+    def test_the_list_of_models_names_only_shapes_the_door_can_say(self):
+        real = json.loads((HERE.parent / "models.json").read_text())
+        said = {"1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300"}
+        for m in real["models"]:
+            self.assertTrue(set(m["fits"]) <= said, m["id"])
+            self.assertTrue(set(m["full_fits"]) <= set(m["fits"]), m["id"])
+            self.assertIn("1xrtxpro6000", m["fits"], m["id"])
+
+
+class ReportProofTests(unittest.TestCase):
+    """The processor's own report, on the machine system this repository
+    builds: asked of the starter with the two nonces that name the door's
+    keys, kept once it came."""
+
+    KEY = b"\x01" + b"\x02" * 1600
+    PIN = "t1" + "ab" * 32
+    ANSWER = {"kind": "amd-sev-snp", "report": "cmVwb3J0", "settings": "eyJ2IjoxfQ==", "certs": {"vcek": "Y2VydA=="}}
+
+    def test_the_nonces_name_both_keys_and_the_report_is_kept(self):
+        from door import attest
+        asked = []
+
+        def ask(nonces, sock):
+            asked.append(list(nonces))
+            return dict(self.ANSWER)
+
+        proof = attest.ReportProof(self.KEY, self.PIN, ask=ask)
+        got = proof.proof()
+        nonces = ["k1" + hashlib.sha256(b"agentgates/train/machine-key/v1" + self.KEY).hexdigest(), self.PIN]
+        self.assertEqual(got, {**self.ANSWER, "nonces": nonces})
+        self.assertEqual(asked, [nonces])
+        proof.proof()
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(proof.health(), {"quote": True})
+
+    def test_what_get_key_says(self):
+        from door import attest
+        proof = attest.ReportProof(self.KEY, self.PIN, ask=lambda nonces, sock: dict(self.ANSWER))
+        out = proof.answer({"v": 2, "proof": proof.NAME, "publicKey": "k2.x"})
+        self.assertEqual(out["proof"], "report")
+        self.assertEqual((out["kind"], out["report"], out["settings"], out["certs"]), ("amd-sev-snp", "cmVwb3J0", "eyJ2IjoxfQ==", {"vcek": "Y2VydA=="}))
+        self.assertEqual(len(out["nonces"]), 2)
+
+    def test_no_report_says_why_and_is_asked_again(self):
+        from door import attest
+        calls = []
+
+        def ask(nonces, sock):
+            calls.append(1)
+            raise attest.AttestError("the machine's starter answered 503: the processor gave no report")
+
+        proof = attest.ReportProof(self.KEY, self.PIN, ask=ask)
+        got = proof.proof()
+        self.assertIsNone(got["report"])
+        self.assertIn("503", got["why"])
+        self.assertEqual(proof.health()["quote"], False)
+        self.assertIsNone(proof.answer({"v": 2})["report"])
+        # Asked again once the failure is 15 seconds old, not before.
+        proof.proof()
+        self.assertEqual(len(calls), 1)
+        proof.failed_at -= 16
+        proof.proof()
+        self.assertEqual(len(calls), 2)
+
+    def test_a_report_with_no_certificate_yet_is_asked_again_later_and_never_lost(self):
+        from door import attest
+        answers = [{**self.ANSWER, "certs": {"vcek": None}}, attest.AttestError("down"), dict(self.ANSWER)]
+        calls = []
+
+        def ask(nonces, sock):
+            calls.append(1)
+            a = answers[min(len(calls) - 1, len(answers) - 1)]
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+        proof = attest.ReportProof(self.KEY, self.PIN, ask=ask)
+        self.assertIsNone(proof.proof()["certs"]["vcek"])
+        self.assertIsNone(proof.proof()["certs"]["vcek"])
+        self.assertEqual(len(calls), 1)
+        proof.at -= attest.CERT_RETRY_S + 1
+        # The starter cannot be asked this time: the kept report stands.
+        self.assertEqual(proof.proof()["report"], "cmVwb3J0")
+        self.assertEqual(len(calls), 2)
+        proof.at -= attest.CERT_RETRY_S + 1
+        self.assertEqual(proof.proof()["certs"]["vcek"], "Y2VydA==")
+        proof.at -= attest.CERT_RETRY_S + 1
+        proof.proof()
+        self.assertEqual(len(calls), 3)
+
+    def test_an_answer_that_is_no_report_is_none(self):
+        from door import attest
+        for bad in ({}, {"report": 5, "settings": "x"}, {"report": "x"}, "text"):
+            proof = attest.ReportProof(self.KEY, self.PIN, ask=lambda nonces, sock, bad=bad: bad)
+            self.assertIsNone(proof.proof()["report"], str(bad))
+
+    def test_no_starter_no_report_mode(self):
+        from door import attest
+        self.assertFalse(attest.starter_present("/nonexistent/starter.sock"))
+        self.assertEqual(attest.starter_info("/nonexistent/starter.sock"), {})
+
+    def test_the_starter_is_asked_over_its_socket(self):
+        import socketserver
+        from door import attest
+        seen = {}
+
+        class Starter(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline().decode().strip()
+                length = 0
+                while True:
+                    h = self.rfile.readline().decode().strip()
+                    if not h:
+                        break
+                    if h.lower().startswith("content-length:"):
+                        length = int(h.split(":", 1)[1])
+                seen["line"] = line
+                seen["body"] = json.loads(self.rfile.read(length)) if length else None
+                if line.startswith("GET /v1/info"):
+                    out = json.dumps({"gpu": {"ok": False, "why": "its mode is off"}}).encode()
+                else:
+                    out = json.dumps(ReportProofTests.ANSWER).encode()
+                self.request.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(out)).encode() + b"\r\n\r\n" + out)
+
+        folder = tempfile.mkdtemp(dir="/tmp")
+        path = os.path.join(folder, "s.sock")
+        with socketserver.UnixStreamServer(path, Starter) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                proof = attest.ReportProof(self.KEY, self.PIN, socket_path=path)
+                got = proof.proof()
+                self.assertEqual(got["report"], "cmVwb3J0")
+                self.assertEqual(seen["line"], "POST /v1/report HTTP/1.1")
+                self.assertEqual(seen["body"], {"nonces": got["nonces"]})
+                self.assertEqual(attest.starter_info(path), {"gpu": {"ok": False, "why": "its mode is off"}})
+            finally:
+                server.shutdown()
+
+
+class StarterGpuCheckTests(unittest.TestCase):
+    """On the machine system of this repository the starter checks the GPUs
+    before the image starts; the door says what it found and loads nothing
+    where the check did not pass."""
+
+    def door(self, starter, gpus=None, mode=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        catalog, files = fake_catalog(root)
+        return Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=gpus if gpus is not None else [],
+                    downloader=Downloader(files), machine_key=FakeMachineKey(), tls_pin="t1" + "ab" * 32, gpu_mode=mode or {"cc": "none"},
+                    gpu_must_be_confidential=True, starter=starter)
+
+    def test_a_check_that_did_not_pass_refuses_in_its_own_words(self):
+        door = self.door({"gpu": {"ok": False, "why": "the GPU's confidential mode is off"}})
+        self.assertEqual(door.gpu_check(), {"ok": False, "why": "the GPU's confidential mode is off"})
+        self.assertIn("did not pass its check", door.gpu_refusal())
+        self.assertEqual(door.status()["gpuCheck"]["ok"], False)
+
+    def test_a_check_that_passed_leaves_the_drivers_word_to_decide(self):
+        door = self.door({"gpu": {"ok": True, "why": None}}, gpus=[{"name": "RTX", "memoryGb": 96}], mode={"cc": "on"})
+        self.assertEqual(door.gpu_check(), {"ok": True, "why": None})
+        self.assertIsNone(door.gpu_refusal())
+
+    def test_a_starter_that_says_nothing_of_the_gpus_passes_nothing(self):
+        door = self.door({})
+        self.assertEqual(door.gpu_check()["ok"], False)
+        self.assertIsNotNone(door.gpu_refusal())
+
+    def test_no_starter_no_such_field(self):
+        door = self.door(None, gpus=[{"name": "H100", "memoryGb": 80}], mode={"cc": "on"})
+        self.assertIsNone(door.gpu_check())
+        self.assertNotIn("gpuCheck", door.status())
+
+
 class OwnHttpsServerTests(unittest.TestCase):
     """https ended at the door, with a key of its own. The certificate here is
     made by the openssl program (the door's own maker needs the image's

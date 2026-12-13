@@ -595,8 +595,9 @@ class MachineKey:
         self.socket_path = socket_path or os.environ.get("AGENTGATES_DSTACK_SOCKET", DSTACK_SOCKET)
         self.quote_fn = quote_fn
         # A machine with no gateway in front of it proves its keys with a
-        # token an attestation service signs (attest.TokenProof), set once
-        # the door has its https key; None where the proof is a quote.
+        # token an attestation service signs (attest.TokenProof) or with the
+        # processor's own report (attest.ReportProof), set once the door has
+        # its https key; None where the proof is a quote.
         self.token_proof = token_proof
         self.lock = threading.Lock()
         self.answer: dict | None = None
@@ -619,20 +620,20 @@ class MachineKey:
         On a machine that proves itself with a signed token: the key, the
         token, who signed it and the two values it carries (this key's, and
         the door's https key's). The token is renewed while the door runs, so
-        this answer is made each time."""
+        this answer is made each time. On a machine that proves itself with
+        the processor's own report (attest.ReportProof): the key, the report,
+        the settings document it carries, the chip's certificate when the
+        starter has it, and the same two values."""
         if self.token_proof is not None:
-            proof = self.token_proof.proof()
             base = {
                 "v": 2,
-                "proof": "token",
+                "proof": self.token_proof.NAME,
                 "suite": SUITE_NAME,
                 "publicKey": self.public.text(),
                 "keyId": self.public.key_id(),
                 "label": MACHINE_KEY_LABEL,
             }
-            if not proof.get("token"):
-                return {**base, "token": None, "why": str(proof.get("why") or "the machine's token service gave no token")}
-            return {**base, "token": proof["token"], "signer": proof["signer"], "nonces": proof["nonces"]}
+            return self.token_proof.answer(base)
         with self.lock:
             if self.answer is not None:
                 return self.answer

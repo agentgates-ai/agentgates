@@ -1,5 +1,12 @@
-"""The machine's proof where no gateway stands in front of it: a token an
-attestation service signs.
+"""The machine's proof where no gateway stands in front of it.
+
+Two kinds of machine have none, and each proves itself its own way: under a
+container system whose launcher hands out signed tokens, the proof is a token
+an attestation service signs (TokenProof, below); on the machine system this
+repository builds itself (train/system), it is the processor's own signed
+report, asked of that system's starter (ReportProof, at the end).
+
+A token an attestation service signs:
 
 On such a machine the container system under this image (its launcher) holds
 the processor's quote. It hands a workload no quote of its own; it asks an
@@ -77,8 +84,12 @@ class _UnixHTTP(HTTPConnection):
 
     def connect(self):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        s.connect(self._path)
+        try:
+            s.settimeout(self.timeout)
+            s.connect(self._path)
+        except OSError:
+            s.close()
+            raise
         self.sock = s
 
 
@@ -117,6 +128,15 @@ def token_claims(token: str) -> dict:
 class TokenProof:
     """The machine's signed token for its two keys, asked of the launcher and
     kept until it is REFRESH_S old."""
+
+    NAME = "token"
+
+    def answer(self, base: dict) -> dict:
+        """What GET /key says of this proof, on top of the key's own fields."""
+        proof = self.proof()
+        if not proof.get("token"):
+            return {**base, "token": None, "why": str(proof.get("why") or "the machine's token service gave no token")}
+        return {**base, "token": proof["token"], "signer": proof["signer"], "nonces": proof["nonces"]}
 
     def __init__(self, machine_key_raw: bytes, tls_pin: str, socket_path: str | None = None, ask=None):
         self.nonces = [key_nonce(machine_key_raw), tls_pin]
@@ -192,3 +212,124 @@ def launcher_present(socket_path: str | None = None) -> bool:
     """Whether this machine runs under the container system whose launcher
     hands out tokens: its socket is there."""
     return os.path.exists(socket_path or os.environ.get("AGENTGATES_LAUNCHER_SOCKET", LAUNCHER_SOCKET))
+
+
+# ── the processor's own report, on the machine system this repository builds ──
+
+STARTER_SOCKET = "/run/agentgates/starter.sock"
+# Asked again this often while the chip's certificate has not come with it
+# (the starter fetches it from the chip maker in the background; the report
+# itself is kept, and the processor is not asked again).
+CERT_RETRY_S = 60
+
+
+def starter_socket() -> str:
+    return os.environ.get("AGENTGATES_STARTER_SOCKET", STARTER_SOCKET)
+
+
+def starter_present(socket_path: str | None = None) -> bool:
+    """Whether this machine runs on the machine system of this repository:
+    its starter's socket is there."""
+    return os.path.exists(socket_path or starter_socket())
+
+
+def starter_call(method: str, url: str, body: dict | None = None, socket_path: str | None = None, timeout: float = 60) -> dict:
+    """One call to the starter. Its answer is a JSON object; anything else is
+    the starter's own words for why not."""
+    conn = _UnixHTTP(socket_path or starter_socket(), timeout=timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"}
+        if data is not None:
+            headers["Content-Length"] = str(len(data))
+        conn.request(method, url, body=data, headers=headers)
+        res = conn.getresponse()
+        raw = res.read(1 << 20)
+        try:
+            out = json.loads(raw)
+        except ValueError:
+            raise AttestError(f"the machine's starter answered {res.status} and no JSON")
+        if res.status != 200 or not isinstance(out, dict):
+            raise AttestError(f"the machine's starter answered {res.status}: {str(out.get('error') if isinstance(out, dict) else out)[:200]}")
+        return out
+    finally:
+        conn.close()
+
+
+def starter_info(socket_path: str | None = None) -> dict:
+    """What the starter found when the machine started (its check of the
+    GPUs, where /data lives), for the door's own health words. {} when it
+    cannot be asked."""
+    try:
+        return starter_call("GET", "/v1/info", socket_path=socket_path, timeout=10)
+    except (OSError, AttestError):
+        return {}
+
+
+class ReportProof:
+    """The processor's signed report for the door's two keys, asked of the
+    starter once and kept: a report does not end. It carries, signed by the
+    processor: the machine's launch measurement (its firmware, kernel and
+    start-up files, which hold the hash of everything else it runs), and the
+    hash of the settings the starter read (who owns the machine, which API
+    and AI door it obeys, which image it runs, what its GPU check found)
+    together with the two values below. The owner's computer checks the
+    chip maker's signature, the measurement against the list it holds, the
+    settings, and that the https key is the one its connection uses."""
+
+    NAME = "report"
+
+    def __init__(self, machine_key_raw: bytes, tls_pin: str, socket_path: str | None = None, ask=None):
+        self.nonces = [key_nonce(machine_key_raw), tls_pin]
+        self.socket_path = socket_path or starter_socket()
+        self.ask = ask or (lambda nonces, sock: starter_call("POST", "/v1/report", {"nonces": nonces}, socket_path=sock))
+        self.lock = threading.Lock()
+        self.kept: dict | None = None
+        self.at = 0.0
+        self.failure: str | None = None
+        self.failed_at = 0.0
+
+    def _fetch(self) -> dict:
+        try:
+            got = self.ask(self.nonces, self.socket_path)
+        except OSError as err:
+            raise AttestError(f"the machine's starter could not be asked ({err.strerror or type(err).__name__})")
+        if not isinstance(got, dict) or not isinstance(got.get("report"), str) or not isinstance(got.get("settings"), str):
+            raise AttestError("the machine's starter answered something that is no report")
+        certs = got.get("certs") if isinstance(got.get("certs"), dict) else {}
+        return {"kind": str(got.get("kind") or ""), "report": got["report"], "settings": got["settings"], "certs": {"vcek": certs.get("vcek") if isinstance(certs.get("vcek"), str) else None}}
+
+    def proof(self) -> dict:
+        """{"report", "settings", "certs", "kind", "nonces"} or {"report":
+        None, "why"}."""
+        with self.lock:
+            now = time.time()
+            if self.kept is not None and (self.kept["certs"]["vcek"] is not None or now - self.at < CERT_RETRY_S):
+                return {**self.kept, "nonces": list(self.nonces)}
+            if self.kept is None and self.failure is not None and now - self.failed_at < 15:
+                return {"report": None, "why": self.failure}
+            try:
+                self.kept = self._fetch()
+                self.at = time.time()
+                self.failure = None
+            except AttestError as err:
+                if self.kept is None:
+                    self.failure = str(err)[:400]
+                    self.failed_at = time.time()
+                    return {"report": None, "why": self.failure}
+                # The kept report stands; its certificate is asked for again later.
+                self.at = time.time()
+            return {**self.kept, "nonces": list(self.nonces)}
+
+    def answer(self, base: dict) -> dict:
+        proof = self.proof()
+        if not proof.get("report"):
+            return {**base, "report": None, "why": str(proof.get("why") or "the machine's starter gave no report")}
+        return {**base, "kind": proof["kind"], "report": proof["report"], "settings": proof["settings"], "certs": proof["certs"], "nonces": proof["nonces"]}
+
+    def health(self) -> dict:
+        if self.kept is not None:
+            return {"quote": True}
+        if self.failure is not None:
+            return {"quote": False, "why": self.failure[:200]}
+        return {"quote": None, "why": "asking the machine's starter"}

@@ -340,8 +340,10 @@ class Jobs:
     def _gpu_shape(self) -> str:
         if not self.gpus:
             return ""
-        model = self.gpus[0]["name"].upper()
-        for key in ("B300", "B200", "H200", "H100"):
+        # The driver's own name for the GPU, without its spaces ("NVIDIA RTX
+        # PRO 6000 Blackwell Server Edition" names an RTX PRO 6000).
+        model = self.gpus[0]["name"].upper().replace(" ", "")
+        for key in ("B300", "B200", "H200", "H100", "RTXPRO6000"):
             if key in model:
                 return f"{len(self.gpus)}x{key.lower()}"
         return ""

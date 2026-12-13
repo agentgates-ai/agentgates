@@ -194,6 +194,9 @@ def read_gpu_mode(gpus: list[dict]) -> dict:
 GPU_MODE_WORDS = ("this machine's GPU is not in confidential mode, so nothing of yours is loaded onto it: "
                   "tell us (Talk to us on agentgates.ai), and delete the machine")
 
+GPU_CHECK_WORDS = ("this machine's GPU did not pass its check when the machine started, so the machine was given no GPU and nothing of yours is loaded: "
+                   "tell us (Talk to us on agentgates.ai), and delete the machine")
+
 GPU_WAIT_WORDS = ("this machine's GPU has not said yet that it is in confidential mode, so nothing of yours is loaded onto it: "
                   "ask again in a minute, and tell us (Talk to us on agentgates.ai) if it stays so")
 
@@ -203,7 +206,7 @@ RENT_WORDS = ("this machine serves your model to renters through Agentgates, so 
 
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
-                 watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False):
+                 watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -225,6 +228,10 @@ class Door:
         # for it yet.
         self.gpu_must_be_confidential = gpu_must_be_confidential
         self._gpu_mode = gpu_mode
+        # On the machine system of this repository: what its starter found
+        # when the machine started ({"gpu": {"ok", "why", ...}}); None on
+        # every other machine.
+        self.starter = starter if isinstance(starter, dict) else None
         # The AI door that asks for renters (an EVM address), or None: a
         # training machine. Set by the machine's setup, never by a call.
         self.rent = None
@@ -331,10 +338,21 @@ class Door:
         not that."""
         if not self.gpu_must_be_confidential:
             return None
+        if self.gpu_check() is not None and not self.gpu_check()["ok"]:
+            return GPU_CHECK_WORDS
         cc = self.gpu_mode().get("cc")
         if cc == "on":
             return None
         return GPU_MODE_WORDS if cc == "off" else GPU_WAIT_WORDS
+
+    def gpu_check(self) -> dict | None:
+        """The starter's check of the GPUs before this image started:
+        {"ok", "why"}; None on a machine with no starter. A machine whose
+        check did not pass was given no GPU at all."""
+        gpu = (self.starter or {}).get("gpu")
+        if not isinstance(gpu, dict):
+            return None if self.starter is None else {"ok": False, "why": "the machine's starter did not say what its check of the GPUs found"}
+        return {"ok": gpu.get("ok") is True, "why": str(gpu.get("why") or "")[:300] or None}
 
     # ── status ──────────────────────────────────────────────────────────────
 
@@ -352,6 +370,7 @@ class Door:
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
             "rent": {"door": self.rent} if self.rent else None,
             "gpuMode": self.gpu_mode(),
+            **({"gpuCheck": self.gpu_check()} if self.gpu_check() is not None else {}),
         }
 
 
@@ -485,7 +504,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path in ("/", "/health"):
             self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "rent": self.door.rent is not None,
                                  "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health(),
-                                 "gpuMode": self.door.gpu_mode().get("cc")})
+                                 "gpuMode": self.door.gpu_mode().get("cc"),
+                                 **({"gpuCheck": self.door.gpu_check()} if self.door.gpu_check() is not None else {})})
             return
         seg = [s for s in path.split("/") if s]
         # On a machine that serves renters, the AI door asks the chat and

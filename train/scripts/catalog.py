@@ -23,8 +23,10 @@ UA = {"User-Agent": "agentgates-train-catalog"}
 HUB = "https://huggingface.co"
 
 # GPU memory a machine's one GPU holds, in GB, and how many GPUs each plan has.
-GPU_GB = {"h100": 80, "h200": 141, "b300": 288}
-SHAPES = ["1xh100", "1xh200", "8xh200", "1xb300", "2xb300", "4xb300", "8xb300"]
+# A B300 is listed at 288 GB by one of its sellers and at 268 GB by another:
+# the smaller number decides what fits.
+GPU_GB = {"h100": 80, "rtxpro6000": 96, "h200": 141, "b200": 180, "b300": 268}
+SHAPES = ["1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300"]
 # Training with adapters holds the weights and about a quarter more on each
 # GPU; every weight trained (Adam, bf16) about eight times the weights.
 LORA_ROOM = 1.25
@@ -131,8 +133,8 @@ def entry_for(spec: dict) -> dict:
     weights = sum(f["size"] for f in files if f["name"].endswith(".safetensors"))
     total = sum(f["size"] for f in files)
     gb = weights / 1e9
-    fits = [s for s in SHAPES if gb * LORA_ROOM <= GPU_GB[s.split("x")[1]]]
-    full = [s for s in SHAPES if gb * FULL_ROOM <= GPU_GB[s.split("x")[1]]]
+    fits = [s for s in SHAPES if gb * LORA_ROOM <= GPU_GB[s.split("x", 1)[1]]]
+    full = [s for s in SHAPES if gb * FULL_ROOM <= GPU_GB[s.split("x", 1)[1]]]
     if not fits:
         raise SystemExit(f"{spec['repo']}: {gb:.1f} GB trains on no machine we sell, one GPU each")
     params = (info.get("safetensors") or {}).get("total")
