@@ -808,6 +808,141 @@ class GpuModeTests(unittest.TestCase):
         from door.server import read_gpu_mode
         self.assertEqual(read_gpu_mode([]), {"cc": "none"})
 
+    def _driver(self, feature, devtools):
+        """nvidia-smi as the test says it answers: (returncode, text) each."""
+        import subprocess as sp
+        from unittest import mock
+
+        def run(cmd, **_):
+            code, text = feature if cmd[-1] == "-f" else devtools
+            return sp.CompletedProcess(cmd, code, stdout=text, stderr="")
+        return mock.patch("door.server.subprocess.run", side_effect=run)
+
+    def test_on_is_said_only_when_the_driver_says_developer_mode_is_off(self):
+        from door.server import read_gpu_mode
+        gpus = [{"name": "NVIDIA H100"}]
+        with self._driver((0, "CC status: ON\n"), (0, "DevTools Mode: OFF\n")):
+            self.assertEqual(read_gpu_mode(gpus), {"cc": "on"})
+        with self._driver((0, "CC status: ON\n"), (0, "DevTools Mode: ON\n")):
+            self.assertEqual(read_gpu_mode(gpus)["cc"], "off")
+        with self._driver((0, "CC status: OFF\n"), (0, "DevTools Mode: OFF\n")):
+            self.assertEqual(read_gpu_mode(gpus)["cc"], "off")
+        # A developer-mode read that failed, or that says nothing, is not "off".
+        with self._driver((0, "CC status: ON\n"), (1, "")):
+            self.assertEqual(read_gpu_mode(gpus)["cc"], "unknown")
+        with self._driver((0, "CC status: ON\n"), (0, "")):
+            self.assertEqual(read_gpu_mode(gpus)["cc"], "unknown")
+        with self._driver((0, "CC status: ON\n"), (0, "something else\n")):
+            self.assertEqual(read_gpu_mode(gpus)["cc"], "unknown")
+
+    def _door(self, root, **kw):
+        catalog, files = fake_catalog(root)
+        return Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                    downloader=Downloader(files), machine_key=FakeMachineKey(), **kw)
+
+    def test_the_mode_is_never_read_inside_a_call(self):
+        """A driver that takes six seconds: the call that asks the mode answers
+        at once with what is known, and the read lands behind it."""
+        with tempfile.TemporaryDirectory() as folder:
+            door = self._door(Path(folder), gpus=[{"name": "NVIDIA H100"}], gpu_mode={"cc": "unknown"}, gpu_must_be_confidential=True)
+            done = threading.Event()
+
+            def slow(_gpus):
+                time.sleep(0.6)
+                done.set()
+                return {"cc": "on"}
+            door._read_gpu_mode = slow
+            door._gpu_mode_at = time.time() - 61
+            started = time.time()
+            self.assertEqual(door.gpu_mode()["cc"], "unknown")
+            self.assertEqual(door.gpu_mode()["cc"], "unknown")  # a second call starts no second read
+            self.assertLess(time.time() - started, 0.3, "no call waits on the driver")
+            self.assertTrue(done.wait(5))
+            for _ in range(50):
+                if door.gpu_mode()["cc"] == "on":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(door.gpu_mode()["cc"], "on")
+            self.assertIsNone(door.gpu_refusal())
+
+    def test_a_machine_that_must_be_confidential_and_lists_no_gpu_loads_nothing_and_is_read_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            door = self._door(Path(folder), gpus=[], gpu_must_be_confidential=True)
+            self.assertEqual(door.gpu_mode()["cc"], "none")
+            self.assertIn("has not said yet", door.gpu_refusal() or "")
+            # Its driver comes up: the GPUs are listed and the mode read, behind a call.
+            door._read_gpus = lambda: [{"name": "NVIDIA H100", "memoryGb": 80}]
+            door._read_gpu_mode = lambda gpus: {"cc": "on"} if gpus else {"cc": "none"}
+            door._gpu_mode_at = time.time() - 61
+            door.gpu_mode()
+            for _ in range(100):
+                if door.gpu_mode()["cc"] == "on":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(door.gpu_mode()["cc"], "on")
+            self.assertEqual(door.gpus, [{"name": "NVIDIA H100", "memoryGb": 80}])
+            self.assertIsNone(door.gpu_refusal())
+        # Behind a gateway nothing is refused for it, as before.
+        with tempfile.TemporaryDirectory() as folder:
+            door = self._door(Path(folder), gpus=[])
+            self.assertIsNone(door.gpu_refusal())
+
+    def test_a_mode_not_known_refuses_in_words_of_its_own(self):
+        from door.server import GPU_MODE_WORDS, GPU_WAIT_WORDS
+        with tempfile.TemporaryDirectory() as folder:
+            door = self._door(Path(folder), gpus=[{"name": "NVIDIA H100"}], gpu_mode={"cc": "unknown"}, gpu_must_be_confidential=True)
+            self.assertEqual(door.gpu_refusal(), GPU_WAIT_WORDS)
+            door._gpu_mode = {"cc": "off"}
+            self.assertEqual(door.gpu_refusal(), GPU_MODE_WORDS)
+
+
+class ConnectionCapTests(unittest.TestCase):
+    """With no gateway in front, the door counts its own connections."""
+
+    def test_one_address_cannot_take_every_connection(self):
+        from door import tlsdoor
+
+        class Quiet(tlsdoor.TlsDoorServer):
+            def finish_request(self, request, client_address):
+                held.wait(5)  # a caller that says nothing
+
+        held = threading.Event()
+        server = Quiet(("127.0.0.1", 0), None, None, max_connections=4, max_per_address=2)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        socks = []
+        try:
+            import socket as so
+            for _ in range(5):
+                c = so.create_connection(("127.0.0.1", server.server_address[1]), timeout=5)
+                socks.append(c)
+            for _ in range(100):
+                if sum(server._open.values()) == 2:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.1)
+            self.assertEqual(sum(server._open.values()), 2, "two are held, the rest were turned away at once")
+            # The ones turned away read the end of their connection.
+            closed = 0
+            for c in socks:
+                c.settimeout(0.3)
+                try:
+                    if c.recv(1) == b"":
+                        closed += 1
+                except (so.timeout, OSError):
+                    pass
+            self.assertEqual(closed, 3)
+        finally:
+            held.set()
+            for c in socks:
+                c.close()
+            server.shutdown()
+            server.server_close()
+        for _ in range(100):
+            if not server._open:
+                break
+            time.sleep(0.02)
+        self.assertEqual(server._open, {}, "each held one is counted out when it ends")
+
     def test_a_driver_that_cannot_be_asked_is_unknown(self):
         from door.server import read_gpu_mode
         got = read_gpu_mode([{"name": "NVIDIA H100"}])
@@ -930,7 +1065,13 @@ class OwnHttpsServerTests(unittest.TestCase):
             catalog, files = fake_catalog(root)
             door = Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
                         downloader=Downloader(files), machine_key=FakeMachineKey(), tls_pin=door_key.pin)
-            server = serve(door, 0, "127.0.0.1", tls=door_key)
+            # The key is loaded from memory alone; this machine may have no
+            # such place (a Mac), and then the test names a folder of its own.
+            in_memory = hasattr(os, "memfd_create") or os.path.isdir("/dev/shm")
+            if not in_memory:
+                with self.assertRaises(tlsdoor.TlsError):
+                    door_key.context()
+            server = serve(door, 0, "127.0.0.1", tls=door_key, tls_folder=None if in_memory else str(root))
             port = server.server_address[1]
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:

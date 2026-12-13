@@ -179,14 +179,23 @@ def read_gpu_mode(gpus: list[dict]) -> dict:
     if feature.returncode != 0 or "status" not in said.lower():
         return {"cc": "unknown", "why": "the GPU's driver did not say its confidential mode"}
     on = re.search(r"CC status:\s*ON\b", said, re.IGNORECASE) is not None
-    dev_on = re.search(r"DevTools Mode:\s*ON\b", dev, re.IGNORECASE) is not None
-    if on and not dev_on:
-        return {"cc": "on"}
-    return {"cc": "off", "why": "the GPU runs in developer mode" if on else "the GPU's confidential mode is off"}
+    if not on:
+        return {"cc": "off", "why": "the GPU's confidential mode is off"}
+    # "on" is said only when the driver also SAYS developer mode is off: an
+    # answer that failed, or that names no developer mode, is not that.
+    dev_said = re.search(r"DevTools Mode:\s*(ON|OFF)\b", dev, re.IGNORECASE)
+    if devtools.returncode != 0 or dev_said is None:
+        return {"cc": "unknown", "why": "the GPU's driver did not say whether it runs in developer mode"}
+    if dev_said.group(1).upper() == "ON":
+        return {"cc": "off", "why": "the GPU runs in developer mode"}
+    return {"cc": "on"}
 
 
 GPU_MODE_WORDS = ("this machine's GPU is not in confidential mode, so nothing of yours is loaded onto it: "
                   "tell us (Talk to us on agentgates.ai), and delete the machine")
+
+GPU_WAIT_WORDS = ("this machine's GPU has not said yet that it is in confidential mode, so nothing of yours is loaded onto it: "
+                  "ask again in a minute, and tell us (Talk to us on agentgates.ai) if it stays so")
 
 RENT_WORDS = ("this machine serves your model to renters through Agentgates, so it trains nothing and runs no code of yours: "
               "train on a training machine of your own, then list what it trained here")
@@ -231,6 +240,10 @@ class Door:
         self.api = api.rstrip("/")
         self.gpus = read_gpus() if gpus is None else gpus
         self._gpu_mode_at = time.time()
+        self._gpu_mode_reading = threading.Lock()
+        # A test's own readers; the door's are the driver's.
+        self._read_gpus = read_gpus
+        self._read_gpu_mode = read_gpu_mode
         if self._gpu_mode is None:
             self._gpu_mode = read_gpu_mode(self.gpus)
         self.nonces = Nonces(data_root / "door" / "nonces.log")
@@ -286,19 +299,42 @@ class Door:
             return {"quote": False, "why": str(err)[:200]}
 
     def gpu_mode(self) -> dict:
-        """The GPU's confidential mode as it was read when the door started,
-        read again, at most once a minute, while it is not known (the open
-        health check asks this and must never wait on the driver)."""
-        if self._gpu_mode.get("cc") == "unknown" and time.time() - self._gpu_mode_at >= 60:
+        """The GPU's confidential mode as it was last read. While it is not
+        known it is read again, at most once a minute, in a thread of its
+        own: no call waits on the driver, the open health check least of all
+        (its caller gives it a few seconds). Where the GPU must be
+        confidential, a machine that listed no GPU when its door started is
+        read again the same way: its driver may have come up since, and a
+        job could then reach a GPU nobody checked."""
+        cc = self._gpu_mode.get("cc")
+        stale = cc == "unknown" or (cc == "none" and self.gpu_must_be_confidential)
+        if stale and time.time() - self._gpu_mode_at >= 60 and self._gpu_mode_reading.acquire(blocking=False):
             self._gpu_mode_at = time.time()
-            self._gpu_mode = read_gpu_mode(self.gpus)
+            threading.Thread(target=self._reread_gpu_mode, name="gpu-mode", daemon=True).start()
         return self._gpu_mode
 
+    def _reread_gpu_mode(self) -> None:
+        try:
+            if not self.gpus:
+                self.gpus = self._read_gpus()
+            self._gpu_mode = self._read_gpu_mode(self.gpus)
+        except Exception as err:  # never takes the door down
+            self._gpu_mode = {"cc": "unknown", "why": f"the GPU's driver could not be asked ({type(err).__name__})"}
+        finally:
+            self._gpu_mode_at = time.time()
+            self._gpu_mode_reading.release()
+
     def gpu_refusal(self) -> str | None:
-        """Why nothing may be loaded onto this machine's GPU, or None."""
+        """Why nothing may be loaded onto this machine's GPU, or None. Where
+        the GPU must be confidential, only a driver that says so lets
+        anything on: a mode not read yet, or a machine that lists no GPU, is
+        not that."""
         if not self.gpu_must_be_confidential:
             return None
-        return None if self.gpu_mode().get("cc") in ("on", "none") else GPU_MODE_WORDS
+        cc = self.gpu_mode().get("cc")
+        if cc == "on":
+            return None
+        return GPU_MODE_WORDS if cc == "off" else GPU_WAIT_WORDS
 
     # ── status ──────────────────────────────────────────────────────────────
 
@@ -631,13 +667,15 @@ class Handler(BaseHTTPRequestHandler):
         self.route("DELETE")
 
 
-def serve(door: Door, port: int, host: str = "0.0.0.0", tls=None) -> ThreadingHTTPServer:
+def serve(door: Door, port: int, host: str = "0.0.0.0", tls=None, tls_folder: str | None = None) -> ThreadingHTTPServer:
     """The door's server: plain http behind a provider's gateway, or https
-    ended here with the door's own key (`tls`, a tlsdoor.DoorKey)."""
+    ended here with the door's own key (`tls`, a tlsdoor.DoorKey).
+    `tls_folder` is a test's own, on a machine with no memory-backed place to
+    load the key from; the door never passes one."""
     handler = type("BoundHandler", (Handler,), {"door": door})
     if tls is not None:
         from .tlsdoor import TlsDoorServer
-        return TlsDoorServer((host, port), handler, tls.context())
+        return TlsDoorServer((host, port), handler, tls.context(tls_folder))
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     return server

@@ -5,7 +5,9 @@ plain http behind it (server.serve). Where nothing stands in front, the door
 serves https itself, with a key it makes when it starts:
 
   the key      ECDSA P-256, made in this process, kept in the machine's memory
-               (/dev/shm) only as long as the door runs, never on its disk
+               only as long as the door runs, never on its disk: a machine
+               with no memory-backed place to load it from does not start
+               its door
   the cert     self-signed, for that key alone. No authority vouches for it
                and none has to: the machine's proof names the key
   the pin      "t1" + hex(SHA-256(the key's public half, as DER)): what the
@@ -23,7 +25,9 @@ answer through it (server.Handler.signed).
 
 The TLS handshake runs in each connection's own thread, never in the accept
 loop: a caller that opens a connection and says nothing holds one thread, not
-the door.
+the door. With no gateway in front, the door also keeps its own count: at most
+MAX_CONNECTIONS at once, and MAX_PER_ADDRESS from one address, so one caller
+that opens many and says nothing cannot take them all.
 """
 
 from __future__ import annotations
@@ -33,11 +37,14 @@ import hashlib
 import os
 import ssl
 import tempfile
+import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 PIN_PREFIX = "t1"
 HANDSHAKE_S = 20
+MAX_CONNECTIONS = 64
+MAX_PER_ADDRESS = 16
 
 
 class TlsError(Exception):
@@ -50,18 +57,48 @@ def pin_of_spki(spki_der: bytes) -> str:
 
 
 class DoorKey:
-    """The door's https key and its self-signed certificate, as files in the
-    machine's memory (ssl loads only files) that are removed once loaded."""
+    """The door's https key and its self-signed certificate. ssl loads only
+    files, so they are loaded from the machine's memory and nowhere else: a
+    file that exists only in memory (memfd), or one in /dev/shm removed once
+    loaded. A machine with neither does not get a door with its key on a
+    disk: context() refuses."""
 
     def __init__(self, cert_pem: bytes, key_pem: bytes, spki_der: bytes):
         self.cert_pem = cert_pem
         self.key_pem = key_pem
         self.pin = pin_of_spki(spki_der)
 
-    def context(self) -> ssl.SSLContext:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        folder = "/dev/shm" if os.path.isdir("/dev/shm") else None
+    def context(self, folder: str | None = None) -> ssl.SSLContext:
+        """`folder` is a test's own (a machine with no memory-backed place);
+        the door never passes one."""
+        def fresh() -> ssl.SSLContext:
+            made = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            made.minimum_version = ssl.TLSVersion.TLSv1_2
+            return made
+
+        ctx = fresh()
+        if folder is None and hasattr(os, "memfd_create") and os.path.isdir("/proc/self/fd"):
+            fds = []
+            try:
+                for name, pem in (("door-cert", self.cert_pem), ("door-key", self.key_pem)):
+                    fd = os.memfd_create(name)
+                    fds.append(fd)
+                    os.write(fd, pem)
+                ctx.load_cert_chain(f"/proc/self/fd/{fds[0]}", f"/proc/self/fd/{fds[1]}")
+                return ctx
+            except (OSError, ssl.SSLError):
+                # This machine does not load from such a file: /dev/shm below.
+                ctx = fresh()
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        if folder is None:
+            if not os.path.isdir("/dev/shm"):
+                raise TlsError("this machine has no memory-backed place to load the door's https key from, and it is never written to a disk")
+            folder = "/dev/shm"
         cert_fd, cert_path = tempfile.mkstemp(prefix="door-cert-", dir=folder)
         key_fd, key_path = tempfile.mkstemp(prefix="door-key-", dir=folder)
         try:
@@ -125,9 +162,47 @@ class TlsDoorServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, address, handler, context: ssl.SSLContext):
+    def __init__(self, address, handler, context: ssl.SSLContext, max_connections: int = MAX_CONNECTIONS, max_per_address: int = MAX_PER_ADDRESS):
         super().__init__(address, handler)
         self.tls_context = context
+        self.max_connections = max_connections
+        self.max_per_address = max_per_address
+        self._open: dict[str, int] = {}
+        self._open_lock = threading.Lock()
+
+    def _take(self, address: str) -> bool:
+        with self._open_lock:
+            if sum(self._open.values()) >= self.max_connections or self._open.get(address, 0) >= self.max_per_address:
+                return False
+            self._open[address] = self._open.get(address, 0) + 1
+            return True
+
+    def _give(self, address: str) -> None:
+        with self._open_lock:
+            left = self._open.get(address, 0) - 1
+            if left > 0:
+                self._open[address] = left
+            else:
+                self._open.pop(address, None)
+
+    def process_request(self, request, client_address):
+        # Full, or this address holds its share: turned away at once, and the
+        # door keeps answering everyone else.
+        address = str(client_address[0]) if client_address else ""
+        if not self._take(address):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._give(address)
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._give(str(client_address[0]) if client_address else "")
 
     def finish_request(self, request, client_address):
         request.settimeout(HANDSHAKE_S)
