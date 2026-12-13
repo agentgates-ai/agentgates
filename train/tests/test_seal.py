@@ -557,5 +557,87 @@ class DoorSealTests(DoorCase):
         return res.status, data
 
 
+class OwnHttpsKeyTests(unittest.TestCase):
+    """The door's own https key, made by the image's certificate library, and
+    the machine key's proof as a signed token that names both keys."""
+
+    def test_the_door_makes_a_key_whose_pin_is_the_keys_and_serves_https_with_it(self):
+        import http.client
+        import ssl
+        import threading
+        from door import attest, tlsdoor
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        made = tlsdoor.make_door_key()
+        cert = x509.load_pem_x509_certificate(made.cert_pem)
+        spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.assertEqual(made.pin, "t1" + hashlib.sha256(spki).hexdigest())
+        self.assertTrue(cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+        self.assertNotEqual(tlsdoor.make_door_key().pin, made.pin)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            catalog, files = fake_catalog(root)
+            door = Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                        downloader=Downloader(files), tls_pin=made.pin)
+            key = door.sealed.machine_key()
+            token = "h" * 40 + "." + "c" * 60 + "." + "s" * 40
+            key.token_proof = attest.TokenProof(key.public.raw(), made.pin, ask=lambda path, kind, nonces, sock: token)
+            server = serve(door, 0, "127.0.0.1", tls=made)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                # A caller that trusts this one certificate and nothing else:
+                # the connection holds only with the key the pin names.
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.load_verify_locations(cadata=made.cert_pem.decode())
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                path = f"/key?tls={made.pin}"
+                conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
+                res = conn.getresponse()
+                body = json.loads(res.read())
+                served = conn.sock.getpeercert(True)
+                conn.close()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(x509.load_der_x509_certificate(served).public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo), spki)
+                published = body["key"]
+                self.assertEqual(published["proof"], "token")
+                self.assertEqual(published["token"], token)
+                self.assertEqual(published["signer"], "intel")
+                self.assertEqual(published["publicKey"], key.public.text())
+                self.assertEqual(published["nonces"], [attest.key_nonce(key.public.raw()), made.pin])
+                self.assertNotIn("quote", published)
+                # Another door's certificate does not open this connection.
+                other = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                other.check_hostname = False
+                other.load_verify_locations(cadata=tlsdoor.make_door_key().cert_pem.decode())
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=other)
+                with self.assertRaises(ssl.SSLError):
+                    conn.request("GET", "/health")
+                conn.close()
+                # The open health check says the proof is there.
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                conn.request("GET", "/health")
+                health = json.loads(conn.getresponse().read())
+                conn.close()
+                self.assertEqual(health["seal"], {"quote": True})
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_a_machine_with_no_token_says_why(self):
+        from door import attest
+
+        def ask(path, kind, nonces, sock):
+            raise attest.AttestError("the machine's token service answered 500")
+
+        key = S.MachineKey()
+        key.token_proof = attest.TokenProof(key.public.raw(), "t1" + "ab" * 32, ask=ask)
+        published = key.published()
+        self.assertIsNone(published["token"])
+        self.assertIn("token service", published["why"])
+        self.assertEqual(key.health()["quote"], False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

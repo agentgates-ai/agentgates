@@ -39,6 +39,21 @@ method, its path with the query, a nonce used once, and a time within five
 minutes. A call with a body names the body's sha256 in its query, so the
 signature covers the body too.
 
+Where the door serves its own https (a machine with no gateway in front of
+it, tlsdoor.py), a call may name the https key it sees in its query
+(tls=<pin>), under the same signature. The door refuses a call that names
+another key: a party in the middle that ends the caller's connection with a
+key of its own gets nothing through. GET /key, the machine's proof, must name
+it there, since that is the call a caller makes before it has checked
+anything.
+
+A machine whose setup names a watcher (AGENTGATES_WATCH, an address:
+Agentgates' own key) answers GET /key to that signature too, so the proof is
+checked before the machine's paid time starts, and its open health check is
+asked over the https key the proof names. The watcher reads the proof and
+nothing else. On a machine that serves renters with its own https, the AI
+door reads the proof the same way, before it sends a renter's chat there.
+
 A machine whose setup names Agentgates' AI door (AGENTGATES_RENT_DOOR, an
 address) serves its owner's model to renters: other people's swarms ask it
 through that door, which counts their tokens, charges them and pays the
@@ -146,16 +161,61 @@ def read_gpus() -> list[dict]:
     return gpus
 
 
+def read_gpu_mode(gpus: list[dict]) -> dict:
+    """Whether the machine's GPUs run in NVIDIA's confidential mode, asked of
+    the driver (nvidia-smi conf-compute): {"cc": "on" | "off" | "unknown",
+    "why"}. A machine with no GPU answers "none". "on" is said only when the
+    driver says the feature is on and no developer mode is: in developer mode
+    the GPU's memory can be read from outside."""
+    if not gpus:
+        return {"cc": "none"}
+    try:
+        feature = subprocess.run(["nvidia-smi", "conf-compute", "-f"], capture_output=True, text=True, timeout=20)
+        devtools = subprocess.run(["nvidia-smi", "conf-compute", "-d"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as err:
+        return {"cc": "unknown", "why": f"the GPU's driver could not be asked ({type(err).__name__})"}
+    said = (feature.stdout or "") + (feature.stderr or "")
+    dev = (devtools.stdout or "") + (devtools.stderr or "")
+    if feature.returncode != 0 or "status" not in said.lower():
+        return {"cc": "unknown", "why": "the GPU's driver did not say its confidential mode"}
+    on = re.search(r"CC status:\s*ON\b", said, re.IGNORECASE) is not None
+    dev_on = re.search(r"DevTools Mode:\s*ON\b", dev, re.IGNORECASE) is not None
+    if on and not dev_on:
+        return {"cc": "on"}
+    return {"cc": "off", "why": "the GPU runs in developer mode" if on else "the GPU's confidential mode is off"}
+
+
+GPU_MODE_WORDS = ("this machine's GPU is not in confidential mode, so nothing of yours is loaded onto it: "
+                  "tell us (Talk to us on agentgates.ai), and delete the machine")
+
 RENT_WORDS = ("this machine serves your model to renters through Agentgates, so it trains nothing and runs no code of yours: "
               "train on a training machine of your own, then list what it trained here")
 
 
 class Door:
-    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None):
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
+                 watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
         self.owner = key
+        # Who else may read this machine's proof (GET /key), and nothing more:
+        # an EVM address set by the machine's setup, never by a call.
+        self.watch = None
+        if watch is not None:
+            watch_key = agauth.owner_key(watch)
+            if watch_key is None or not agauth.EVM_ADDRESS.fullmatch(watch.strip()):
+                raise SystemExit("AGENTGATES_WATCH must be an EVM address")
+            if watch_key != key:
+                self.watch = watch_key
+        # The pin of the door's own https key, where it serves https itself.
+        self.tls_pin = tls_pin
+        # Where the machine's GPU must be in confidential mode before a job
+        # or a model is loaded onto it (a machine with no gateway in front of
+        # it); elsewhere its mode is said on /health and nothing is refused
+        # for it yet.
+        self.gpu_must_be_confidential = gpu_must_be_confidential
+        self._gpu_mode = gpu_mode
         # The AI door that asks for renters (an EVM address), or None: a
         # training machine. Set by the machine's setup, never by a call.
         self.rent = None
@@ -170,6 +230,9 @@ class Door:
         self.version = version
         self.api = api.rstrip("/")
         self.gpus = read_gpus() if gpus is None else gpus
+        self._gpu_mode_at = time.time()
+        if self._gpu_mode is None:
+            self._gpu_mode = read_gpu_mode(self.gpus)
         self.nonces = Nonces(data_root / "door" / "nonces.log")
         self.grant_path = data_root / "door" / "grant.json"
         kwargs = {"downloader": downloader} if downloader else {}
@@ -222,6 +285,21 @@ class Door:
         except SealError as err:
             return {"quote": False, "why": str(err)[:200]}
 
+    def gpu_mode(self) -> dict:
+        """The GPU's confidential mode as it was read when the door started,
+        read again, at most once a minute, while it is not known (the open
+        health check asks this and must never wait on the driver)."""
+        if self._gpu_mode.get("cc") == "unknown" and time.time() - self._gpu_mode_at >= 60:
+            self._gpu_mode_at = time.time()
+            self._gpu_mode = read_gpu_mode(self.gpus)
+        return self._gpu_mode
+
+    def gpu_refusal(self) -> str | None:
+        """Why nothing may be loaded onto this machine's GPU, or None."""
+        if not self.gpu_must_be_confidential:
+            return None
+        return None if self.gpu_mode().get("cc") in ("on", "none") else GPU_MODE_WORDS
+
     # ── status ──────────────────────────────────────────────────────────────
 
     def status(self) -> dict:
@@ -237,6 +315,7 @@ class Door:
             "serving": self.serving.state(),
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
             "rent": {"door": self.rent} if self.rent else None,
+            "gpuMode": self.gpu_mode(),
         }
 
 
@@ -295,9 +374,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── the owner's signature ───────────────────────────────────────────────
 
-    def signed(self, door_ok: bool = False) -> str | None:
-        """Who signed this call: "owner", or "door" (Agentgates' AI door,
-        asking for a renter) where `door_ok`; None once refused."""
+    def signed(self, door_ok: bool = False, watch_ok: bool = False) -> str | None:
+        """Who signed this call: "owner", "door" (Agentgates' AI door, asking
+        for a renter) where `door_ok`, or "watch" (the watcher the machine's
+        setup names) where `watch_ok`; None once refused."""
         claims = agauth.decode_header(self.headers.get("X-Wallet-Auth"))
         if claims is None:
             self.refuse(401, "sign this call with the owner's wallet (X-Wallet-Auth): agentgates train does it", "signature_required")
@@ -307,6 +387,12 @@ class Handler(BaseHTTPRequestHandler):
             signer = "owner"
         elif door_ok and self.door.rent is not None and who == self.door.rent:
             signer = "door"
+        elif watch_ok and who is not None and (who == self.door.watch or (self.door.tls_pin is not None and self.door.rent is not None and who == self.door.rent)):
+            # The watcher the setup names; and, where the door serves its own
+            # https, the AI door of a machine that serves renters: it checks
+            # this proof before it sends a renter's chat here. Behind a
+            # provider's gateway the AI door reads no proof, as before.
+            signer = "watch"
         else:
             self.refuse(403, "this machine answers only its owner's wallet", "not_owner")
             return None
@@ -315,6 +401,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if not agauth.signature_holds(claims, self.command, self.path):
             self.refuse(401, "the signature does not hold for this call", "bad_signature")
+            return None
+        # The https key the caller says it sees, under its signature: another
+        # key than this door's means something stands in between.
+        named = (parse_qs(urlsplit(self.path).query).get("tls") or [None])[0]
+        if named is not None and self.door.tls_pin is not None and named != self.door.tls_pin:
+            self.refuse(421, "this call names another https key than this machine's: something stands between you and it", "wrong_tls_key")
             return None
         if not self.door.nonces.take(claims["nonce"]):
             self.refuse(401, "this signature was used already: sign each call once", "nonce_used")
@@ -356,16 +448,27 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parts.query)
         if method == "GET" and path in ("/", "/health"):
             self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "rent": self.door.rent is not None,
-                                 "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health()})
+                                 "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health(),
+                                 "gpuMode": self.door.gpu_mode().get("cc")})
             return
         seg = [s for s in path.split("/") if s]
         # On a machine that serves renters, the AI door asks the chat and
         # reads what is served; every other call is the owner's alone.
         door_ok = (method == "POST" and seg == ["v1", "chat", "completions"]) or (method == "GET" and seg == ["serve"])
-        signer = self.signed(door_ok)
+        # The machine's proof is also the watcher's to read (and, on a
+        # machine that serves renters, the AI door's, which sends them here).
+        proof_call = method == "GET" and seg == ["key"]
+        signer = self.signed(door_ok, watch_ok=proof_call)
         if signer is None:
             return
         d = self.door
+        if proof_call and d.tls_pin is not None and "tls" not in query:
+            return self.refuse(400, "name the https key your connection sees (tls=<pin>) when you ask this machine for its proof", "tls_key_required")
+        # Nothing is loaded onto a GPU that is not in confidential mode, where
+        # the door holds that line: a job, a model served, a model opened.
+        loads = (method == "POST" and (seg == ["jobs"] or seg == ["serve"] or (len(seg) == 3 and seg[0] == "sealed" and seg[2] == "open")))
+        if loads and d.gpu_refusal() is not None:
+            return self.refuse(409, d.gpu_refusal(), "gpu_not_confidential")
         if d.rent is not None and self.rent_refused(method, seg):
             return self.refuse(409, RENT_WORDS, "rent_machine")
         try:
@@ -528,8 +631,13 @@ class Handler(BaseHTTPRequestHandler):
         self.route("DELETE")
 
 
-def serve(door: Door, port: int, host: str = "0.0.0.0") -> ThreadingHTTPServer:
+def serve(door: Door, port: int, host: str = "0.0.0.0", tls=None) -> ThreadingHTTPServer:
+    """The door's server: plain http behind a provider's gateway, or https
+    ended here with the door's own key (`tls`, a tlsdoor.DoorKey)."""
     handler = type("BoundHandler", (Handler,), {"door": door})
+    if tls is not None:
+        from .tlsdoor import TlsDoorServer
+        return TlsDoorServer((host, port), handler, tls.context())
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     return server

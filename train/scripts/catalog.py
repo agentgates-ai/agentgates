@@ -23,8 +23,8 @@ UA = {"User-Agent": "agentgates-train-catalog"}
 HUB = "https://huggingface.co"
 
 # GPU memory a machine's one GPU holds, in GB, and how many GPUs each plan has.
-GPU_GB = {"h200": 141, "b300": 288}
-SHAPES = ["1xh200", "8xh200", "1xb300", "2xb300", "4xb300", "8xb300"]
+GPU_GB = {"h100": 80, "h200": 141, "b300": 288}
+SHAPES = ["1xh100", "1xh200", "8xh200", "1xb300", "2xb300", "4xb300", "8xb300"]
 # Training with adapters holds the weights and about a quarter more on each
 # GPU; every weight trained (Adam, bf16) about eight times the weights.
 LORA_ROOM = 1.25

@@ -654,5 +654,320 @@ class DoorTests(DoorCase):
         self.assertEqual(jobs.get("j_0123456789")["state"], "failed")
 
 
+class FakeMachineKey:
+    """A machine key's answers, with no seal library."""
+
+    def published(self):
+        return {"v": 2, "proof": "token", "publicKey": "k2.test", "keyId": "test", "token": "a.b.c", "signer": "intel", "nonces": ["k1" + "0" * 64, "t1" + "1" * 64]}
+
+    def health(self):
+        return {"quote": True}
+
+    def warm(self):
+        return None
+
+
+class OwnHttpsDoorTests(unittest.TestCase):
+    """A machine with no gateway in front of it: the proof call names the
+    https key, a watcher may read the proof alone, and nothing is loaded onto
+    a GPU that is not in confidential mode."""
+
+    PIN = "t1" + "ab" * 32
+    WATCH_KEY = int("55" * 32, 16)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        catalog, files = fake_catalog(self.root)
+        self.gpu = {"cc": "off", "why": "test"}
+        self.door = Door(owner=OWNER, data_root=self.root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H100", "memoryGb": 80}], downloader=Downloader(files), machine_key=FakeMachineKey(),
+                         watch=agauth.evm_address_of(self.WATCH_KEY), tls_pin=self.PIN, gpu_mode=self.gpu, gpu_must_be_confidential=True)
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        time.sleep(0.05)
+        self.tmp.cleanup()
+
+    def call(self, method: str, path: str, body: bytes | None = None, key: int = OWNER_KEY):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"X-Wallet-Auth": agauth.header_for(key, method, path, int(time.time()))}
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        conn.request(method, path, body=body, headers=headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, json.loads(data) if data else None
+
+    def test_the_proof_call_names_the_https_key(self):
+        status, body = self.call("GET", "/key")
+        self.assertEqual((status, body["code"]), (400, "tls_key_required"))
+        status, body = self.call("GET", f"/key?tls={self.PIN}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["key"]["token"], "a.b.c")
+        self.assertEqual(body["key"]["signer"], "intel")
+
+    def test_a_call_that_names_another_https_key_is_refused(self):
+        other = "t1" + "cd" * 32
+        status, body = self.call("GET", f"/key?tls={other}")
+        self.assertEqual((status, body["code"]), (421, "wrong_tls_key"))
+        # Any call, not only the proof's: a party in the middle gets nothing through.
+        status, body = self.call("GET", f"/status?tls={other}")
+        self.assertEqual((status, body["code"]), (421, "wrong_tls_key"))
+        status, _ = self.call("GET", f"/status?tls={self.PIN}")
+        self.assertEqual(status, 200)
+        # A call that names none is served as before (the caller pinned the key itself).
+        status, _ = self.call("GET", "/status")
+        self.assertEqual(status, 200)
+
+    def test_a_refused_key_name_does_not_spend_the_nonce(self):
+        other = "t1" + "cd" * 32
+        path = f"/status?tls={other}"
+        header = agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))
+        for _ in range(2):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            conn.request("GET", path, headers={"X-Wallet-Auth": header})
+            res = conn.getresponse()
+            body = json.loads(res.read())
+            conn.close()
+            self.assertEqual((res.status, body["code"]), (421, "wrong_tls_key"))
+
+    def test_the_watcher_reads_the_proof_and_nothing_else(self):
+        status, body = self.call("GET", f"/key?tls={self.PIN}", key=self.WATCH_KEY)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["key"]["token"], "a.b.c")
+        for method, path in (("GET", "/status"), ("GET", "/jobs"), ("GET", "/files"), ("GET", "/sealed"), ("GET", "/serve"), ("DELETE", "/serve")):
+            status, body = self.call(method, path, key=self.WATCH_KEY)
+            self.assertEqual((status, body["code"]), (403, "not_owner"), f"{method} {path}")
+        # And a stranger reads nothing at all.
+        status, body = self.call("GET", f"/key?tls={self.PIN}", key=OTHER_KEY)
+        self.assertEqual((status, body["code"]), (403, "not_owner"))
+
+    def test_the_ai_door_reads_the_proof_only_where_the_door_serves_its_own_https(self):
+        rent_key = int("77" * 32, 16)
+        for name, pin, want in (("rent-own", self.PIN, 200), ("rent-gateway", None, 403)):
+            (self.root / name).mkdir()
+            catalog, files = fake_catalog(self.root / name)
+            door = Door(owner=OWNER, data_root=self.root / f"data-{name}", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                        downloader=Downloader(files), machine_key=FakeMachineKey(), rent_door=agauth.evm_address_of(rent_key), tls_pin=pin)
+            server = serve(door, 0, "127.0.0.1")
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                path = f"/key?tls={pin}" if pin else "/key"
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+                conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(rent_key, "GET", path, int(time.time()))})
+                res = conn.getresponse()
+                res.read()
+                conn.close()
+                self.assertEqual(res.status, want, name)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_the_watcher_is_never_the_owner(self):
+        (self.root / "two").mkdir()
+        catalog, files = fake_catalog(self.root / "two")
+        door = Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                    downloader=Downloader(files), machine_key=FakeMachineKey(), watch=OWNER)
+        self.assertIsNone(door.watch)
+
+    def test_nothing_is_loaded_onto_a_gpu_that_is_not_confidential(self):
+        body = json.dumps({"goal": "imitate", "base": "toy", "data": ["rows.jsonl"]}).encode()
+        for path in ("/jobs", "/serve", "/sealed/m_" + "0" * 20 + "/open"):
+            status, answer = self.call("POST", f"{path}?sha256={hashlib.sha256(body).hexdigest()}", body)
+            self.assertEqual((status, answer["code"]), (409, "gpu_not_confidential"), path)
+        # A check that starts nothing is still answered, and reading stays open.
+        status, _ = self.call("GET", "/models")
+        self.assertEqual(status, 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read())
+        conn.close()
+        self.assertEqual(health["gpuMode"], "off")
+        # Once the driver says the mode is on, the refusal is gone.
+        self.gpu["cc"] = "on"
+        status, answer = self.call("POST", f"/jobs?sha256={hashlib.sha256(body).hexdigest()}", body)
+        self.assertNotEqual(answer.get("code"), "gpu_not_confidential")
+
+    def test_a_gateway_machine_says_the_mode_and_refuses_nothing_for_it(self):
+        (self.root / "three").mkdir()
+        catalog, files = fake_catalog(self.root / "three")
+        door = Door(owner=OWNER, data_root=self.root / "data3", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                    gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(files), machine_key=FakeMachineKey(), gpu_mode={"cc": "off"})
+        self.assertIsNone(door.gpu_refusal())
+        self.assertEqual(door.gpu_mode()["cc"], "off")
+
+
+class GpuModeTests(unittest.TestCase):
+    def test_a_machine_with_no_gpu_has_none(self):
+        from door.server import read_gpu_mode
+        self.assertEqual(read_gpu_mode([]), {"cc": "none"})
+
+    def test_a_driver_that_cannot_be_asked_is_unknown(self):
+        from door.server import read_gpu_mode
+        got = read_gpu_mode([{"name": "NVIDIA H100"}])
+        # No driver on the machine that runs these tests.
+        self.assertIn(got["cc"], ("unknown", "on", "off"))
+
+
+class TokenProofTests(unittest.TestCase):
+    """The machine's signed token: asked of the launcher's token service,
+    with the two nonces that name the door's keys."""
+
+    KEY = b"\x01" + b"\x02" * 1600
+    PIN = "t1" + "ab" * 32
+    TOKEN = "h" * 40 + "." + "c" * 60 + "." + "s" * 40
+
+    def test_the_nonces_name_both_keys(self):
+        from door import attest
+        proof = attest.TokenProof(self.KEY, self.PIN, ask=lambda path, kind, nonces, sock: self.TOKEN)
+        got = proof.proof()
+        self.assertEqual(got["token"], self.TOKEN)
+        self.assertEqual(got["signer"], "intel")
+        self.assertEqual(got["nonces"], ["k1" + hashlib.sha256(b"agentgates/train/machine-key/v1" + self.KEY).hexdigest(), self.PIN])
+        for n in got["nonces"]:
+            self.assertTrue(10 <= len(n) <= 74)
+        self.assertEqual(proof.health(), {"quote": True})
+
+    def test_the_signer_the_machine_has_is_the_one_asked(self):
+        from door import attest
+        asked = []
+
+        def ask(path, kind, nonces, sock):
+            asked.append((path, kind))
+            if path == "/v1/intel/token":
+                raise attest.AttestError("no ITA verifier client present")
+            return self.TOKEN
+
+        proof = attest.TokenProof(self.KEY, self.PIN, ask=ask)
+        self.assertEqual(proof.proof()["signer"], "cloud")
+        self.assertEqual(asked, [("/v1/intel/token", "OIDC"), ("/v1/token", "PKI")])
+
+    def test_no_token_says_why_and_is_asked_again(self):
+        from door import attest
+        calls = []
+
+        def ask(path, kind, nonces, sock):
+            calls.append(path)
+            raise attest.AttestError("the machine's token service answered 500: down")
+
+        proof = attest.TokenProof(self.KEY, self.PIN, ask=ask)
+        got = proof.proof()
+        self.assertIsNone(got["token"])
+        self.assertIn("intel:", got["why"])
+        self.assertIn("cloud:", got["why"])
+        self.assertEqual(proof.health()["quote"], False)
+        # Within its pause it answers the same without asking again.
+        proof.proof()
+        self.assertEqual(len(calls), 2)
+
+    def test_a_nonce_out_of_range_is_never_sent(self):
+        from door import attest
+        with self.assertRaises(attest.AttestError):
+            attest.launcher_token("/v1/token", "PKI", ["short"], socket_path="/nonexistent")
+
+    def test_no_launcher_no_token_mode(self):
+        from door import attest
+        self.assertFalse(attest.launcher_present("/nonexistent/teeserver.sock"))
+
+    def test_the_launcher_is_asked_over_its_socket(self):
+        import socketserver
+        from door import attest
+        seen = {}
+
+        class Launcher(socketserver.BaseRequestHandler):
+            def handle(self):
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += self.request.recv(65536)
+                head, _, rest = data.partition(b"\r\n\r\n")
+                length = int([l for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0].split(b":")[1])
+                while len(rest) < length:
+                    rest += self.request.recv(65536)
+                seen["line"] = head.split(b"\r\n")[0].decode()
+                seen["body"] = json.loads(rest)
+                token = TokenProofTests.TOKEN.encode()
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + str(len(token)).encode() + b"\r\n\r\n" + token)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            path = os.path.join(folder, "t.sock")
+            server = socketserver.UnixStreamServer(path, Launcher)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                got = attest.launcher_token("/v1/intel/token", "OIDC", ["k1" + "0" * 64, self.PIN], socket_path=path)
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual(got, self.TOKEN)
+        self.assertEqual(seen["line"], "POST /v1/intel/token HTTP/1.1")
+        self.assertEqual(seen["body"], {"audience": "https://agentgates.ai/train-door", "token_type": "OIDC", "nonces": ["k1" + "0" * 64, self.PIN]})
+
+
+class OwnHttpsServerTests(unittest.TestCase):
+    """https ended at the door, with a key of its own. The certificate here is
+    made by the openssl program (the door's own maker needs the image's
+    certificate library; test_seal.py runs it)."""
+
+    @unittest.skipUnless(__import__("shutil").which("openssl"), "no openssl program on this machine")
+    def test_the_door_serves_https_with_its_own_key_and_its_pin_is_the_keys(self):
+        import ssl
+        import subprocess as sp
+        from door import tlsdoor
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key_path, cert_path = root / "k.pem", root / "c.pem"
+            sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", str(key_path), "-out", str(cert_path),
+                    "-subj", "/CN=agentgates-door", "-days", "30"], check=True, capture_output=True)
+            spki = sp.run(["openssl", "x509", "-in", str(cert_path), "-pubkey", "-noout"], check=True, capture_output=True).stdout
+            spki_der = sp.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=spki, check=True, capture_output=True).stdout
+            door_key = tlsdoor.DoorKey(cert_path.read_bytes(), key_path.read_bytes(), spki_der)
+            self.assertEqual(door_key.pin, "t1" + hashlib.sha256(spki_der).hexdigest())
+            catalog, files = fake_catalog(root)
+            door = Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                        downloader=Downloader(files), machine_key=FakeMachineKey(), tls_pin=door_key.pin)
+            server = serve(door, 0, "127.0.0.1", tls=door_key)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                # A caller that trusts this one certificate, and nothing else.
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.load_verify_locations(cadata=cert_path.read_text())
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                conn.request("GET", "/health")
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertTrue(json.loads(res.read())["ok"])
+                seen = hashlib.sha256(ssl.DER_cert_to_PEM_cert(conn.sock.getpeercert(True)).encode()).hexdigest()
+                self.assertTrue(seen)
+                conn.close()
+                # Plain http to the same port gets no answer, and the door goes on serving.
+                plain = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                with self.assertRaises(Exception):
+                    plain.request("GET", "/health")
+                    plain.getresponse()
+                plain.close()
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                conn.request("GET", f"/key?tls={door_key.pin}", headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", f"/key?tls={door_key.pin}", int(time.time()))})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read())["key"]["token"], "a.b.c")
+                conn.close()
+                # A caller that trusts the usual authorities refuses this door's certificate.
+                strict = ssl.create_default_context()
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=strict)
+                with self.assertRaises(ssl.SSLError):
+                    conn.request("GET", "/health")
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

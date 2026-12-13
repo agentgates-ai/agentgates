@@ -585,7 +585,7 @@ class MachineKey:
     a new key; a grant to the old one opens nothing and the owner grants again
     (what was opened stays opened)."""
 
-    def __init__(self, socket_path: str | None = None, quote_fn=None):
+    def __init__(self, socket_path: str | None = None, quote_fn=None, token_proof=None):
         root = bytearray(secrets.token_bytes(32))
         try:
             self.key = key_from_root(bytes(root), MACHINE_KEY_PURPOSE)
@@ -594,6 +594,10 @@ class MachineKey:
                 root[i] = 0
         self.socket_path = socket_path or os.environ.get("AGENTGATES_DSTACK_SOCKET", DSTACK_SOCKET)
         self.quote_fn = quote_fn
+        # A machine with no gateway in front of it proves its keys with a
+        # token an attestation service signs (attest.TokenProof), set once
+        # the door has its https key; None where the proof is a quote.
+        self.token_proof = token_proof
         self.lock = threading.Lock()
         self.answer: dict | None = None
         self.failure: str | None = None
@@ -610,7 +614,25 @@ class MachineKey:
 
     def published(self) -> dict:
         """The key, the label its quote binds it under, the quote, the boot
-        record and the machine's setup as it measured it. Asked once."""
+        record and the machine's setup as it measured it. Asked once.
+
+        On a machine that proves itself with a signed token: the key, the
+        token, who signed it and the two values it carries (this key's, and
+        the door's https key's). The token is renewed while the door runs, so
+        this answer is made each time."""
+        if self.token_proof is not None:
+            proof = self.token_proof.proof()
+            base = {
+                "v": 2,
+                "proof": "token",
+                "suite": SUITE_NAME,
+                "publicKey": self.public.text(),
+                "keyId": self.public.key_id(),
+                "label": MACHINE_KEY_LABEL,
+            }
+            if not proof.get("token"):
+                return {**base, "token": None, "why": str(proof.get("why") or "the machine's token service gave no token")}
+            return {**base, "token": proof["token"], "signer": proof["signer"], "nonces": proof["nonces"]}
         with self.lock:
             if self.answer is not None:
                 return self.answer
@@ -654,6 +676,9 @@ class MachineKey:
     def warm(self) -> None:
         """Asks the quote service in the background (at the door's start, and
         again a minute after a failure), so /health never waits on it."""
+        if self.token_proof is not None:
+            threading.Thread(target=self.token_proof.proof, name="proof-token-first", daemon=True).start()
+            return
         with self._warm_lock:
             if self.answer is not None or (self._warming is not None and self._warming.is_alive()):
                 return
@@ -665,6 +690,8 @@ class MachineKey:
     def health(self) -> dict:
         """What /health says of the seal key, never waiting: a quote, none
         (and why), or still asked."""
+        if self.token_proof is not None:
+            return self.token_proof.health()
         a = self.answer
         if a is not None:
             return {"quote": True} if a.get("quote") else {"quote": False, "why": str(a.get("why") or "the quote service gave no quote")[:200]}

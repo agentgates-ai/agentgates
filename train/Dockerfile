@@ -20,6 +20,12 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/data/hf \
     AGENTGATES_TRAIN_DATA=/data \
     AGENTGATES_TRAIN_VERSION=${VERSION}
+# Where a container system hands the GPU's driver to its one container as two
+# folders of the host's (a machine with no gateway in front of it), instead of
+# through a container runtime of NVIDIA's: its programs and its libraries are
+# found there. Folders that do not exist change nothing.
+ENV PATH=/usr/local/nvidia/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib
 
 COPY requirements.lock /opt/train/requirements.lock
 # The base ships `spin`, a tool for building packages that this image never
@@ -39,6 +45,16 @@ LABEL org.opencontainers.image.source="https://github.com/agentgates-ai/agentgat
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 
+# The settings whoever starts this image on a machine with no gateway may
+# pass it, and no other: who owns the machine, which API it reads, the AI
+# door it serves renters for, and who else may read its proof. The machine's
+# proof names each one as it was passed, so the owner's computer checks them.
+# Its command cannot be changed, and its output is sent nowhere.
+LABEL tee.launch_policy.allow_env_override="AGENTGATES_OWNER,AGENTGATES_API,AGENTGATES_RENT_DOOR,AGENTGATES_WATCH" \
+      tee.launch_policy.allow_cmd_override="false" \
+      tee.launch_policy.log_redirect="never"
+
 WORKDIR /opt/train
-EXPOSE 8080
+# 8080: the door behind a provider's gateway. 8443: the door's own https.
+EXPOSE 8080 8443
 CMD ["python3", "-m", "door"]
