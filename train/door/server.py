@@ -227,6 +227,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > JSON_MAX:
             raise JobError("the body is over 1 MB", 413, "too_large")
         body = self.rfile.read(length) if length else b""
+        self.body_read = True
         named = self.body_hash()
         if named != hashlib.sha256(body).hexdigest():
             raise JobError("the call's sha256 query must name its body's hash", code="sha256_mismatch")
@@ -235,6 +236,16 @@ class Handler(BaseHTTPRequestHandler):
     # ── routes ──────────────────────────────────────────────────────────────
 
     def route(self, method: str) -> None:
+        self.body_read = False
+        try:
+            self._route(method)
+        finally:
+            # A body this call did not read would be read as the next call on
+            # the same connection: close it instead.
+            if not self.body_read and int(self.headers.get("Content-Length") or 0) > 0:
+                self.close_connection = True
+
+    def _route(self, method: str) -> None:
         parts = urlsplit(self.path)
         path = parts.path
         query = parse_qs(parts.query)
@@ -299,7 +310,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding"):
                 return self.refuse(411, "send the file with a Content-Length", "length_required")
             length = int(self.headers.get("Content-Length") or 0)
-            return self.send_json(201, {"file": d.files.put(name, self.rfile, length, self.body_hash() or "")})
+            kept = d.files.put(name, self.rfile, length, self.body_hash() or "")
+            self.body_read = True
+            return self.send_json(201, {"file": kept})
         if method == "GET":
             info = d.files.info(name)
             return self.send_json(200, {"file": info}) if info else self.refuse(404, f'no file "{name}"', "unknown_file")
