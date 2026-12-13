@@ -309,6 +309,39 @@ class SealedWeightsTests(unittest.TestCase):
             self.assertEqual(S.content_key_with(mk, v["manifest"], grant=v["grant"], machine_key_id=mk.public.key_id()).hex(), v["contentKeyHex"])
 
 
+class FromMachineTests(unittest.TestCase):
+    def test_a_sealed_model_for_the_cli_to_open(self):
+        """With SEALED_OUT set (the workflow's seal job), a model this code
+        sealed with its own randomness is written out for the CLI's test to
+        open (Agentgates-AI-CLI test/fixtures/sealed-weights-from-machine.json)."""
+        out = os.environ.get("SEALED_OUT")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "output"
+            src.mkdir()
+            plain = {"adapter_config.json": b'{"r": 4}', "adapter_model.safetensors": os.urandom(9000), "empty.txt": b"", "nested/model.json": b'{"goal": "imitate"}'}
+            for name, data in plain.items():
+                (src / name).parent.mkdir(parents=True, exist_ok=True)
+                (src / name).write_bytes(data)
+            root = hashlib.sha256(b"machine-sealed owner root").digest()
+            owner = "0x" + "ab" * 20
+            purpose = f"agentgates.ai/account-seal|{owner}"
+            key = S.key_from_root(root, purpose)
+            m = S.seal_output(src, Path(tmp) / "sealed", owner, key.public, job="j_aaaaaaaaaa", chunk=4096)
+            folder = Path(tmp) / "sealed" / m["model"]
+            S.open_sealed(folder, Path(tmp) / "back", S.content_key_with(key, S.read_manifest(folder)))
+            for name, data in plain.items():
+                self.assertEqual((Path(tmp) / "back" / name).read_bytes(), data)
+            if out:
+                Path(out).mkdir(parents=True, exist_ok=True)
+                (Path(out) / "sealed-weights-from-machine.json").write_text(json.dumps({
+                    "about": "A sealed model the training machine's code sealed (train/door/seal.py, its own randomness), for the CLI's test to open.",
+                    "ownerRootHex": root.hex(), "ownerPurpose": purpose, "ownerPublicKey": key.public.text(),
+                    "manifest": json.loads((folder / S.MANIFEST).read_text()),
+                    "sealedFiles": {f["sealed"]: (folder / f["sealed"]).read_bytes().hex() for f in m["files"]},
+                    "plainFiles": {name: data.hex() for name, data in plain.items()},
+                }, indent=1))
+
+
 SEAL_TRAINER = r'''
 import json, sys, os
 job = json.load(open(sys.argv[1]))

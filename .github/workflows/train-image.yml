@@ -60,7 +60,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install --quiet "$(grep -E '^cryptography==' train/requirements.lock | cut -d' ' -f1)"
-      - run: cd train && AGENTGATES_DOOR_QUIET=1 python3 -I tests/test_seal.py
+      - run: cd train && AGENTGATES_DOOR_QUIET=1 SEALED_OUT="$RUNNER_TEMP/sealed" python3 -I tests/test_seal.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sealed-weights-from-machine
+          path: ${{ runner.temp }}/sealed/sealed-weights-from-machine.json
 
   lock:
     name: Write requirements.lock
