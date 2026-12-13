@@ -72,7 +72,7 @@ jobs:
   image:
     name: Build, check, publish
     needs: door
-    if: "!(github.event_name == 'workflow_dispatch' && inputs.relock) && hashFiles('train/requirements.lock') != ''"
+    if: "!(github.event_name == 'workflow_dispatch' && inputs.relock)"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -84,6 +84,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: The lock is this requirements.in's, on this base
         run: |
+          test -f train/requirements.lock || { echo "no requirements.lock yet: run this workflow with relock and commit the file it uploads"; exit 1; }
           want=$(sha256sum train/requirements.in | cut -d' ' -f1)
           grep -q "^# from requirements.in sha256 $want$" train/requirements.lock || { echo "requirements.lock was not written from this requirements.in: run this workflow with relock"; exit 1; }
           grep -qF "# base: $BASE" train/requirements.lock || { echo "requirements.lock was written for another base"; exit 1; }
