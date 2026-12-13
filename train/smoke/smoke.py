@@ -219,7 +219,7 @@ def listed_models_load(work: Path) -> list[str]:
             names = {f["name"] for f in m["files"]}
             if names & {"processor_config.json", "preprocessor_config.json"}:
                 AutoProcessor.from_pretrained(folder, trust_remote_code=False)
-            print(f"{m['id']:40} tokenizer, config, template{' and processor' if names & {'processor_config.json', 'preprocessor_config.json'} else ''} load; a tool call reads back through its template")
+            print(f"{m['id']:40} tokenizer, config, template{' and processor' if names & {'processor_config.json', 'preprocessor_config.json'} else ''} load; a tool call reads back through its template; a kept turn's examples read as the model is served, their calls read back")
         except Exception as err:  # noqa: BLE001
             failures.append(f"{m['id']}: {type(err).__name__}: {str(err)[:400]}")
     return failures
