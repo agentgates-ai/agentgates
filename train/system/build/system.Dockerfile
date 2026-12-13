@@ -20,12 +20,14 @@
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS base
 
 ARG APT_SNAPSHOT=20261210T000000Z
-ARG NVIDIA_DRIVER=595.58.03
-ARG NVIDIA_DRIVER_DEB=595.58.03-1ubuntu1
-ARG NVATTEST_DEB=2.1.0.1795211591-1
 # NVIDIA's package signing key, as its repository publishes it (3bf863cc.pub).
 ARG NVIDIA_KEY_SHA256=7eb71103e32e813ea3e1c06bdb01b143f36feb8d83ecac2b0c11c9273f9e6822
-ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC
+# The driver and the attestation tool, each at one version, for every stage
+# below (a stage keeps its parent's environment, not its build arguments).
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC \
+    NVIDIA_DRIVER=595.58.03 \
+    NVIDIA_DRIVER_DEB=595.58.03-1ubuntu1 \
+    NVATTEST_DEB=2.1.0.1795211591-1
 
 # Ubuntu's archive as it stood on one day: the same packages at every build.
 RUN printf 'APT::Snapshot "%s";\nAPT::Install-Recommends "false";\nAPT::Install-Suggests "false";\nAcquire::Retries "4";\n' "$APT_SNAPSHOT" > /etc/apt/apt.conf.d/50agentgates \

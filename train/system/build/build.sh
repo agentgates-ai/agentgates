@@ -26,8 +26,8 @@
 set -euo pipefail
 
 IMAGE="${1:?the training image, by digest}"
-IMAGE_VERSION="${2:?the training image's version}"
-SYSTEM_VERSION="${3:?the system's version}"
+IMAGE_VERSION="${2:?the version of the training image}"
+SYSTEM_VERSION="${3:?the version of the system}"
 OUT="${4:?an output folder}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -62,7 +62,7 @@ rm -rf "$WORK"; mkdir -p "$WORK" "$OUT"
 
 # ── 1. The system's files, from its Dockerfile ───────────────────────────────
 say "the system's files"
-docker build --quiet --build-arg SYSTEM_VERSION="$SYSTEM_VERSION" --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" -f "$HERE/system.Dockerfile" -t agentgates-system:build "$ROOT"
+docker build --progress=plain --build-arg SYSTEM_VERSION="$SYSTEM_VERSION" -f "$HERE/system.Dockerfile" -t agentgates-system:build "$ROOT"
 cid=$(docker create agentgates-system:build /bin/true)
 mkdir -p "$WORK/sysroot"
 docker export "$cid" | tar -x -C "$WORK/sysroot" --numeric-owner
