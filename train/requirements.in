@@ -7,3 +7,6 @@ accelerate==1.16.0
 datasets==5.2.0
 safetensors==0.8.0
 huggingface-hub==2.5.0
+# The door's seal (sealed weights): ML-KEM-1024, X25519, HKDF-SHA-512 and
+# AES-256-GCM on OpenSSL (pyca/cryptography, ML-KEM in its wheels since 48.0.0).
+cryptography==51.0.1
