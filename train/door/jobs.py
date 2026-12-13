@@ -7,6 +7,13 @@ data fetched and its rows checked), training (the trainer, or the owner's
 command, in a process of its own with its output in the job's log), and an
 end: done, failed or stopped. The trained model is written to the job's
 output folder on the machine's disk and stays there.
+
+Sealed weights (seal.py, sealed.py): a job that names its owner's key
+("sealTo": "k2.…") has its output sealed to that key when it is done, into
+/data/sealed/<model>/, before the job reads done; a job's output can also be
+sealed later (seal). A job may start from a model opened on this machine with
+its owner's grant ("from": "m_…"): an adapter goes on with its own settings,
+every weight starts where it ended.
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ import time
 from pathlib import Path
 
 from . import datafeed, rows
+from . import seal as S
 from .files import FileError, Files
 from .models import ModelError, Models
 from .store import read_json, write_json
@@ -96,8 +104,10 @@ def clean_settings(raw) -> dict:
 
 
 class Jobs:
-    def __init__(self, root: Path, models: Models, files: Files, *, api: str, grant, gpus: list[dict], trainer: list[str] | None = None, version: str = "dev"):
+    def __init__(self, root: Path, models: Models, files: Files, *, api: str, grant, gpus: list[dict], trainer: list[str] | None = None, version: str = "dev", sealed=None, owner: str = ""):
         self.root = root
+        self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
+        self.owner = owner
         self.root.mkdir(parents=True, exist_ok=True)
         self.models = models
         self.files = files
@@ -138,7 +148,7 @@ class Jobs:
     def current(self) -> str | None:
         with self.lock:
             for job_id, run in self.running.items():
-                if run["thread"].is_alive():
+                if run["thread"].is_alive() and not run.get("sealing"):
                     return job_id
         return None
 
@@ -257,6 +267,13 @@ class Jobs:
         name = spec.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 80):
             raise JobError('"name" is a label of 80 characters at most')
+        seal_to = spec.get("sealTo")
+        if seal_to is not None:
+            try:
+                S.decode_public_key(seal_to)
+            except S.SealError as err:
+                raise JobError(f'"sealTo" is the owner\'s version 2 key (k2.…): {err}', err.status if err.code == "seal_unavailable" else 400, err.code)
+        start_from = self._check_from(spec.get("from"), goal, base)
         settings = clean_settings(spec.get("settings"))
         if base is not None and self.models.entry(base).get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
@@ -266,12 +283,41 @@ class Jobs:
             if have and have not in full:
                 where = ", ".join(full) if full else "no machine we sell"
                 raise JobError(f'every weight of {base} does not fit this machine ({have}): train adapters ("method": "lora"), or every weight on {where}', code="does_not_fit")
+        if start_from and start_from.get("method") == "lora" and settings.get("method") == "full" and goal != "code":
+            raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
         return {
             "goal": goal, "base": base, "data": names, "eval": evals, "datasets": datasets,
             "settings": settings,
             "code": {"file": code.get("file"), "run": code["run"]} if goal == "code" else None,
             "name": name,
+            "sealTo": seal_to,
+            "from": start_from,
         }
+
+    def _check_from(self, model, goal: str, base) -> dict | None:
+        """A model opened on this machine (POST /sealed/<model>/open) to start
+        from: its folder, what it is, and its base model, which the job's must
+        be."""
+        if model is None:
+            return None
+        if self.sealed is None:
+            raise JobError('"from" needs the machine\'s sealed models', 503, "no_sealed")
+        try:
+            folder = self.sealed.opened_folder(model)
+            state = self.sealed.opened(model)
+        except S.SealError as err:
+            raise JobError(f'"from": {err}', err.status, err.code)
+        record = read_json(folder / "model.json") or {}
+        method = record.get("method") or ("lora" if (folder / "adapter_config.json").is_file() else "full")
+        opened_base = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
+        if goal != "code":
+            if not opened_base:
+                raise JobError(f'{model} names no base model in its model.json, so no preset can go on from it: start from it with your own code ("goal": "code")', code="bad_from")
+            if base != opened_base:
+                raise JobError(f'{model} was trained from {opened_base}: name that base ("base": "{opened_base}")', code="bad_from")
+            if method == "lora" and not (folder / "adapter_config.json").is_file():
+                raise JobError(f"{model} holds no adapter_config.json to go on from", code="bad_from")
+        return {"model": model, "path": str(folder), "method": method, "base": opened_base, "goal": state.get("goal") or record.get("goal")}
 
     def _gpu_shape(self) -> str:
         if not self.gpus:
@@ -286,7 +332,7 @@ class Jobs:
         job = self.check(spec)
         with self.lock:
             for job_id, run in self.running.items():
-                if run["thread"].is_alive():
+                if run["thread"].is_alive() and not run.get("sealing"):
                     raise JobError(f"job {job_id} is running: one job at a time on this machine. Stop it (POST /jobs/{job_id}/stop) or wait for its end", 409, "busy")
             job_id = "j_" + secrets.token_hex(5)
             folder = self.root / job_id
@@ -378,6 +424,7 @@ class Jobs:
                 "metrics": str(folder / "metrics.jsonl"),
                 "gpus": len(self.gpus),
                 "image": self.version,
+                "from": job.get("from"),
             }
             write_json(folder / "job.json", trainer_job)
             cmd, cwd, env = self._command(job_id, job, trainer_job, base_dir, data_dir)
@@ -406,6 +453,9 @@ class Jobs:
             if stop.is_set():
                 self._end(job_id, "stopped", code, None)
             elif code == 0:
+                if job.get("sealTo"):
+                    self._set(job_id, state="sealing", phase="sealing the trained model to the owner's key")
+                    self._seal(job_id, job["sealTo"], False)
                 self._end(job_id, "done", 0, None)
             else:
                 self._end(job_id, "failed", code, self._last_line(folder) or f"the training process ended with code {code}")
@@ -418,6 +468,57 @@ class Jobs:
             self._end(job_id, "stopped" if stop.is_set() else "failed", None, None if stop.is_set() else f"market data: {err}")
         except Exception as err:  # noqa: BLE001 - every failure ends the job in words
             self._end(job_id, "failed", None, f"{type(err).__name__}: {str(err)[:300]}")
+
+    # ── sealing ─────────────────────────────────────────────────────────────
+
+    def _seal(self, job_id: str, to: str, checkpoints: bool) -> dict:
+        """Seals the job's output to the key named, into /data/sealed. A
+        failure is said in the job's status and log; the output stays."""
+        started = time.time()
+        self._set(job_id, sealed={"state": "sealing", "to": None, "at": now_iso()})
+        try:
+            pk = S.decode_public_key(to)
+
+            def progress(i: int, n: int, name: str) -> None:
+                self._set(job_id, sealed={"state": "sealing", "to": pk.key_id(), "at": now_iso(), "file": f"{i + 1} of {n}: {name}"})
+
+            m = self.sealed.seal_output(self._dir(job_id) / "output", pk, job=job_id, checkpoints=checkpoints, progress=progress)
+            sealed = {"state": "sealed", "model": m["model"], "to": m["to"], "files": len(m["files"]), "bytes": m["bytes"],
+                      "sealedBytes": sum(f["sealedBytes"] for f in m["files"]), "seconds": round(time.time() - started, 1),
+                      **({"leftOut": m["leftOut"]} if m.get("leftOut") else {})}
+            self._log(job_id, f"sealed to the owner's key {m['to'][:12]}…: model {m['model']}, {len(m['files'])} files, {m['bytes'] / 1e6:.1f} MB")
+        except Exception as err:  # noqa: BLE001 - every failure is said in words
+            code = getattr(err, "code", "seal_failed")
+            sealed = {"state": "failed", "error": str(err)[:300], "code": code}
+            self._log(job_id, f"not sealed: {err}")
+        self._set(job_id, sealed=sealed)
+        return sealed
+
+    def seal(self, job_id: str, body) -> dict:
+        """Seals an ended job's output now, in the background (a job that names
+        its key is sealed when it ends)."""
+        status = self.get(job_id)
+        if not isinstance(body, dict) or not isinstance(body.get("to"), str):
+            raise JobError('the body is {"to": "<the owner\'s version 2 key, k2.…>", "checkpoints": false}', code="bad_seal")
+        if status["state"] not in END_STATES:
+            raise JobError(f"job {job_id} is {status['state']}: it is sealed once it ends (a job started with sealTo is sealed when it is done)", 409, "busy")
+        if self.sealed is None:
+            raise JobError("this machine keeps no sealed models", 503, "no_sealed")
+        try:
+            pk = S.decode_public_key(body["to"])
+        except S.SealError as err:
+            raise JobError(f'"to": {err}', err.status if err.code == "seal_unavailable" else 400, err.code)
+        checkpoints = body.get("checkpoints", False)
+        if not isinstance(checkpoints, bool):
+            raise JobError('"checkpoints" is true or false', code="bad_seal")
+        with self.lock:
+            for run in self.running.values():
+                if run.get("sealing") == job_id and run["thread"].is_alive():
+                    raise JobError(f"job {job_id} is being sealed", 409, "busy")
+            thread = threading.Thread(target=self._seal, args=(job_id, pk.text(), checkpoints), name=f"seal-{job_id}", daemon=True)
+            self.running[f"seal-{job_id}"] = {"thread": thread, "proc": None, "stop": threading.Event(), "sealing": job_id}
+            thread.start()
+        return {**self.get(job_id), "sealed": {"state": "sealing", "to": pk.key_id(), "at": now_iso()}}
 
     def _end(self, job_id: str, state: str, code, error) -> None:
         progress = read_json(self.root / job_id / "progress.json") or {}
@@ -447,6 +548,8 @@ class Jobs:
         })
         if base_dir is not None:
             env["BASE_MODEL_DIR"] = str(base_dir)
+        if job.get("from"):
+            env["FROM_MODEL_DIR"] = job["from"]["path"]
         grant = self.grant()
         if grant:
             env["AGENTGATES_DATA_GRANT"] = grant
@@ -471,9 +574,19 @@ class Jobs:
         return [sys.executable, runner, job_json], str(folder), env
 
     def _recover(self) -> None:
-        """A job the machine's restart cut off is over: its process is gone."""
+        """A job the machine's restart cut off is over: its process is gone. A
+        job cut off while its trained model was sealed is done, its seal failed."""
+        cut = {"state": "failed", "error": "the machine restarted while the model was sealed: seal it again", "code": "seal_failed"}
         for d in self.root.glob("j_*"):
             status = read_json(d / "status.json")
-            if status and status.get("state") not in END_STATES:
+            if not status:
+                continue
+            if status.get("state") == "sealing":
+                status.update(state="done", phase="done", ended=now_iso(), sealed=cut)
+                write_json(d / "status.json", status)
+            elif status.get("state") not in END_STATES:
                 status.update(state="failed", phase="failed", ended=now_iso(), error="the machine restarted while this job ran")
+                write_json(d / "status.json", status)
+            elif (status.get("sealed") or {}).get("state") == "sealing":
+                status.update(sealed=cut)
                 write_json(d / "status.json", status)

@@ -16,6 +16,16 @@ machine's owner.
   GET    /jobs/<id>/logs?from=&max= its output, a page at a time
   POST   /jobs/<id>/stop            stop it
   GET    /jobs/<id>/outputs         the files it wrote (they stay on the machine)
+  GET    /jobs/<id>/outputs/<name>  one of them, to the owner
+  POST   /jobs/<id>/seal?sha256=    seal its output to the owner's key now
+  GET    /key                       this machine's own seal key, with its quote
+  GET    /sealed                    the sealed models on this machine
+  GET    /sealed/<model>/<file>     a sealed model's manifest (sealed.json) or one of its sealed files
+  PUT    /sealed/<model>/<file>?sha256=  send a sealed model back: its manifest first, then each file
+  DELETE /sealed/<model>            delete one
+  POST   /sealed/<model>/open?sha256=    open it with the owner's grant (the CLI makes it)
+  GET    /opened                    the models opened here; GET /opened/<model> one
+  DELETE /opened/<model>            delete an opened model's files
 
 Every call but /health carries X-Wallet-Auth signed by the owner over its
 method, its path with the query, a nonce used once, and a time within five
@@ -43,6 +53,9 @@ from . import agauth
 from .files import FileError, Files
 from .jobs import JobError, Jobs
 from .models import ModelError, Models
+from . import seal as S
+from .seal import SealError
+from .sealed import Sealed
 from .store import read_json, write_json
 
 SKEW_S = 300
@@ -116,7 +129,7 @@ def read_gpus() -> list[dict]:
 
 
 class Door:
-    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None):
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -130,7 +143,8 @@ class Door:
         kwargs = {"downloader": downloader} if downloader else {}
         self.models = Models(catalog, data_root / "models", **kwargs)
         self.files = Files(data_root / "files")
-        self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version)
+        self.sealed = Sealed(data_root, self.owner, machine_key)
+        self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner)
 
     # ── the grant ───────────────────────────────────────────────────────────
 
@@ -307,6 +321,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "job": d.jobs.check(self.json_of(self.read_json_body()))})
             if method == "GET" and seg == ["jobs"]:
                 return self.send_json(200, {"jobs": d.jobs.list(), "running": d.jobs.current()})
+            if method == "GET" and seg == ["key"]:
+                return self.send_json(200, {"key": d.sealed.published_key()})
+            if seg and seg[0] == "sealed":
+                return self.sealed_route(method, seg)
+            if seg and seg[0] == "opened":
+                return self.opened_route(method, seg)
             if len(seg) >= 2 and seg[0] == "jobs":
                 job_id = seg[1]
                 if method == "GET" and len(seg) == 2:
@@ -317,12 +337,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, d.jobs.logs(job_id, start, limit))
                 if method == "POST" and seg[2:] == ["stop"]:
                     return self.send_json(200, {"job": d.jobs.stop(job_id)})
+                if method == "POST" and seg[2:] == ["seal"]:
+                    return self.send_json(202, {"job": d.jobs.seal(job_id, self.json_of(self.read_json_body()))})
                 if method == "GET" and seg[2:] == ["outputs"]:
                     return self.send_json(200, {"outputs": d.jobs.outputs(job_id)})
                 if method == "GET" and len(seg) >= 4 and seg[2] == "outputs":
                     return self.send_file(d.jobs.output_file(job_id, "/".join(seg[3:])))
             self.refuse(404, f"no door {method} {path}", "not_found")
-        except (JobError, FileError) as err:
+        except (JobError, FileError, SealError) as err:
             self.refuse(err.status, str(err), err.code)
         except ModelError as err:
             self.refuse(404, str(err), "unknown_base")
@@ -359,6 +381,38 @@ class Handler(BaseHTTPRequestHandler):
                     return self.refuse(409, f"job {job['id']} is using {name}", "in_use")
             return self.send_json(200, {"deleted": d.files.delete(name)})
         return self.refuse(405, f"{method} is not a files call", "not_found")
+
+    def sealed_route(self, method: str, seg: list[str]) -> None:
+        d = self.door
+        if method == "GET" and seg == ["sealed"]:
+            return self.send_json(200, {"sealed": d.sealed.list()})
+        if len(seg) == 2 and method == "GET":
+            folder = d.sealed.folder(seg[1])
+            return self.send_json(200, {"sealed": d.sealed.summary(S.read_manifest(folder), folder)})
+        if len(seg) == 2 and method == "DELETE":
+            return self.send_json(200, {"deleted": d.sealed.delete(seg[1])})
+        if len(seg) == 3 and method == "POST" and seg[2] == "open":
+            return self.send_json(202, {"opened": d.sealed.open(seg[1], self.json_of(self.read_json_body()))})
+        if len(seg) == 3 and method == "GET":
+            return self.send_file(d.sealed.file_path(seg[1], seg[2]))
+        if len(seg) == 3 and method == "PUT":
+            if self.headers.get("Transfer-Encoding"):
+                return self.refuse(411, "send the file with a Content-Length", "length_required")
+            length = int(self.headers.get("Content-Length") or 0)
+            kept = d.sealed.put(seg[1], seg[2], self.rfile, length, self.body_hash() or "")
+            self.body_read = True
+            return self.send_json(201, {"sealed": kept})
+        return self.refuse(404, "sealed models: GET /sealed, GET|PUT /sealed/<model>/<file>, POST /sealed/<model>/open, DELETE /sealed/<model>", "not_found")
+
+    def opened_route(self, method: str, seg: list[str]) -> None:
+        d = self.door
+        if method == "GET" and seg == ["opened"]:
+            return self.send_json(200, {"opened": d.sealed.opened()})
+        if len(seg) == 2 and method == "GET":
+            return self.send_json(200, {"opened": d.sealed.opened(seg[1])})
+        if len(seg) == 2 and method == "DELETE":
+            return self.send_json(200, {"deleted": d.sealed.close(seg[1])})
+        return self.refuse(404, "opened models: GET /opened, GET|DELETE /opened/<model>", "not_found")
 
     def do_GET(self):
         self.route("GET")

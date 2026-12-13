@@ -10,6 +10,11 @@ The base model is trained with LoRA adapters by default ("method": "full"
 trains every weight). The result is written to the job's output folder with
 model.json beside it: the base model, its revision and license, the data's
 hashes, the settings and the image that trained it.
+
+A job may go on from a model opened on the machine ("from", its folder): an
+adapter goes on with its own shape (rank, alpha, the modules it covers) and
+its weights, built the way any adapter is and then loaded; every weight goes
+on from where it ended.
 """
 
 from __future__ import annotations
@@ -159,6 +164,7 @@ def main(job_path: str) -> None:
     dtype = "bfloat16" if cuda and method == "lora" else "float32"
     if "learning_rate" not in job.get("settings", {}) and method == "full":
         s["learning_rate"] = s["full_learning_rate"]
+    start_from = job.get("from") or None
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}, "
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}")
 
@@ -172,7 +178,13 @@ def main(job_path: str) -> None:
     eval_ds = Dataset.from_list(evals) if evals else None
 
     peft_config = None
-    if method == "lora":
+    go_on_adapter = bool(start_from and start_from.get("method") == "lora" and method == "lora")
+    if go_on_adapter:
+        peft_config = LoraConfig.from_pretrained(start_from["path"])
+        peft_config.inference_mode = False
+        say(f"going on from {start_from['model']}: its adapter (rank {peft_config.r}, alpha {peft_config.lora_alpha}); "
+            "the rank and alpha of this job's settings do not apply")
+    elif method == "lora":
         peft_config = LoraConfig(
             # No dropout by default: PEFT refuses it on the fused experts of a
             # mixture of experts (Qwen3 30B-A3B), and adapters train well without.
@@ -205,6 +217,9 @@ def main(job_path: str) -> None:
 
     callbacks = [Progress(job).callback()]
     base_path = job["base"]["path"]
+    if start_from and start_from.get("method") == "full":
+        base_path = start_from["path"]
+        say(f"going on from {start_from['model']}: every weight as it ended")
     if goal == "imitate":
         from trl import SFTConfig, SFTTrainer
 
@@ -240,6 +255,17 @@ def main(job_path: str) -> None:
         )
         trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
 
+    if go_on_adapter:
+        from peft import set_peft_model_state_dict
+        from safetensors.torch import load_file
+
+        state = load_file(str(Path(start_from["path"], "adapter_model.safetensors")))
+        loaded = set_peft_model_state_dict(trainer.model, state)
+        unread = list(getattr(loaded, "unexpected_keys", None) or [])
+        if unread:
+            raise SystemExit(f"the adapter of {start_from['model']} does not fit this model: {len(unread)} of its weights found no place, the first {unread[0]}")
+        say(f"its adapter's {len(state)} weights loaded")
+
     started = time.time()
     result = trainer.train()
     trainer.save_model(job["output"])
@@ -253,6 +279,7 @@ def main(job_path: str) -> None:
             "goal": goal,
             "method": method,
             "base": job["base"],
+            "from": start_from["model"] if start_from else None,
             "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],
             "eval": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job.get("eval") or []],
             "settings": {k: v for k, v in s.items() if not k.startswith("full_")},

@@ -5,6 +5,13 @@ code run once. Every call is signed and sent over HTTP, as the CLI sends it.
 The tiny models are fetched by the door itself and checked against their
 hashes, the way a machine fetches a listed model.
 
+Then sealed weights, on each architecture: a job sealed to the owner's key
+when it is done, its sealed files read back by the owner, sent to a second
+machine of the same owner, opened there with the owner's grant for that
+machine's key, and trained on from where it ended. A third machine of the
+same owner, given the second one's grant, opens nothing; a machine of
+another owner takes none of it.
+
     python3 /opt/train/smoke/smoke.py
 """
 
@@ -28,6 +35,7 @@ sys.path.insert(0, "/opt/train")
 os.environ["AGENTGATES_ALLOW_CPU"] = "1"
 
 from door import agauth  # noqa: E402
+from door import seal as S  # noqa: E402
 from door.server import Door, serve  # noqa: E402
 
 HUB = "https://huggingface.co"
@@ -81,12 +89,21 @@ def tiny_catalog(folder: Path) -> Path:
 
 
 class Client:
-    def __init__(self, port: int):
+    def __init__(self, port: int, key: int = KEY):
         self.port = port
+        self.key = key
+
+    def raw(self, method: str, path: str):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        conn.request(method, path, headers={"X-Wallet-Auth": agauth.header_for(self.key, method, path, int(time.time()))})
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, data
 
     def call(self, method: str, path: str, body: bytes | None = None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
-        headers = {"X-Wallet-Auth": agauth.header_for(KEY, method, path, int(time.time()))}
+        headers = {"X-Wallet-Auth": agauth.header_for(self.key, method, path, int(time.time()))}
         if body is not None:
             headers["Content-Length"] = str(len(body))
         conn.request(method, path, body=body, headers=headers)
@@ -164,6 +181,107 @@ def listed_models_load(work: Path) -> list[str]:
     return failures
 
 
+def stand_in_quote(report_data: bytes) -> dict:
+    """The build has no quote service: the door's key is the real one, its
+    quote a stand-in (the owner's computer checks a real one)."""
+    return {"quote": None, "why": "the build has no quote service", "reportDataSeen": report_data.hex()}
+
+
+def start_door(work: Path, name: str, catalog: Path, owner_key: int = KEY):
+    door = Door(owner=agauth.evm_address_of(owner_key), data_root=work / name, catalog=catalog, api="https://api.agentgates.ai",
+                version="smoke", machine_key=S.MachineKey(quote_fn=stand_in_quote))
+    server = serve(door, 0, "127.0.0.1")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return door, Client(server.server_address[1], owner_key)
+
+
+def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str], results: list[str], failures: list[str]) -> None:
+    """Seal, keep, send, grant, open and go on, on each architecture."""
+    owner = agauth.evm_address_of(KEY).lower()
+    owner_seal = S.key_from_root(hashlib.sha256(b"smoke owner words").digest(), f"agentgates.ai/account-seal|{owner}")
+    _, two = start_door(work, "data-two", catalog)
+    _, three = start_door(work, "data-three", catalog)
+    _, stranger = start_door(work, "data-stranger", catalog, owner_key=int("77" * 32, 16))
+    status, body = two.call("GET", "/key")
+    key_two = S.decode_public_key(body["key"]["publicKey"])
+    if body["key"]["reportData"] != hashlib.sha512(S.MACHINE_KEY_LABEL.encode() + key_two.raw()).hexdigest():
+        failures.append("sealed weights: the second machine's report data is not its key's")
+    for data in data_for().items():
+        for c in (two, three):
+            c.put(*data)
+    for model in models:
+        t = time.time()
+        status, body = client.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS,
+                                             "name": "smoke sealed", "sealTo": owner_seal.public.text()})
+        if status != 201:
+            failures.append(f"{model} sealed: start refused {body}")
+            continue
+        job = wait(client, body["job"]["id"])
+        sealed = job.get("sealed") or {}
+        if job["state"] != "done" or sealed.get("state") != "sealed":
+            failures.append(f"{model} sealed: {job['state']} {sealed}")
+            continue
+        m_id = sealed["model"]
+        status, manifest = client.raw("GET", f"/sealed/{m_id}/sealed.json")
+        m = json.loads(manifest)
+        files = {"sealed.json": manifest}
+        for f in m["files"]:
+            status, data = client.raw("GET", f"/sealed/{m_id}/{f['sealed']}")
+            if status != 200 or hashlib.sha256(data).hexdigest() != f["sha256"]:
+                failures.append(f"{model} sealed: {f['sealed']} read back {status}")
+            files[f["sealed"]] = data
+        # The owner opens the wrap on their own computer: here, the same code.
+        try:
+            S.content_key_with(owner_seal, m)
+        except S.SealError as err:
+            failures.append(f"{model} sealed: the owner's key does not open it: {err}")
+        for c in (two, three):
+            for name, data in files.items():
+                status, body = c.call("PUT", f"/sealed/{m_id}/{name}?sha256={hashlib.sha256(data).hexdigest()}", data)
+                if status != 201:
+                    failures.append(f"{model} sealed: machine {c.port} took {name} {status} {body}")
+        grant = S.make_grant(owner_seal, m, key_two)
+        body3 = json.dumps({"grant": grant}).encode()
+        status, out = three.call("POST", f"/sealed/{m_id}/open?sha256={hashlib.sha256(body3).hexdigest()}", body3)
+        refused_three = status == 403 and out.get("code") == "cannot_open"
+        if not refused_three:
+            failures.append(f"{model} sealed: a machine without the grant answered {status} {out}")
+        body2 = json.dumps({"grant": grant, "key": key_two.key_id()}).encode()
+        status, out = two.call("POST", f"/sealed/{m_id}/open?sha256={hashlib.sha256(body2).hexdigest()}", body2)
+        end = time.time() + 300
+        state = out.get("opened", {}).get("state")
+        while state == "opening" and time.time() < end:
+            time.sleep(1)
+            state = two.call("GET", f"/opened/{m_id}")[1]["opened"]["state"]
+        if state != "opened":
+            failures.append(f"{model} sealed: the second machine did not open it: {two.call('GET', f'/opened/{m_id}')[1]}")
+            continue
+        status, body = two.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS,
+                                          "name": "smoke going on", "from": m_id})
+        if status != 201:
+            failures.append(f"{model} going on: start refused {body}")
+            continue
+        on = wait(two, body["job"]["id"])
+        record = None
+        if on["state"] == "done":
+            status, data = two.raw("GET", f"/jobs/{on['id']}/outputs/model.json")
+            record = json.loads(data) if status == 200 else None
+        logs = two.call("GET", f"/jobs/{on['id']}/logs?from=-4000&max=4000")[1]["text"]
+        ok = on["state"] == "done" and record and record.get("from") == m_id and "adapter's" in logs
+        results.append(f"{model:40} sealed {m['bytes'] / 1e6:.1f} MB in {sealed.get('seconds')} s, opened on its grant's machine, "
+                       f"went on {on['state']}; without the grant: {'refused' if refused_three else 'OPENED'}  {time.time() - t:.0f} s")
+        if not ok:
+            failures.append(f"{model} going on: {on['state']} {on.get('error')} record {record}\n{logs}")
+    first = client.call("GET", "/sealed")[1]["sealed"]
+    if first:
+        m_id = first[0]["model"]
+        status, manifest = client.raw("GET", f"/sealed/{m_id}/sealed.json")
+        status, body = stranger.call("PUT", f"/sealed/{m_id}/sealed.json?sha256={hashlib.sha256(manifest).hexdigest()}", manifest)
+        results.append(f"{'a machine of another owner':40} took the manifest: {status} {body.get('code') if body else ''}")
+        if status != 403:
+            failures.append(f"a machine of another owner took a sealed model: {status} {body}")
+
+
 def main() -> None:
     work = Path(tempfile.mkdtemp(prefix="smoke-"))
     catalog = tiny_catalog(work)
@@ -223,6 +341,7 @@ def main() -> None:
         if job["state"] != "done":
             logs = client.call("GET", "/jobs/" + job["id"] + "/logs")[1]["text"][-3000:]
             failures.append(f"{model} code: {job.get('error')}\n{logs}")
+    sealed_weights(work, catalog, client, models, results, failures)
     failures.extend(listed_models_load(work))
     print("\n".join(results))
     if failures:
