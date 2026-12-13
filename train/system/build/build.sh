@@ -81,8 +81,8 @@ fi
 docker inspect --format '{{json .Config}}' "$IMAGE" > "$WORK/image-config.json"
 cid=$(docker create "$IMAGE")
 # Straight from the image's files to the partition's: one squashfs, every
-# file's date the same.
-docker export "$cid" | sqfstar -quiet -no-progress -comp zstd -Xcompression-level 9 -b 1M -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH" "$WORK/image.sqfs"
+# file's date the one date (the tool reads SOURCE_DATE_EPOCH itself).
+docker export "$cid" | sqfstar -quiet -no-progress -comp zstd -Xcompression-level 9 -b 1M "$WORK/image.sqfs"
 docker rm "$cid" >/dev/null
 
 verity() { # <file> <uuid> <salt>: appends the hash tree, prints "<root hash> <hash offset>"
@@ -122,8 +122,7 @@ cp "$WORK/sysroot/boot/vmlinuz-$KVER" "$WORK/boot/vmlinuz-$KVER"
 # Left out of the system: the kernel file (it is on the boot filesystem),
 # and what no running system reads.
 printf '%s\n' boot var/lib/apt/lists var/cache/apt var/log usr/share/doc usr/share/man usr/share/info usr/src > "$WORK/system.exclude"
-mksquashfs "$WORK/sysroot" "$WORK/system.sqfs" -quiet -no-progress -noappend -comp zstd -Xcompression-level 15 -b 1M \
-  -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH" -ef "$WORK/system.exclude"
+mksquashfs "$WORK/sysroot" "$WORK/system.sqfs" -quiet -no-progress -noappend -comp zstd -Xcompression-level 15 -b 1M -ef "$WORK/system.exclude"
 read -r SYSTEM_ROOT_HASH SYSTEM_HASH_OFFSET < <(verity "$WORK/system.sqfs" "$SYSTEM_VERITY_UUID" "$SALT_SYSTEM")
 say "the system's root hash $SYSTEM_ROOT_HASH"
 
