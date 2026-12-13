@@ -340,7 +340,7 @@ def stand_in_quote(report_data: bytes) -> dict:
 
 
 # The AI door, as a machine that serves renters names it (Train your AI session 7).
-AI_DOOR_KEY = int("5a" * 32, 16)
+AI_DOOR_KEY = int("6b" * 32, 16)
 
 
 def start_door(work: Path, name: str, catalog: Path, owner_key: int = KEY, rent: bool = False):
