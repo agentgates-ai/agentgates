@@ -106,6 +106,8 @@ class Progress:
     def __init__(self, job: dict):
         self.progress_path = job["progress"]
         self.metrics_path = job["metrics"]
+        # The last of each number: the summary at the end names no reward.
+        self.last: dict = {}
 
     def callback(self):
         from transformers import TrainerCallback
@@ -120,7 +122,8 @@ class Progress:
                 row = {"at": time.time(), "step": state.global_step, "steps": state.max_steps, "epoch": state.epoch, **logs}
                 with open(outer.metrics_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(row, default=float) + "\n")
-                progress = {"step": state.global_step, "steps": state.max_steps, "epoch": round(state.epoch or 0, 4)}
+                progress = outer.last
+                progress.update({"step": state.global_step, "steps": state.max_steps, "epoch": round(state.epoch or 0, 4)})
                 for key in ("loss", "train_loss"):
                     if isinstance(logs.get(key), (int, float)) and math.isfinite(logs[key]):
                         progress["loss"] = round(float(logs[key]), 6)
@@ -167,7 +170,9 @@ def main(job_path: str) -> None:
     peft_config = None
     if method == "lora":
         peft_config = LoraConfig(
-            r=int(s.get("lora_r", 16)), lora_alpha=int(s.get("lora_alpha", 32)), lora_dropout=float(s.get("lora_dropout", 0.05)),
+            # No dropout by default: PEFT refuses it on the fused experts of a
+            # mixture of experts (Qwen3 30B-A3B), and adapters train well without.
+            r=int(s.get("lora_r", 16)), lora_alpha=int(s.get("lora_alpha", 32)), lora_dropout=float(s.get("lora_dropout", 0.0)),
             target_modules="all-linear", exclude_modules=EXCLUDE, task_type="CAUSAL_LM",
         )
 
