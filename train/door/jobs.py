@@ -245,9 +245,16 @@ class Jobs:
         name = spec.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 80):
             raise JobError('"name" is a label of 80 characters at most')
+        settings = clean_settings(spec.get("settings"))
+        if settings.get("method") == "full" and base is not None and self.gpus:
+            full = self.models.entry(base).get("full_fits") or []
+            have = self._gpu_shape()
+            if have and have not in full:
+                where = ", ".join(full) if full else "no machine we sell"
+                raise JobError(f'every weight of {base} does not fit this machine ({have}): train adapters ("method": "lora"), or every weight on {where}', code="does_not_fit")
         return {
             "goal": goal, "base": base, "data": names, "eval": evals, "datasets": datasets,
-            "settings": clean_settings(spec.get("settings")),
+            "settings": settings,
             "code": {"file": code.get("file"), "run": code["run"]} if goal == "code" else None,
             "name": name,
         }

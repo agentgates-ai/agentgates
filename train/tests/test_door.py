@@ -356,6 +356,18 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
         self.assertEqual(body["code"], "does_not_fit")
 
+    def test_every_weight_trains_only_where_it_fits(self):
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0]["full_fits"] = ["1xb300"]
+        (self.root / "models.json").write_text(json.dumps(catalog))
+        self.door.models.catalog = catalog
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"method": "full"}})
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"))
+        self.assertIn('"method": "lora"', body["error"])
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"method": "lora"}})
+        self.assertEqual(status, 200)
+
     def test_the_owners_code_runs_with_its_folders(self):
         buf = io.BytesIO()
         script = b"import os\nopen(os.path.join(os.environ['OUTPUT_DIR'], 'done.txt'), 'w').write(os.environ['BASE_MODEL_DIR'])\nprint('hello from my code')\n"
