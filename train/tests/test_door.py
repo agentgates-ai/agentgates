@@ -245,7 +245,9 @@ class FeedTests(unittest.TestCase):
 
 class DoorTests(DoorCase):
     def test_health_is_open_and_everything_else_is_signed(self):
-        self.assertEqual(self.call("GET", "/health", key=None)[0], 200)
+        status, body = self.call("GET", "/health", key=None)
+        self.assertEqual(status, 200)
+        self.assertIs(body["seal"]["quote"], False)  # no quote service here
         status, body = self.call("GET", "/status", key=None)
         self.assertEqual((status, body["code"]), (401, "signature_required"))
         status, body = self.call("GET", "/status", key=OTHER_KEY)

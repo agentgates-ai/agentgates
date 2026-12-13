@@ -1,7 +1,7 @@
 """The training machine's door: an HTTP API on port 8080, answered only to the
 machine's owner.
 
-  GET    /health                    open: the door answers, and its version
+  GET    /health                    open: the door answers, its version, and whether its seal key has a quote
   GET    /status                    the machine: GPUs, disk, the job running, the data grant
   GET    /models                    the base models, and which are on the disk
   POST   /models/<id>/fetch         fetch a base model now
@@ -174,6 +174,18 @@ class Door:
         write_json(self.grant_path, {"header": text, "until": until, "machine": claims.get("machine")})
         return {"until": until, "machine": claims.get("machine")}
 
+    def seal_health(self) -> dict:
+        """Whether this machine can prove its seal key: the quote service
+        answered. Open, so the sweep that watches training machines tells the
+        founder when a machine cannot be granted a sealed model."""
+        try:
+            k = self.sealed.published_key()
+        except SealError as err:
+            return {"quote": False, "why": str(err)[:200]}
+        if k.get("quote"):
+            return {"quote": True}
+        return {"quote": False, "why": str(k.get("why") or "the quote service gave no quote")[:200]}
+
     # ── status ──────────────────────────────────────────────────────────────
 
     def status(self) -> dict:
@@ -298,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         query = parse_qs(parts.query)
         if method == "GET" and path in ("/", "/health"):
-            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version})
+            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health()})
             return
         if not self.signed():
             return

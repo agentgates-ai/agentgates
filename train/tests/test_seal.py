@@ -494,6 +494,14 @@ class DoorSealTests(DoorCase):
         self.assertEqual(status, 403, body)
         self.assertEqual(body["code"], "not_owner")
 
+    def test_health_says_whether_the_seal_key_has_a_quote(self):
+        self.door.sealed._key = S.MachineKey(quote_fn=lambda rd: {"quote": None, "why": "no quote service"})
+        status, body = self.call("GET", "/health", key=None)
+        self.assertEqual(body["seal"], {"quote": False, "why": "no quote service"})
+        self.door.sealed._key = S.MachineKey(quote_fn=lambda rd: {"quote": "00" * 10, "eventLog": "[]"})
+        status, body = self.call("GET", "/health", key=None)
+        self.assertEqual(body["seal"], {"quote": True})
+
     def test_the_key_says_why_when_there_is_no_quote_service(self):
         self.door.sealed._key = S.MachineKey(socket_path=str(self.root / "no-socket"))
         status, body = self.call("GET", "/key")
