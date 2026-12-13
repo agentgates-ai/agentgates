@@ -19,6 +19,11 @@ is loaded by a process of its own (server/serve.py), which the door talks to
 over its stdin and stdout, one answer at a time; a stop ends that process and
 frees the GPUs' memory. A served model lives in the machine's memory: a
 restart ends it, and it reads stopped, by the restart.
+
+Chats wait their turn in the order they came, the owner's and renters' alike
+(a machine that serves renters: door/server.py): at most QUEUE_MAX wait, a
+later one is told the model is busy at once, and each waits QUEUE_WAIT_S at
+most. What renters asked is counted apart from the owner's own answers.
 """
 
 from __future__ import annotations
@@ -48,6 +53,9 @@ ANSWER_LIMIT_S = 540
 # and is ended.
 ANSWER_TIMEOUT_S = 900
 QUEUE_WAIT_S = 300
+# How many chats may wait for the model at once: a renter's swarm asks every
+# few minutes, so a longer line only means answers that come too late.
+QUEUE_MAX = 32
 STOP_GRACE_S = 15
 LOG_PAGE_MAX = 1 << 20
 LIVE = ("fetching", "loading", "ready")
@@ -58,6 +66,52 @@ class ServeError(Exception):
         super().__init__(words)
         self.status = status
         self.code = code
+
+
+class Line:
+    """Chats take the model in the order they came. `enter` waits for this
+    chat's turn and answers its ticket, or None when the line is full or the
+    wait ran out (that ticket is then skipped); `leave` hands the model on."""
+
+    def __init__(self, cap: int):
+        self.cap = cap
+        self.cond = threading.Condition()
+        self.head = 0  # the ticket whose turn it is
+        self.tail = 0  # the next ticket handed out
+        self.gone: set[int] = set()
+
+    def waiting(self) -> int:
+        with self.cond:
+            return self.tail - self.head - len(self.gone)
+
+    def _skip(self) -> None:
+        while self.head in self.gone:
+            self.gone.discard(self.head)
+            self.head += 1
+
+    def enter(self, timeout: float) -> int | None:
+        with self.cond:
+            if self.tail - self.head - len(self.gone) > self.cap:
+                return None
+            ticket = self.tail
+            self.tail += 1
+            end = time.time() + timeout
+            while self.head != ticket:
+                left = end - time.time()
+                if left <= 0:
+                    self.gone.add(ticket)
+                    self._skip()
+                    self.cond.notify_all()
+                    return None
+                self.cond.wait(left)
+            return ticket
+
+    def leave(self, ticket: int) -> None:
+        with self.cond:
+            if self.head == ticket:
+                self.head += 1
+                self._skip()
+            self.cond.notify_all()
 
 
 def worker_command() -> list[str]:
@@ -79,7 +133,7 @@ class Serving:
         self.worker = worker or worker_command()
         self.version = version
         self.lock = threading.Lock()
-        self.ask_lock = threading.Lock()
+        self.line = Line(QUEUE_MAX)
         self.proc: subprocess.Popen | None = None
         self.lines: queue.Queue | None = None
         self.stopping: threading.Event | None = None
@@ -377,7 +431,9 @@ class Serving:
 
     # ── a chat ──────────────────────────────────────────────────────────────
 
-    def chat(self, body) -> dict:
+    def chat(self, body, renter: bool = False) -> dict:
+        """One chat, answered whole. `renter`: asked by Agentgates' AI door
+        for someone renting this model (counted apart from the owner's)."""
         s = self.state()
         if not s or s.get("state") not in LIVE:
             was = f" ({s.get('model')} was {s.get('state')}{': ' + str(s['why']) if s and s.get('why') else ''})" if s else ""
@@ -388,8 +444,9 @@ class Serving:
             req = T.check_chat(body, s)
         except T.ChatError as err:
             raise ServeError(str(err), err.status, err.code)
-        if not self.ask_lock.acquire(timeout=QUEUE_WAIT_S):
-            raise ServeError(f"the model has been answering other calls for {QUEUE_WAIT_S // 60} minutes: ask again", 503, "busy")
+        ticket = self.line.enter(QUEUE_WAIT_S)
+        if ticket is None:
+            raise ServeError(f"the model is answering other calls (at most {QUEUE_MAX} wait, each {QUEUE_WAIT_S // 60} minutes at most): ask again", 503, "busy")
         try:
             with self.lock:
                 proc, lines = self.proc, self.lines
@@ -432,6 +489,10 @@ class Serving:
                 cur.update(answered=int(cur.get("answered") or 0) + 1, lastAt=now_iso(),
                            tokensIn=int(cur.get("tokensIn") or 0) + int(usage.get("prompt_tokens") or 0),
                            tokensOut=int(cur.get("tokensOut") or 0) + int(usage.get("completion_tokens") or 0))
+                if renter:
+                    cur.update(rentAnswered=int(cur.get("rentAnswered") or 0) + 1,
+                               rentTokensIn=int(cur.get("rentTokensIn") or 0) + int(usage.get("prompt_tokens") or 0),
+                               rentTokensOut=int(cur.get("rentTokensOut") or 0) + int(usage.get("completion_tokens") or 0))
                 write_json(self.state_path, cur)
             return {
                 "id": f"chatcmpl-{rid}", "object": "chat.completion", "created": int(time.time()), "model": req["model"],
@@ -439,4 +500,4 @@ class Serving:
                 "usage": usage, "seconds": msg.get("seconds"),
             }
         finally:
-            self.ask_lock.release()
+            self.line.leave(ticket)

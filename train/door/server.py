@@ -38,6 +38,15 @@ Every call but /health carries X-Wallet-Auth signed by the owner over its
 method, its path with the query, a nonce used once, and a time within five
 minutes. A call with a body names the body's sha256 in its query, so the
 signature covers the body too.
+
+A machine whose setup names Agentgates' AI door (AGENTGATES_RENT_DOOR, an
+address) serves its owner's model to renters: other people's swarms ask it
+through that door, which counts their tokens, charges them and pays the
+owner. Such a machine answers POST /v1/chat/completions and GET /serve to the
+door's signature as well as the owner's, and it trains nothing and runs no
+code of the owner's (files, the data grant and jobs are refused), so nobody
+else's code ever runs beside the renters' chats. Every other call stays the
+owner's.
 """
 
 from __future__ import annotations
@@ -137,12 +146,26 @@ def read_gpus() -> list[dict]:
     return gpus
 
 
+RENT_WORDS = ("this machine serves your model to renters through Agentgates, so it trains nothing and runs no code of yours: "
+              "train on a training machine of your own, then list what it trained here")
+
+
 class Door:
-    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None):
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
         self.owner = key
+        # The AI door that asks for renters (an EVM address), or None: a
+        # training machine. Set by the machine's setup, never by a call.
+        self.rent = None
+        if rent_door is not None:
+            door_key = agauth.owner_key(rent_door)
+            if door_key is None or not agauth.EVM_ADDRESS.fullmatch(rent_door.strip()):
+                raise SystemExit("AGENTGATES_RENT_DOOR must be the AI door's EVM address")
+            if door_key == key:
+                raise SystemExit("AGENTGATES_RENT_DOOR is the AI door's address, never the owner's")
+            self.rent = door_key
         self.root = data_root
         self.version = version
         self.api = api.rstrip("/")
@@ -213,6 +236,7 @@ class Door:
             "job": current,
             "serving": self.serving.state(),
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
+            "rent": {"door": self.rent} if self.rent else None,
         }
 
 
@@ -271,24 +295,31 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── the owner's signature ───────────────────────────────────────────────
 
-    def signed(self) -> bool:
+    def signed(self, door_ok: bool = False) -> str | None:
+        """Who signed this call: "owner", or "door" (Agentgates' AI door,
+        asking for a renter) where `door_ok`; None once refused."""
         claims = agauth.decode_header(self.headers.get("X-Wallet-Auth"))
         if claims is None:
             self.refuse(401, "sign this call with the owner's wallet (X-Wallet-Auth): agentgates train does it", "signature_required")
-            return False
-        if agauth.owner_key(claims["address"]) != self.door.owner:
+            return None
+        who = agauth.owner_key(claims["address"])
+        if who == self.door.owner:
+            signer = "owner"
+        elif door_ok and self.door.rent is not None and who == self.door.rent:
+            signer = "door"
+        else:
             self.refuse(403, "this machine answers only its owner's wallet", "not_owner")
-            return False
+            return None
         if abs(time.time() - claims["timestamp"]) > SKEW_S:
             self.refuse(401, "the signature's time is more than five minutes off: check this computer's clock", "stale_signature")
-            return False
+            return None
         if not agauth.signature_holds(claims, self.command, self.path):
             self.refuse(401, "the signature does not hold for this call", "bad_signature")
-            return False
+            return None
         if not self.door.nonces.take(claims["nonce"]):
             self.refuse(401, "this signature was used already: sign each call once", "nonce_used")
-            return False
-        return True
+            return None
+        return signer
 
     def body_hash(self) -> str | None:
         return (parse_qs(urlsplit(self.path).query).get("sha256") or [None])[0]
@@ -324,12 +355,19 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         query = parse_qs(parts.query)
         if method == "GET" and path in ("/", "/health"):
-            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health()})
+            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "rent": self.door.rent is not None,
+                                 "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health()})
             return
-        if not self.signed():
+        seg = [s for s in path.split("/") if s]
+        # On a machine that serves renters, the AI door asks the chat and
+        # reads what is served; every other call is the owner's alone.
+        door_ok = (method == "POST" and seg == ["v1", "chat", "completions"]) or (method == "GET" and seg == ["serve"])
+        signer = self.signed(door_ok)
+        if signer is None:
             return
         d = self.door
-        seg = [s for s in path.split("/") if s]
+        if d.rent is not None and self.rent_refused(method, seg):
+            return self.refuse(409, RENT_WORDS, "rent_machine")
         try:
             if method == "GET" and seg == ["status"]:
                 return self.send_json(200, d.status())
@@ -356,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
             if seg and seg[0] == "serve":
                 return self.serve_route(method, seg, query)
             if method == "POST" and seg == ["v1", "chat", "completions"]:
-                return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX))))
+                return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX)), renter=signer == "door"))
             if len(seg) >= 2 and seg[0] == "jobs":
                 job_id = seg[1]
                 if method == "GET" and len(seg) == 2:
@@ -384,6 +422,18 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(404, str(err), "unknown_base")
         except ValueError:
             self.refuse(400, "a number in the query does not parse", "bad_query")
+
+    @staticmethod
+    def rent_refused(method: str, seg: list[str]) -> bool:
+        """What a machine that serves renters never does: take a file (rows or
+        code), a data grant, or a job of any kind. Reading stays open."""
+        if seg[:1] == ["files"] and method in ("PUT", "DELETE"):
+            return True
+        if seg == ["grant"]:
+            return True
+        if seg[:1] == ["jobs"] and method in ("POST", "DELETE"):
+            return True
+        return False
 
     def json_of(self, body: bytes):
         try:

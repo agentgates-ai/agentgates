@@ -1,6 +1,6 @@
 # The Agentgates training machine
 
-A GPU machine of [Agentgates](https://agentgates.ai) that comes ready to train an open-weight model: the base models, a trainer with presets, market data to train on, and an API that answers only the wallet that rented the machine. Its memory is sealed (Intel TDX, with the GPUs in confidential mode). The trained model is sealed on the machine to its owner's key (X25519 and ML-KEM-1024 together), kept by the owner, and opened only on a machine the owner's key grants. The machine then serves it to its owner: their trading swarms and their own calls ask it, in the shape of OpenAI's chat API.
+A GPU machine of [Agentgates](https://agentgates.ai) that comes ready to train an open-weight model: the base models, a trainer with presets, market data to train on, and an API that answers only the wallet that rented the machine. It is a confidential machine (Intel TDX, with the GPUs in confidential mode). The trained model is encrypted on the machine to its owner's key (X25519 and ML-KEM-1024 together), kept by the owner, and opened only on a machine the owner's key grants. The machine then serves it to its owner: their trading swarms and their own calls ask it, in the shape of OpenAI's chat API. An owner may also rent it out: a machine started to serve renters answers other people's swarms through Agentgates, which charges them by the token and pays the owner, and they never get the weights.
 
 This folder is the machine's image: `ghcr.io/agentgates-ai/train`, built and checked by [`train-image.yml`](../.github/workflows/train-image.yml). A machine runs it by digest, so its attestation names exactly this code.
 
@@ -12,14 +12,14 @@ agentgates train models                                  # the base models and t
 agentgates train start --base qwen3-4b --goal imitate --data examples.jsonl
 agentgates train status
 agentgates train logs --follow
-agentgates train keep <job>                             # the sealed model, onto your computer, proven to open
+agentgates train keep <job>                             # the encrypted model, onto your computer, proven to open
 agentgates train stop
 
 agentgates train load <model>                           # on another training machine: prove it, grant it, it opens the model
 agentgates train start --from <model> --base qwen3-4b --goal imitate --data more.jsonl
 agentgates train open <model>                           # the plain files, on your computer
 
-agentgates train serve <model>                          # serve it: a sealed model (loaded first), a job's, or a base model
+agentgates train serve <model>                          # serve it: an encrypted model (loaded first), a job's, or a base model
 agentgates train ask "BTC moved 2% in the hour. What do you do?"
 agentgates swarm launch momo --model mine:<model> ...    # a swarm that trades on it
 agentgates train serve --stop
@@ -33,19 +33,30 @@ A chat is `POST /v1/chat/completions` with OpenAI's fields (`messages`, `tools`,
 
 A served model lives in the machine's memory: a restart ends it (it reads `stopped`, by the restart), and the owner serves it again. The swarm in the CLI does that by itself for a model it loaded.
 
-## Sealed weights
+## Renting your model to others
 
-A job started by the CLI on a computer that holds its account's twelve words names the account's key (`"sealTo": "k2.…"`, the key the words give; it never leaves that computer). When the job is done the machine seals its output to that key before the job reads `done`:
+A machine bought to serve renters (`agentgates gpu buy --plan <a GPU plan> --train --rent`) runs this same image with one more line in its setup: the address of Agentgates' AI door. Its owner loads and serves their model there as on any training machine; `agentgates rent out` then lists it at the owner's price per million tokens. Renters' swarms ask it through Agentgates, which counts their tokens, charges them and pays the owner; a renter never reaches the machine and never gets the weights. Such a machine:
 
-- a content key of 32 random bytes, one per sealed model, sealed to the owner's key with [seal v2](door/seal.py) (X25519 and ML-KEM-1024: it opens only with both private halves);
+- answers `POST /v1/chat/completions` and `GET /serve` to the AI door's signature as well as the owner's, and every other call to the owner alone;
+- trains nothing and runs no code of the owner's: files, the data grant and jobs are refused (`409 rent_machine`), so nobody else's code runs beside the renters' chats;
+- answers chats in the order they came, the owner's and renters' alike, one at a time: at most 32 wait, and a later one is told the model is busy at once;
+- counts what renters asked (`rentAnswered`, `rentTokensIn`, `rentTokensOut` in `GET /serve`) apart from the owner's own answers, and writes no chat anywhere.
+
+`GET /health` says whether a machine serves renters (`"rent": true`).
+
+## Your model, encrypted to your key
+
+A job started by the CLI on a computer that holds its account's twelve words names the account's key (`"sealTo": "k2.…"`, the key the words give; it never leaves that computer). When the job is done the machine encrypts its output to that key before the job reads `done`:
+
+- a content key of 32 random bytes, one per model, encrypted to the owner's key with [the account key's scheme](door/seal.py) (X25519 and ML-KEM-1024: it opens only with both private halves);
 - each file in chunks of 4 MiB, AES-256-GCM under a key of its own derived from the content key, the model and the file's name, every chunk's index and the last one in its nonce;
-- `sealed.json`, the manifest: the files, their sizes and hashes, and the sealed content key, whose context names the list of files, so a changed, dropped, reordered or added byte, chunk or file opens nothing.
+- `sealed.json`, the manifest: the files, their sizes and hashes, and the encrypted content key, whose context names the list of files, so a changed, dropped, reordered or added byte, chunk or file opens nothing.
 
-The owner copies the sealed model (`agentgates train keep`), which the CLI proves opens with the owner's key, every chunk checked. To use it on another training machine (`agentgates train load`), the CLI sends the sealed files and asks the machine for its key (`GET /key`). The machine makes that key when its door starts, inside the machine, and never writes it anywhere; its TDX quote binds it (report data = SHA-512 of `agentgates/train/machine-key/v1` and the key). The CLI checks that the machine's address is the provider's own gateway (which fronts only the provider's machines), the quote to Intel's root and that it is no debug machine, the boot record the machine's OS wrote before it was ready (its app id, the setup it measured, its OS image and key service), that setup (this image by a digest the CLI lists, for the owner's wallet, no script or setting that lets a person in), and the OS image (a production one, by the provider's list). Then it seals the content key to that machine's key: the grant. The machine opens the model with it into its memory (`/dev/shm`), never its disk, and a job goes on from it (`"from": "<model>"`). A restart wipes the opened model and makes a new machine key: the owner loads it again. A machine without the grant, another machine of the same owner included, opens nothing; a machine of another owner takes none of it. The build proves both on every architecture.
+The owner copies the encrypted model (`agentgates train keep`), which the CLI proves opens with the owner's key, every chunk checked. To use it on another training machine (`agentgates train load`), the CLI sends the encrypted files and asks the machine for its key (`GET /key`). The machine makes that key when its door starts, inside the machine, and never writes it anywhere; its TDX quote binds it (report data = SHA-512 of `agentgates/train/machine-key/v1` and the key). The CLI checks that the machine's address is the provider's own gateway (which fronts only the provider's machines), the quote to Intel's root and that it is no debug machine, the boot record the machine's OS wrote before it was ready (its app id, the setup it measured, its OS image and key service), that setup (this image by a digest the CLI lists, for the owner's wallet, no script or setting that lets a person in), and the OS image (a production one, by the provider's list). Then it encrypts the content key to that machine's key: the grant. The machine opens the model with it into its memory (`/dev/shm`), never its disk, and a job goes on from it (`"from": "<model>"`). A restart wipes the opened model and makes a new machine key: the owner loads it again. A machine without the grant, another machine of the same owner included, opens nothing; a machine of another owner takes none of it. The build proves both on every architecture.
 
-What is left out of a seal is said in the job's status: hidden files, links, names of other characters, and the trainer's resumable states (`checkpoint-<n>/`), which go in when the job's weights are only there or when asked.
+What is left out of the encrypted copy is said in the job's status: hidden files, links, names of other characters, and the trainer's resumable states (`checkpoint-<n>/`), which go in when the job's weights are only there or when asked.
 
-What sealed weights do not cover: while a model trains, it is plain inside the machine's sealed memory and in the job's output on its disk, which the machine's key service seals, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
+What the encryption does not cover: while a model trains, it is plain inside the machine's confidential memory and in the job's output on its disk, which the machine's key service encrypts, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
 
 ## The base models
 
@@ -102,15 +113,15 @@ Every call but `GET /health` carries `X-Wallet-Auth`: base64 JSON `{address, tim
 | `POST /jobs/<id>/stop` | stop it |
 | `GET /jobs/<id>/outputs` | the files it wrote |
 | `GET /jobs/<id>/outputs/<name>` | one of them, with its sha256 in `X-Content-Sha256` |
-| `POST /jobs/<id>/seal?sha256=` | seal its output now: `{"to": "k2.…", "checkpoints": false}` |
-| `DELETE /jobs/<id>/outputs` | delete its plain output from the disk (a sealed copy stays) |
-| `GET /key` | this machine's seal key, its quote, its boot record and its measured setup (`GET /health` says whether it has a quote) |
-| `GET /sealed`, `GET /sealed/<model>` | the sealed models on this machine |
-| `GET /sealed/<model>/<file>` | `sealed.json` or a sealed file, with its sha256 |
-| `PUT /sealed/<model>/<file>?sha256=` | send a sealed model back: `sealed.json` first, then each file |
+| `POST /jobs/<id>/seal?sha256=` | encrypt its output to your key now: `{"to": "k2.…", "checkpoints": false}` |
+| `DELETE /jobs/<id>/outputs` | delete its plain output from the disk (an encrypted copy stays) |
+| `GET /key` | this machine's own key, its quote, its boot record and its measured setup (`GET /health` says whether it has a quote) |
+| `GET /sealed`, `GET /sealed/<model>` | the encrypted models on this machine |
+| `GET /sealed/<model>/<file>` | `sealed.json` or an encrypted file, with its sha256 |
+| `PUT /sealed/<model>/<file>?sha256=` | send an encrypted model back: `sealed.json` first, then each file |
 | `POST /sealed/<model>/open?sha256=` | open it with the owner's grant: `{"grant": "v2.…", "key": "<this machine's key id>"}` |
 | `GET /opened`, `GET /opened/<model>`, `DELETE /opened/<model>` | the models opened here, in the machine's memory |
-| `DELETE /sealed/<model>` | delete a sealed model |
+| `DELETE /sealed/<model>` | delete an encrypted model |
 | `POST /serve?sha256=` | serve a model: `{"model": "m_… \| j_… \| <base model>", "thinking": false}` |
 | `GET /serve`, `DELETE /serve` | what is served (its answers and tokens so far), and stop serving it |
 | `GET /serve/logs?from=&max=` | the serving process's own lines |
@@ -125,5 +136,5 @@ A model that is a mixture of experts takes no adapter dropout. For `reward`, eig
 ```bash
 cd train && python3 -I tests/test_door.py     # the door's tests: Python's standard library only
 cd train && python3 -I tests/test_serve.py    # serving: the standard library, a stand-in in place of the model
-cd train && python3 -I tests/test_seal.py     # the seal's: needs cryptography (requirements.lock)
+cd train && python3 -I tests/test_seal.py     # the encryption's: needs cryptography (requirements.lock)
 ```

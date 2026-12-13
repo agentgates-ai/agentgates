@@ -18,6 +18,7 @@ def main() -> None:
         api=os.environ.get("AGENTGATES_API", "https://api.agentgates.ai"),
         version=os.environ.get("AGENTGATES_TRAIN_VERSION", "dev"),
         trainer=json.loads(trainer) if trainer else None,
+        rent_door=os.environ.get("AGENTGATES_RENT_DOOR") or None,
     )
     port = int(os.environ.get("PORT", "8080"))
     server = serve(door, port)
@@ -28,7 +29,8 @@ def main() -> None:
     except Exception as err:  # noqa: BLE001 - the door serves without it, and says why
         print(f"[door] no seal key: {err}", flush=True)
     gpus = ", ".join(g["name"] for g in door.gpus) or "none"
-    print(f"[door] Agentgates training machine {door.version}: owner {door.owner}, GPUs {gpus}, port {port}", flush=True)
+    kind = f"serving renters through Agentgates ({door.rent})" if door.rent else "training"
+    print(f"[door] Agentgates training machine {door.version}, {kind}: owner {door.owner}, GPUs {gpus}, port {port}", flush=True)
     server.serve_forever()
 
 

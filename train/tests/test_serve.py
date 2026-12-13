@@ -444,5 +444,141 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual((req["tools"], req["max_tokens"], req["temperature"], req["seed"], req["thinking"]), (None, 77, 0.0, 3, True))
 
 
+# Agentgates' AI door, as a machine that serves renters names it.
+DOOR_KEY = int("44" * 32, 16)
+DOOR = agauth.evm_address_of(DOOR_KEY)
+
+
+class RentCase(ServeCase):
+    """A machine whose setup names the AI door: it serves renters."""
+
+    def setUp(self):
+        super().setUp()
+        self.server.shutdown()
+        self.server.server_close()
+        self.door = Door(owner=OWNER, data_root=self.root / "data2", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd, rent_door=DOOR)
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class RentTests(RentCase):
+    def test_the_ai_door_asks_the_served_model_and_renters_are_counted_apart(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read())
+        conn.close()
+        self.assertTrue(health["rent"])
+        self.assertEqual(self.call("GET", "/status")[1]["rent"], {"door": DOOR.lower()})
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        status, answer = self.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "BTC is flat."}], "tools": [WAIT]}, key=DOOR_KEY)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "wait")
+        status, answer = self.chat({"messages": [{"role": "user", "content": "mine"}]})
+        self.assertEqual(status, 200, answer)
+        s = self.call("GET", "/serve", key=DOOR_KEY)[1]["serving"]
+        self.assertEqual((s["answered"], s["rentAnswered"], s["rentTokensIn"], s["rentTokensOut"]), (2, 1, 11, 5))
+        self.assertEqual(s["model"], "toy-1b")
+
+    def test_the_ai_door_does_nothing_else_and_nobody_else_asks(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        for method, path in (("GET", "/status"), ("GET", "/serve/logs"), ("GET", "/key"), ("GET", "/models"), ("DELETE", "/serve")):
+            status, body = self.call(method, path, key=DOOR_KEY)
+            self.assertEqual((status, body["code"]), (403, "not_owner"), (method, path))
+        status, body = self.post("/serve", {"model": "toy-1b"}, key=DOOR_KEY)
+        self.assertEqual((status, body["code"]), (403, "not_owner"))
+        status, body = self.chat({"messages": [{"role": "user", "content": "hi"}]}, key=int("33" * 32, 16))
+        self.assertEqual((status, body["code"]), (403, "not_owner"))
+        self.assertEqual(self.serving()["state"], "ready")
+
+    def test_a_machine_that_serves_renters_trains_nothing_and_takes_no_code(self):
+        status, body = self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
+        self.assertEqual((status, body["code"]), (409, "rent_machine"))
+        self.assertIn("runs no code of yours", body["error"])
+        for path, obj in (("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}),
+                          ("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "x.py", "run": "python x.py"}}),
+                          ("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})):
+            status, body = self.post(path, obj)
+            self.assertEqual((status, body["code"]), (409, "rent_machine"), path)
+        grant = b"e30="
+        status, body = self.call("PUT", f"/grant?sha256={hashlib.sha256(grant).hexdigest()}", grant)
+        self.assertEqual((status, body["code"]), (409, "rent_machine"))
+        self.assertEqual(self.call("DELETE", "/files/train.jsonl")[1]["code"], "rent_machine")
+        # Reading stays open to the owner.
+        self.assertEqual(self.call("GET", "/files")[0], 200)
+        self.assertEqual(self.call("GET", "/jobs")[1]["jobs"], [])
+        self.assertEqual(list((self.root / "data2" / "files").glob("*")), [])
+
+    def test_a_training_machine_never_answers_the_ai_door(self):
+        # The base class's machine names no AI door.
+        door = Door(owner=OWNER, data_root=self.root / "data3", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
+                    gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd)
+        self.assertIsNone(door.rent)
+        server = serve(door, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            port, self.port = self.port, server.server_address[1]
+            status, body = self.chat({"messages": [{"role": "user", "content": "hi"}]}, key=DOOR_KEY)
+            self.assertEqual((status, body["code"]), (403, "not_owner"))
+            self.assertEqual(self.call("GET", "/serve", key=DOOR_KEY)[1]["code"], "not_owner")
+            self.port = port
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_the_door_address_is_checked_at_start(self):
+        kw = dict(owner=OWNER, catalog=self.catalog, api="http://127.0.0.1:9", version="test", gpus=[], downloader=Downloader(self.files))
+        for bad in ("not an address", OWNER, OWNER.upper().replace("0X", "0x"), "So11111111111111111111111111111111111111112"):
+            with self.assertRaises(SystemExit, msg=bad):
+                Door(data_root=self.root / "bad", rent_door=bad, **kw)
+
+
+class LineTests(unittest.TestCase):
+    def test_chats_take_the_model_in_the_order_they_came(self):
+        from door.serving import Line
+        line = Line(8)
+        first = line.enter(1)
+        order: list[int] = []
+        threads = []
+        for i in range(4):
+            def go(i=i):
+                t = line.enter(5)
+                order.append(i)
+                time.sleep(0.01)
+                line.leave(t)
+            th = threading.Thread(target=go)
+            th.start()
+            threads.append(th)
+            time.sleep(0.05)
+        self.assertEqual(line.waiting(), 5)
+        line.leave(first)
+        for th in threads:
+            th.join(5)
+        self.assertEqual(order, [0, 1, 2, 3])
+        self.assertEqual(line.waiting(), 0)
+
+    def test_a_full_line_is_told_at_once_and_a_wait_that_runs_out_is_skipped(self):
+        from door.serving import Line
+        line = Line(1)
+        first = line.enter(1)
+        got: list = []
+        th = threading.Thread(target=lambda: got.append(line.enter(0.3)))
+        th.start()
+        time.sleep(0.05)
+        started = time.time()
+        self.assertIsNone(line.enter(5))  # one runs, one waits: full
+        self.assertLess(time.time() - started, 1)
+        th.join(2)
+        self.assertEqual(got, [None])  # its wait ran out
+        line.leave(first)
+        third = line.enter(1)
+        self.assertIsNotNone(third)  # the skipped ticket never holds the line
+        line.leave(third)
+        self.assertEqual(line.waiting(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
