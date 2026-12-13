@@ -118,8 +118,30 @@ def worker_command() -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().parent.parent / "server" / "serve.py")]
 
 
+# What a model served to renters may hold: weights in safetensors and plain
+# text (configs, tokenizers, templates). A pickle (.bin, .pt, .pth, .pkl,
+# .ckpt) can run code when it loads, and a .py is code: on a machine that
+# serves renters, the owner's model brings neither.
+RENT_FILE_ENDINGS = (".safetensors", ".json", ".txt", ".jinja", ".model", ".tiktoken", ".md")
+# The trainer's own record of its settings, written beside every model it
+# saves (transformers' Trainer): no loader that serves reads it.
+RENT_FILES_KEPT = ("training_args.bin",)
+
+
+def rent_refusal(folder: Path) -> str | None:
+    """Why a model's folder cannot be served to renters, or None."""
+    bad = []
+    for f in sorted(folder.rglob("*")):
+        name = str(f.relative_to(folder))
+        if f.is_symlink() or (f.is_file() and not f.name.lower().endswith(RENT_FILE_ENDINGS) and name not in RENT_FILES_KEPT):
+            bad.append(name)
+    if bad:
+        return f"a model served to renters holds only safetensors weights and text files, and this one holds {', '.join(bad[:5])}{', ...' if len(bad) > 5 else ''}"
+    return None
+
+
 class Serving:
-    def __init__(self, root: Path, models, jobs, sealed, *, gpus: list[dict], gate: threading.Lock, worker: list[str] | None = None, version: str = "dev"):
+    def __init__(self, root: Path, models, jobs, sealed, *, gpus: list[dict], gate: threading.Lock, worker: list[str] | None = None, version: str = "dev", rent: bool = False):
         self.dir = root / "door"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.dir / "serving.json"
@@ -132,6 +154,9 @@ class Serving:
         self.gate = gate  # shared with the jobs: a machine trains or serves
         self.worker = worker or worker_command()
         self.version = version
+        # A machine that serves renters (door/server.py): what it serves loads
+        # from safetensors and text alone.
+        self.rent = rent
         self.lock = threading.Lock()
         self.line = Line(QUEUE_MAX)
         self.proc: subprocess.Popen | None = None
@@ -201,6 +226,10 @@ class Serving:
     # ── what to serve ───────────────────────────────────────────────────────
 
     def _trained(self, model: str, kind: str, folder: Path, job_base: str | None) -> dict:
+        if self.rent:
+            why = rent_refusal(folder)
+            if why:
+                raise ServeError(why, 409, "rent_files")
         record = read_json(folder / "model.json") or {}
         adapter = (folder / "adapter_config.json").is_file()
         method = record.get("method") or ("lora" if adapter else "full")
@@ -312,7 +341,7 @@ class Serving:
                 return
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
-                    "thinking": state["thinking"], "gpus": len(self.gpus)}
+                    "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent}
             write_json(self.spec_path, spec)
             with self.lock:
                 # A stop that came meanwhile stays a stop.

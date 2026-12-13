@@ -339,13 +339,60 @@ def stand_in_quote(report_data: bytes) -> dict:
     return {"quote": None, "why": "the build has no quote service", "reportDataSeen": report_data.hex()}
 
 
-def start_door(work: Path, name: str, catalog: Path, owner_key: int = KEY):
+# The AI door, as a machine that serves renters names it (Train your AI session 7).
+AI_DOOR_KEY = int("5a" * 32, 16)
+
+
+def start_door(work: Path, name: str, catalog: Path, owner_key: int = KEY, rent: bool = False):
     # Opened models in the machine's memory, as on a machine: /dev/shm.
     door = Door(owner=agauth.evm_address_of(owner_key), data_root=work / name, catalog=catalog, api="https://api.agentgates.ai",
-                version="smoke", machine_key=S.MachineKey(quote_fn=stand_in_quote), opened_dir=Path("/dev/shm") / f"smoke-{name}")
+                version="smoke", machine_key=S.MachineKey(quote_fn=stand_in_quote), opened_dir=Path("/dev/shm") / f"smoke-{name}",
+                rent_door=agauth.evm_address_of(AI_DOOR_KEY) if rent else None)
     server = serve(door, 0, "127.0.0.1")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return door, Client(server.server_address[1], owner_key)
+
+
+def rented(rent: "Client", files: dict, m_id: str, m: dict, owner_seal, model: str) -> tuple[bool, str]:
+    """A trained model on a machine that serves renters: sent, granted to
+    that machine's key, opened, served from safetensors alone, asked with the
+    AI door's signature, counted as a renter's; a job there refused."""
+    for name, data in files.items():
+        status, body = rent.call("PUT", f"/sealed/{m_id}/{name}?sha256={hashlib.sha256(data).hexdigest()}", data)
+        if status != 201:
+            return False, f"took {name}: {status} {body}"
+    status, body = rent.call("GET", "/key")
+    key = S.decode_public_key(body["key"]["publicKey"])
+    grant = json.dumps({"grant": S.make_grant(owner_seal, m, key), "key": key.key_id()}).encode()
+    status, out = rent.call("POST", f"/sealed/{m_id}/open?sha256={hashlib.sha256(grant).hexdigest()}", grant)
+    end = time.time() + 300
+    state = out.get("opened", {}).get("state")
+    while state == "opening" and time.time() < end:
+        time.sleep(1)
+        state = rent.call("GET", f"/opened/{m_id}")[1]["opened"]["state"]
+    if state != "opened":
+        return False, f"not opened: {state}"
+    status, body = rent.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS})
+    if status != 409 or body.get("code") != "rent_machine":
+        return False, f"a job was not refused: {status} {body}"
+    status, body = rent.post("/serve", {"model": m_id})
+    if status != 202:
+        return False, f"serve refused {status} {body}"
+    s = wait_serving(rent)
+    if s.get("state") != "ready":
+        logs = rent.call("GET", "/serve/logs?from=-4000&max=4000")[1]["text"]
+        return False, f"{s.get('state')}: {s.get('why')}\n{logs}"
+    door = Client(rent.port, AI_DOOR_KEY)
+    chat = json.dumps({"model": m_id, "messages": TURN["messages"][:2], "tools": TOOLS, "max_tokens": 24}).encode()
+    status, answer = door.call("POST", f"/v1/chat/completions?sha256={hashlib.sha256(chat).hexdigest()}", chat)
+    if status != 200:
+        return False, f"the AI door's chat answered {status} {answer}"
+    s = door.call("GET", "/serve")[1]["serving"]
+    rent.call("DELETE", "/serve")
+    if s.get("rentAnswered") != 1:
+        return False, f"renters' answers counted {s.get('rentAnswered')}"
+    return True, f"{answer['usage']['prompt_tokens']} tokens in, {answer['usage']['completion_tokens']} out"
+
 
 
 def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str], results: list[str], failures: list[str]) -> None:
@@ -355,6 +402,7 @@ def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str],
     _, two = start_door(work, "data-two", catalog)
     _, three = start_door(work, "data-three", catalog)
     _, stranger = start_door(work, "data-stranger", catalog, owner_key=int("77" * 32, 16))
+    _, rent = start_door(work, "data-rent", catalog, rent=True)
     status, body = two.call("GET", "/key")
     key_two = S.decode_public_key(body["key"]["publicKey"])
     if body["key"]["reportData"] != hashlib.sha512(S.MACHINE_KEY_LABEL.encode() + key_two.raw()).hexdigest():
@@ -424,8 +472,12 @@ def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str],
         logs = two.call("GET", f"/jobs/{on['id']}/logs?from=-4000&max=4000")[1]["text"]
         ok = on["state"] == "done" and record and record.get("from") == m_id and "adapter's" in logs
         served, words = serve_and_ask(two, m_id, model)
+        to_renters, rent_words = rented(rent, files, m_id, m, owner_seal, model)
         results.append(f"{model:40} sealed {m['bytes'] / 1e6:.1f} MB in {sealed.get('seconds')} s, opened on its grant's machine, "
-                       f"went on {on['state']}, served from its memory: {'yes' if served else 'NO'}; without the grant: {'refused' if refused_three else 'OPENED'}  {time.time() - t:.0f} s")
+                       f"went on {on['state']}, served from its memory: {'yes' if served else 'NO'}; without the grant: {'refused' if refused_three else 'OPENED'}; "
+                       f"to renters from safetensors alone: {rent_words if to_renters else 'NO'}  {time.time() - t:.0f} s")
+        if not to_renters:
+            failures.append(f"{model} served to renters: {rent_words}")
         if not ok:
             failures.append(f"{model} going on: {on['state']} {on.get('error')} record {record}\n{logs}")
         if not served:

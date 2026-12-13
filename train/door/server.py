@@ -180,7 +180,7 @@ class Door:
         # under this lock before they start.
         self.gate = threading.Lock()
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
-        self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version)
+        self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None)
         self.jobs.serving = self.serving.busy
 
     # ── the grant ───────────────────────────────────────────────────────────

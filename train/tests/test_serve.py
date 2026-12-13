@@ -529,6 +529,33 @@ class RentTests(RentCase):
             server.shutdown()
             server.server_close()
 
+    def test_a_model_served_to_renters_holds_only_safetensors_and_text(self):
+        from door.serving import ServeError, rent_refusal
+        folder = self.root / "opened" / "m_00000000000000000001"
+        folder.mkdir(parents=True)
+        for name in ("adapter_model.safetensors", "adapter_config.json", "model.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "README.md"):
+            (folder / name).write_text("{}")
+        (folder / "model.json").write_text(json.dumps({"method": "lora", "base": {"id": "toy-1b"}}))
+        (folder / "training_args.bin").write_bytes(b"\x80\x04")
+        self.assertIsNone(rent_refusal(folder), "the trainer's record of its settings stays")
+        self.assertEqual(self.door.serving._trained("m_00000000000000000001", "opened", folder, None)["method"], "lora")
+        for bad in ("adapter_model.bin", "training_args.pt", "rng_state.pth", "x.pkl", "sub/custom_code.py", "sub/training_args.bin"):
+            (folder / bad).parent.mkdir(parents=True, exist_ok=True)
+            (folder / bad).write_bytes(b"\x80\x04")
+            with self.assertRaises(ServeError) as e:
+                self.door.serving._trained("m_00000000000000000001", "opened", folder, None)
+            self.assertEqual(e.exception.code, "rent_files", bad)
+            self.assertIn(bad.split("/")[-1], str(e.exception))
+            (folder / bad).unlink()
+        (folder / "link.json").symlink_to("/etc/hosts")
+        self.assertIn("link.json", rent_refusal(folder))
+        # A training machine serves its owner's model as it was.
+        (folder / "link.json").unlink()
+        (folder / "adapter_model.bin").write_bytes(b"\x80\x04")
+        plain = Door(owner=OWNER, data_root=self.root / "data4", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
+                     gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd)
+        self.assertEqual(plain.serving._trained("m_00000000000000000001", "opened", folder, None)["method"], "lora")
+
     def test_the_door_address_is_checked_at_start(self):
         kw = dict(owner=OWNER, catalog=self.catalog, api="http://127.0.0.1:9", version="test", gpus=[], downloader=Downloader(self.files))
         for bad in ("not an address", OWNER, OWNER.upper().replace("0X", "0x"), "So11111111111111111111111111111111111111112"):

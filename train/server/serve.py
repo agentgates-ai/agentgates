@@ -50,6 +50,9 @@ class Served:
         self.method = spec["method"]
         weights = spec["base"]["path"] if self.method in ("lora", "base") else spec["path"]
         started = time.time()
+        # A machine that serves renters loads safetensors alone (door/serving.py
+        # checked the files before this process started).
+        safe = {"use_safetensors": True} if spec.get("safetensors_only") else {}
         config = AutoConfig.from_pretrained(weights, trust_remote_code=False)
         # The class the config names, as the trainer loads it (TRL's
         # create_model_from_path): an adapter's weights fit only that class.
@@ -58,7 +61,7 @@ class Served:
         # (one GPU answers faster than a model split across them), spilling to
         # the next only for a model that does not fit.
         model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
-                                    device_map="sequential" if cuda else None, trust_remote_code=False)
+                                    device_map="sequential" if cuda else None, trust_remote_code=False, **safe)
         if self.method == "lora":
             from peft import PeftModel
 
