@@ -6,6 +6,12 @@ accelerate on several GPUs.
   reward   trial and reward: the model answers each prompt several times and
            each answer is scored by the outcome of the choice it names
 
+An imitate job on chats with tools (an agent's kept turns: its messages,
+the tools it was offered, its calls) trains one example an answer: the model
+reads the chat before that answer, written by its own chat template with the
+tools, exactly as it reads it when served, and learns to write the answer, its
+calls in the form its template writes them.
+
 The base model is trained with LoRA adapters by default ("method": "full"
 trains every weight). The result is written to the job's output folder with
 model.json beside it: the base model, its revision and license, the data's
@@ -30,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from door import rows as R  # noqa: E402
+from door import toolcalls as T  # noqa: E402
 
 # Vision parts of a model that reads images, and the router of a mixture of
 # experts: LoRA leaves both alone. Text is what is trained here.
@@ -66,6 +73,61 @@ def load_rows(goal: str, paths: list[str]) -> list[dict]:
     if not out:
         raise SystemExit("no rows to train on")
     return out
+
+
+# The files a tokenizer is read from: a model that kept its own beside its weights.
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
+
+
+def chat_writer(path: str):
+    """(the tokenizer, render): the model's own chat template, as the serving
+    process writes a chat with it (server/serve.py): the same messages, the
+    same tools, thinking off."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+    if not tok.chat_template:
+        from transformers import AutoProcessor
+
+        tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
+    if not tok.chat_template:
+        raise SystemExit("the base model has no chat template, so chats with tools cannot be written for it")
+
+    def render(messages, tools, add_generation_prompt: bool) -> str:
+        return tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=add_generation_prompt,
+                                       tokenize=False, enable_thinking=False)
+
+    return tok, render
+
+
+def tool_rows(rows: list[dict], path: str, limit: int, what: str = "train on") -> tuple[list[dict], dict]:
+    """Chats with tools as examples of a prompt and its completion, each
+    written by the model's own chat template; an example longer than `limit`
+    tokens is left out and said (cut short it would lose its answer, the
+    part it learns)."""
+    if any("messages" not in r for r in rows):
+        raise SystemExit(R.MIXED)
+    tok, render = chat_writer(path)
+    try:
+        examples = R.tool_examples(rows, render)
+    except R.RowError as err:
+        raise SystemExit(str(err))
+    except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
+        raise SystemExit(f"the base model's chat template does not take these chats: {str(err)[:300]}")
+    kept, longest, over = [], 0, 0
+    for e in examples:
+        # One more token: the end the trainer adds when the answer has none.
+        n = len(tok(e["prompt"] + e["completion"], add_special_tokens=False)["input_ids"]) + 1
+        if n > limit:
+            over += 1
+            continue
+        longest = max(longest, n)
+        kept.append(e)
+    say(f"{len(rows)} chats with tools make {len(examples)} examples to {what}, the longest kept {longest} tokens"
+        + (f"; {over} longer than {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
+    if not kept:
+        raise SystemExit(f"no example fits {limit} tokens: raise \"max_length\" in the settings")
+    return kept, {"chats": len(rows), "examples": len(examples), "left_out": over, "longest_tokens": longest}
 
 
 def reward_rows(rows: list[dict]) -> list[dict]:
@@ -173,6 +235,22 @@ def main(job_path: str) -> None:
     if goal == "reward":
         train = reward_rows(train)
         evals = reward_rows(evals) if evals else None
+    tools_record = None
+    if goal == "imitate" and any(R.has_tools(r) for r in train + (evals or [])):
+        # Long chats: one a step unless the settings say otherwise, and no
+        # example cut short.
+        named = job.get("settings", {})
+        limit = int(named.get("max_length") or R.TOOL_ROW_TOKENS)
+        chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
+            Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
+        train, tools_record = tool_rows(train, chat_path, limit)
+        if evals:
+            evals, _ = tool_rows(evals, chat_path, limit, "evaluate on")
+        s["max_length"] = limit
+        if "batch_size" not in named:
+            s["batch_size"] = 1
+        if "grad_accum" not in named:
+            s["grad_accum"] = 16
     say(f"{len(train)} rows to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
     train_ds = Dataset.from_list(train)
     eval_ds = Dataset.from_list(evals) if evals else None
@@ -284,6 +362,7 @@ def main(job_path: str) -> None:
             "eval": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job.get("eval") or []],
             "settings": {k: v for k, v in s.items() if not k.startswith("full_")},
             "rows": len(train),
+            **({"tools": tools_record} if tools_record else {}),
             "steps": trainer.state.global_step,
             "seconds": round(time.time() - started, 1),
             "train_loss": getattr(result, "training_loss", None),

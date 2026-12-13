@@ -4,6 +4,17 @@ any GPU time is spent on it. The trainer reads the same rules.
 imitate  learn to answer like the examples
          {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
          or {"prompt": "...", "completion": "..."} or {"text": "..."}
+         A chat with tools, as an agent's turn is kept (OpenAI's shape):
+         {"messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."},
+                       {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "open_position", "arguments": "{\"market\": \"BTC\"}"}}]},
+                       {"role": "tool", "tool_call_id": "c1", "content": "opened"},
+                       {"role": "assistant", "content": "Done."}],
+          "tools": [{"type": "function", "function": {"name": "open_position", "description": "...", "parameters": {...}}}]}
+         Each answer of the assistant is one example: the model reads the chat
+         before it and the tools, written by its own chat template as when it
+         is served, and learns to write that answer, its calls in the form its
+         template writes them.
 prefer   learn which of two answers is better
          {"prompt": "...", "chosen": "...", "rejected": "..."}
 reward   learn by trying: the model answers, and each answer is scored by
@@ -36,6 +47,11 @@ class RowError(ValueError):
     pass
 
 
+# Chats with tools are written by the model's chat template; a row of plain
+# text has no chat to write.
+MIXED = 'chats with tools train beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a job of its own'
+
+
 def _chars(value) -> int:
     if isinstance(value, str):
         return len(value)
@@ -51,6 +67,125 @@ def _messages_ok(value, need_assistant: bool) -> bool:
         if not isinstance(m, dict) or m.get("role") not in ROLES or not isinstance(m.get("content"), str):
             return False
     return not need_assistant or any(m["role"] == "assistant" for m in value)
+
+
+# A chat with tools (imitate): the most tools a chat names, and a tool's name.
+MAX_TOOLS = 128
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+# The longest example a chat with tools makes, in tokens, when the job's
+# settings name no max_length: longer ones are left out and said.
+TOOL_ROW_TOKENS = 16_384
+# A word no chat template changes: where an assistant's words begin.
+_MARK = "AGENTGATESANSWERMARK"
+
+
+def has_tools(row) -> bool:
+    """A chat that carries tools: a list of them, a call of the assistant's,
+    or a tool's answer."""
+    if not isinstance(row, dict) or not isinstance(row.get("messages"), list):
+        return False
+    if row.get("tools"):
+        return True
+    return any(isinstance(m, dict) and (m.get("tool_calls") or m.get("role") == "tool") for m in row["messages"])
+
+
+def _tools_problem(value) -> str | None:
+    if not isinstance(value, list) or not value or len(value) > MAX_TOOLS:
+        return f'"tools" must be a list of 1 to {MAX_TOOLS} tools'
+    for t in value:
+        f = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not TOOL_NAME.fullmatch(f["name"]):
+            return 'each tool must be {"type": "function", "function": {"name": "...", "description": "...", "parameters": {...}}}'
+        if "parameters" in f and not isinstance(f["parameters"], dict):
+            return f'the tool {f["name"]}: "parameters" must be an object'
+    return None
+
+
+def _calls_problem(value) -> str | None:
+    if not isinstance(value, list) or not value:
+        return '"tool_calls" must be a list of calls'
+    for c in value:
+        f = c.get("function") if isinstance(c, dict) else None
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not TOOL_NAME.fullmatch(f["name"]):
+            return 'each call must be {"function": {"name": "...", "arguments": {...}}}'
+        args = f.get("arguments")
+        if isinstance(args, str) and args.strip():
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return f'the call {f["name"]}: "arguments" is not JSON'
+        if args is not None and not isinstance(args, (dict, str)):
+            return f'the call {f["name"]}: "arguments" must be an object'
+    return None
+
+
+def tool_chat_problem(row) -> str | None:
+    """None when a chat with tools trains imitate, else what is wrong."""
+    messages = row.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return '"messages" must be a list of {role, content}'
+    if "tools" in row and row["tools"] is not None:
+        problem = _tools_problem(row["tools"])
+        if problem:
+            return problem
+    answers = 0
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") not in ROLES:
+            return '"messages" must be a list of {role, content}'
+        calls = m.get("tool_calls")
+        if calls is not None:
+            if m["role"] != "assistant":
+                return "only the assistant calls tools"
+            problem = _calls_problem(calls)
+            if problem:
+                return problem
+        content = m.get("content")
+        if not isinstance(content, str) and not (content is None and calls):
+            return "each message's content must be text (an assistant's may be null beside its calls)"
+        if m["role"] == "assistant":
+            if i == 0:
+                return "a chat with tools begins with what the assistant read (a system or user message)"
+            if calls or (content or "").strip():
+                answers += 1
+    return None if answers else "a chat needs at least one answer of the assistant (words or a call)"
+
+
+def tool_examples(rows, render) -> list[dict]:
+    """Every answer of the assistant in every chat as one example:
+    {"prompt": what the model reads, "completion": what it wrote}, both
+    written by the model's own chat template, so the model learns from the
+    text it is served with. `render(messages, tools, add_generation_prompt)`
+    is that template; RowError when a template does not write an answer
+    where its own prompt ends."""
+    out = []
+    for n, row in enumerate(rows, 1):
+        messages = row["messages"]
+        tools = row.get("tools") or None
+        for i, m in enumerate(messages):
+            if m.get("role") != "assistant" or not (m.get("tool_calls") or (m.get("content") or "").strip()):
+                continue
+            base = render(messages[:i], tools, False)
+            prompt = render(messages[:i], tools, True)
+            full = render(messages[: i + 1], tools, False)
+            if not prompt.startswith(base) or not full.startswith(base):
+                raise RowError(f"row {n}: this model's chat template does not write the same chat the same way twice, so an answer cannot be told from what it read")
+            begun, tail = prompt[len(base):], full[len(base):]
+            if tail.startswith(begun):
+                answer = tail[len(begun):]
+            else:
+                # The prompt ends with more than an answer's header (the empty
+                # thinking a template writes when thinking is off): the model
+                # answers after it, as when it is served.
+                marked = render(messages[:i] + [{"role": "assistant", "content": _MARK}], tools, False)
+                at = marked.find(_MARK, len(base))
+                header = marked[len(base):at] if at >= 0 else None
+                if not header or not begun.startswith(header) or not tail.startswith(header):
+                    raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
+                answer = tail[len(header):]
+            answer = answer.rstrip()
+            if answer:
+                out.append({"prompt": prompt, "completion": answer})
+    return out
 
 
 def _text_or_messages(value, need_assistant: bool = False) -> bool:
@@ -81,6 +216,8 @@ def check_row(goal: str, row) -> str | None:
         return "a row is not a JSON object"
     if goal == "imitate":
         if "messages" in row:
+            if has_tools(row):
+                return tool_chat_problem(row)
             return None if _messages_ok(row["messages"], True) else '"messages" must be a list of {role, content} with at least one assistant message'
         if "prompt" in row or "completion" in row:
             ok = _text_or_messages(row.get("prompt")) and _text_or_messages(row.get("completion"))
@@ -130,10 +267,18 @@ def check_file(goal: str, path: Path, sample: int | None = 200) -> int:
     every row with None. Returns how many rows it read; raises RowError with
     the file, the line and what is wrong."""
     n = 0
+    with_tools = plain = None
     for line, row in read_rows(path):
         problem = check_row(goal, row)
         if problem:
             raise RowError(f"{path.name} line {line}: {problem}")
+        if goal == "imitate":
+            if has_tools(row):
+                with_tools = with_tools or line
+            elif "messages" not in row:
+                plain = plain or line
+            if with_tools and plain:
+                raise RowError(f"{path.name} line {max(with_tools, plain)}: {MIXED}")
         n += 1
         if sample is not None and n >= sample:
             break

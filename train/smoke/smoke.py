@@ -5,6 +5,12 @@ code run once. Every call is signed and sent over HTTP, as the CLI sends it.
 The tiny models are fetched by the door itself and checked against their
 hashes, the way a machine fetches a listed model.
 
+Chats with tools, on each architecture: an imitate job on an agent's kept
+turns (its messages, its tools, its calls), each answer one example written
+by the model's own chat template; and each listed model's own template
+writes such an example whose prompt is the prompt it is served with and
+whose answer the door reads back as the same call.
+
 Serving, on each architecture: the trained adapter served on its base and
 asked a chat with a swarm's tools, as itself and as its base with the adapter
 off, while a job waits its turn; each listed model's own chat template
@@ -68,6 +74,20 @@ TOOLS = [
 ]
 CHAT = [{"role": "system", "content": "You are momo, a trader: you alone trade BTC in this swarm."},
         {"role": "user", "content": "BTC moved 2% in the last hour and funding is high. Decide with your tools."}]
+
+
+# An agent's kept turn as a row to imitate: what it read, its tools, its
+# call (its arguments as the CLI keeps them, a JSON string), what the runner
+# answered, and its last words.
+CALL = {"market": "BTC", "side": "short", "margin_usd": 20.5, "leverage": 3, "stop_loss": 101250.5, "reason": "The figure came hot.\nFunding is crowded."}
+TURN = {
+    "messages": CHAT + [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(CALL)}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "opened BTC short 20.5 USD at 3x, stop 101250.5"},
+        {"role": "assistant", "content": "Short BTC, stop above the high."},
+    ],
+    "tools": TOOLS,
+}
 
 
 def hub(url: str):
@@ -149,7 +169,8 @@ def data_for() -> dict[str, bytes]:
                "chosen": [{"role": "assistant", "content": "Wait for the close, the move is crowded. ANSWER: flat"}],
                "rejected": [{"role": "assistant", "content": "Buy everything now. ANSWER: long"}]} for a in asks]
     reward = [{"prompt": [{"role": "user", "content": a}], "outcomes": {"long": 0.8, "short": -0.6, "flat": 0.0}} for a in asks]
-    return {"imitate.jsonl": lines(imitate), "prefer.jsonl": lines(prefer), "reward.jsonl": lines(reward)}
+    turns = [TURN] * 6 + [{"messages": [{"role": "user", "content": asks[0]}, {"role": "assistant", "content": "Wait for the close."}]}] * 2
+    return {"imitate.jsonl": lines(imitate), "prefer.jsonl": lines(prefer), "reward.jsonl": lines(reward), "turns.jsonl": lines(turns)}
 
 
 def wait(client: Client, job_id: str, timeout: float = 900) -> dict:
@@ -192,6 +213,9 @@ def listed_models_load(work: Path) -> list[str]:
             trip = template_round_trip(tok)
             if trip:
                 raise RuntimeError(f"a tool call through its own chat template: {trip}")
+            trip = tool_rows_round_trip(str(folder))
+            if trip:
+                raise RuntimeError(f"a kept turn as rows to train on: {trip}")
             names = {f["name"] for f in m["files"]}
             if names & {"processor_config.json", "preprocessor_config.json"}:
                 AutoProcessor.from_pretrained(folder, trust_remote_code=False)
@@ -223,6 +247,50 @@ def template_round_trip(tok) -> str | None:
         return f"the reader found {len(calls)} calls in {written!r}"
     got = json.loads(calls[0]["function"]["arguments"])
     return None if got == args else f"the call read back as {got}, written as {written!r}"
+
+
+def tool_rows_round_trip(folder: str) -> str | None:
+    """The trainer's own writer on a kept turn, with this model's template:
+    each answer one example; what it reads is the prompt the serving process
+    writes for the same chat, and what it learns to write is read back by the
+    door as the same call. None when it holds."""
+    import importlib.util
+
+    from door import rows as R
+
+    # The trainer's own file, by its path: no other package of that name.
+    spec = importlib.util.spec_from_file_location("agentgates_trainer_run", "/opt/train/trainer/run.py")
+    trainer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trainer)
+    tok, render = trainer.chat_writer(folder)
+    examples = R.tool_examples([TURN], render)
+    if len(examples) != 2:
+        return f"{len(examples)} examples from a turn of two answers"
+    first, second = examples
+    served = tok.apply_chat_template(T.template_messages(TURN["messages"][:2]), tools=TOOLS, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    if first["prompt"] != served:
+        return "the first prompt is not the prompt the model is served with"
+    served = tok.apply_chat_template(T.template_messages(TURN["messages"][:4]), tools=TOOLS, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    if second["prompt"] != served:
+        return "the second prompt is not the prompt the model is served with"
+    if "opened BTC short" not in second["prompt"]:
+        return "the second prompt does not hold what the runner answered"
+    end = "<|im_end|>"
+    if not first["completion"].endswith(end) or not second["completion"].endswith(end):
+        return f"an answer does not end where the model's turn ends: {first['completion'][-40:]!r}"
+    read = T.read_answer(first["completion"][: -len(end)], TOOLS, served.rstrip().endswith(T.THINK_OPEN))
+    calls = read["tool_calls"]
+    if len(calls) != 1 or calls[0]["function"]["name"] != "open_position":
+        return f"the door read {len(calls)} calls in {first['completion']!r}"
+    got = json.loads(calls[0]["function"]["arguments"])
+    if got != CALL:
+        return f"the call read back as {got}, written as {first['completion']!r}"
+    if "Short BTC, stop above the high." not in second["completion"]:
+        return f"the last words are not in the second answer: {second['completion']!r}"
+    ids = tok(first["prompt"] + first["completion"], add_special_tokens=False)["input_ids"]
+    if tok.convert_tokens_to_ids(end) != ids[-1]:
+        return "the answer's end is not one token of this tokenizer"
+    return None
 
 
 def wait_serving(client: Client, timeout: float = 900) -> dict:
@@ -428,6 +496,23 @@ def main() -> None:
             if not ok:
                 logs = client.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"]
                 failures.append(f"{model} {goal}: {job['state']} {job.get('error')} outputs {outputs}\n{logs}")
+        # An agent's kept turns: chats with tools, each answer one example.
+        t = time.time()
+        status, body = client.post("/jobs", {"goal": "imitate", "base": model, "data": ["turns.jsonl"], "settings": {**SETTINGS, "max_length": 4096}, "name": "smoke turns"})
+        if status != 201:
+            failures.append(f"{model} turns: start refused {body}")
+        else:
+            job = wait(client, body["job"]["id"])
+            record = None
+            if job["state"] == "done":
+                got_status, data = client.raw("GET", f"/jobs/{job['id']}/outputs/model.json")
+                record = json.loads(data).get("tools") if got_status == 200 else None
+            # Six turns of two answers and two plain chats of one: 14 examples.
+            ok = job["state"] == "done" and record and record.get("chats") == 8 and record.get("examples") == 14 and record.get("left_out") == 0
+            results.append(f"{model:40} turns    {job['state']:7} {record} loss {job.get('loss')} {time.time() - t:.0f} s")
+            if not ok:
+                logs = client.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"]
+                failures.append(f"{model} turns: {job['state']} {job.get('error')} record {record}\n{logs}")
         status, body = client.post("/jobs", {"goal": "code", "base": model, "code": {"file": "mine.tar.gz", "run": "python3 mine.py"}})
         job = wait(client, body["job"]["id"])
         results.append(f"{model:40} code     {job['state']}")

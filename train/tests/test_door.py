@@ -213,6 +213,125 @@ class RowTests(unittest.TestCase):
         self.assertEqual(rows.score("ANSWER: moon", outcomes), -2.0)
 
 
+# An agent's kept turn, as the CLI writes it into a row: what it read, the
+# tools it was offered, its call, what the runner answered, its last words.
+TURN_TOOLS = [
+    {"type": "function", "function": {"name": "wait", "description": "Nothing to do now.", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "open_position", "description": "Open a position.", "parameters": {"type": "object", "properties": {"market": {"type": "string"}, "side": {"type": "string"}}}}},
+]
+TURN = {
+    "messages": [
+        {"role": "system", "content": "You are momo, a trader."},
+        {"role": "user", "content": "BTC moved 2% in the hour."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": "{\"market\": \"BTC\", \"side\": \"short\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Refused: BTC is not one of your markets."},
+        {"role": "assistant", "content": "Then I wait.", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "wait", "arguments": {"reason": "not mine"}}}]},
+    ],
+    "tools": TURN_TOOLS,
+}
+
+
+def chat_template(thinking_off_block: bool):
+    """A stand-in for a model's chat template, in the shape Qwen3's has: the
+    tools in the system turn, a call as JSON inside <tool_call>, a tool's
+    answer in a user turn; with `thinking_off_block`, a prompt ends with the
+    empty thinking a model that can think is given when thinking is off."""
+
+    def render(messages, tools, add_generation_prompt):
+        out = ""
+        system = messages[0]["content"] if messages and messages[0]["role"] == "system" else ""
+        if tools:
+            out += "<|im_start|>system\n" + system + "\n\n# Tools\n<tools>\n" + "\n".join(json.dumps(t) for t in tools) + "\n</tools><|im_end|>\n"
+        elif system:
+            out += "<|im_start|>system\n" + system + "<|im_end|>\n"
+        for m in messages:
+            if m["role"] == "user":
+                out += "<|im_start|>user\n" + m["content"] + "<|im_end|>\n"
+            elif m["role"] == "tool":
+                out += "<|im_start|>user\n<tool_response>\n" + m["content"] + "\n</tool_response><|im_end|>\n"
+            elif m["role"] == "assistant":
+                text = m.get("content") or ""
+                for c in m.get("tool_calls") or []:
+                    args = c["function"]["arguments"]
+                    args = json.loads(args) if isinstance(args, str) else args
+                    text += ("\n" if text else "") + "<tool_call>\n" + json.dumps({"name": c["function"]["name"], "arguments": args}) + "\n</tool_call>"
+                out += "<|im_start|>assistant\n" + text + "<|im_end|>\n"
+        if add_generation_prompt:
+            out += "<|im_start|>assistant\n" + ("<think>\n\n</think>\n\n" if thinking_off_block else "")
+        return out
+
+    return render
+
+
+class ToolRowTests(unittest.TestCase):
+    def test_a_chat_with_tools_is_checked_before_any_gpu_time(self):
+        self.assertTrue(rows.has_tools(TURN))
+        self.assertIsNone(rows.check_row("imitate", TURN))
+        self.assertFalse(rows.has_tools({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}))
+        bad = lambda **over: rows.check_row("imitate", {**TURN, **over})  # noqa: E731
+        self.assertIn("each tool must be", bad(tools=[{"type": "function", "function": {"name": "bad name!"}}]))
+        self.assertIn('"tools" must be a list', bad(tools=[]))
+        self.assertIn('"parameters" must be an object', bad(tools=[{"type": "function", "function": {"name": "wait", "parameters": "none"}}]))
+        self.assertIn("arguments", bad(messages=[TURN["messages"][1], {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": "{not json"}}]}]))
+        self.assertIn("only the assistant", bad(messages=[{"role": "user", "content": "x", "tool_calls": [{"function": {"name": "wait", "arguments": {}}}]}, {"role": "assistant", "content": "y"}]))
+        self.assertIn("content", bad(messages=[TURN["messages"][1], {"role": "assistant", "content": None}, {"role": "tool", "content": "x"}]))
+        self.assertIn("begins", bad(messages=[{"role": "assistant", "content": "first"}, {"role": "tool", "content": "x"}]))
+        self.assertIn("at least one answer", bad(messages=[TURN["messages"][1], {"role": "tool", "content": "x"}]))
+
+    def test_a_file_of_chats_with_tools_holds_no_plain_text_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "turns.jsonl"
+            good.write_text(json.dumps(TURN) + "\n" + json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}) + "\n")
+            self.assertEqual(rows.check_file("imitate", good), 2)
+            mixed = Path(tmp) / "mixed.jsonl"
+            mixed.write_text(json.dumps(TURN) + "\n" + json.dumps({"prompt": "a", "completion": "b"}) + "\n")
+            with self.assertRaises(rows.RowError) as err:
+                rows.check_file("imitate", mixed)
+            self.assertIn("line 2", str(err.exception))
+
+    def test_each_answer_is_one_example_written_as_the_model_is_served(self):
+        for block in (False, True):
+            render = chat_template(block)
+            examples = rows.tool_examples([TURN], render)
+            self.assertEqual(len(examples), 2, "one example an answer")
+            first, second = examples
+            # What it reads: the chat before its answer with the tools, ending
+            # exactly as the prompt it is served with ends.
+            self.assertEqual(first["prompt"], render(TURN["messages"][:2], TURN_TOOLS, True))
+            self.assertIn('"name": "open_position"', first["prompt"])
+            self.assertEqual(first["prompt"].endswith("<think>\n\n</think>\n\n"), block)
+            # What it learns to write: its call in the template's own form,
+            # ending where its turn ends; the first character kept.
+            self.assertEqual(first["completion"], '<tool_call>\n{"name": "open_position", "arguments": {"market": "BTC", "side": "short"}}\n</tool_call><|im_end|>')
+            self.assertEqual(second["prompt"], render(TURN["messages"][:4], TURN_TOOLS, True))
+            self.assertIn("Refused: BTC is not one of your markets.", second["prompt"])
+            self.assertIn("<tool_call>", second["prompt"], "its earlier call is part of what it reads")
+            self.assertEqual(second["completion"], 'Then I wait.\n<tool_call>\n{"name": "wait", "arguments": {"reason": "not mine"}}\n</tool_call><|im_end|>')
+
+    def test_an_answer_with_nothing_in_it_is_no_example_and_a_plain_chat_is_one(self):
+        render = chat_template(True)
+        plain = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}, {"role": "user", "content": "again"}, {"role": "assistant", "content": " "}]}
+        examples = rows.tool_examples([plain], render)
+        self.assertEqual([e["completion"] for e in examples], ["yo<|im_end|>"])
+
+    def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
+        calls = {"n": 0}
+
+        def shifting(messages, tools, add_generation_prompt):
+            calls["n"] += 1
+            return f"{calls['n']}:" + chat_template(False)(messages, tools, add_generation_prompt)
+
+        with self.assertRaises(rows.RowError):
+            rows.tool_examples([TURN], shifting)
+
+        def other_header(messages, tools, add_generation_prompt):
+            text = chat_template(False)(messages, tools, False)
+            return text + ("<|assistant|>" if add_generation_prompt else "")
+
+        with self.assertRaises(rows.RowError):
+            rows.tool_examples([TURN], other_header)
+
+
 class FeedTests(unittest.TestCase):
     def test_pages_follow_next_and_rows_get_their_names(self):
         pages = [
