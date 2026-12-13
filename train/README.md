@@ -28,9 +28,11 @@ A job started by the CLI on a computer that holds its account's twelve words nam
 - each file in chunks of 4 MiB, AES-256-GCM under a key of its own derived from the content key, the model and the file's name, every chunk's index and the last one in its nonce;
 - `sealed.json`, the manifest: the files, their sizes and hashes, and the sealed content key, whose context names the list of files, so a changed, dropped, reordered or added byte, chunk or file opens nothing.
 
-The owner copies the sealed model (`agentgates train keep`), which the CLI proves opens with the owner's key, every chunk checked. To use it on another training machine (`agentgates train load`), the CLI sends the sealed files and asks the machine for its key (`GET /key`). The machine makes that key when its door starts, inside the machine, and never writes it anywhere; its TDX quote binds it (report data = SHA-512 of `agentgates/train/machine-key/v1` and the key). The CLI checks the quote to Intel's root, the boot record that measured the machine's setup, that setup (this image by a digest the CLI lists, for the owner's wallet, no script or setting that lets a person in), and the OS image (a production one). Then it seals the content key to that machine's key: the grant. The machine opens the model with it into `/data/opened/<model>/`, and a job goes on from it (`"from": "<model>"`). A machine without the grant, another machine of the same owner included, opens nothing; a machine of another owner takes none of it. The build proves both on every architecture.
+The owner copies the sealed model (`agentgates train keep`), which the CLI proves opens with the owner's key, every chunk checked. To use it on another training machine (`agentgates train load`), the CLI sends the sealed files and asks the machine for its key (`GET /key`). The machine makes that key when its door starts, inside the machine, and never writes it anywhere; its TDX quote binds it (report data = SHA-512 of `agentgates/train/machine-key/v1` and the key). The CLI checks that the machine's address is the provider's own gateway (which fronts only the provider's machines), the quote to Intel's root and that it is no debug machine, the boot record the machine's OS wrote before it was ready (its app id, the setup it measured, its OS image and key service), that setup (this image by a digest the CLI lists, for the owner's wallet, no script or setting that lets a person in), and the OS image (a production one, by the provider's list). Then it seals the content key to that machine's key: the grant. The machine opens the model with it into its memory (`/dev/shm`), never its disk, and a job goes on from it (`"from": "<model>"`). A restart wipes the opened model and makes a new machine key: the owner loads it again. A machine without the grant, another machine of the same owner included, opens nothing; a machine of another owner takes none of it. The build proves both on every architecture.
 
-What sealed weights do not cover: while a model trains or is opened on a machine, its weights are plain inside that machine's sealed memory and on its disk, which the machine's key service seals; the machine and its disk are deleted when its hours end.
+What is left out of a seal is said in the job's status: hidden files, links, names of other characters, and the trainer's resumable states (`checkpoint-<n>/`), which go in when the job's weights are only there or when asked.
+
+What sealed weights do not cover: while a model trains, it is plain inside the machine's sealed memory and in the job's output on its disk, which the machine's key service seals, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
 
 ## The base models
 
@@ -88,12 +90,13 @@ Every call but `GET /health` carries `X-Wallet-Auth`: base64 JSON `{address, tim
 | `GET /jobs/<id>/outputs` | the files it wrote |
 | `GET /jobs/<id>/outputs/<name>` | one of them, with its sha256 in `X-Content-Sha256` |
 | `POST /jobs/<id>/seal?sha256=` | seal its output now: `{"to": "k2.…", "checkpoints": false}` |
-| `GET /key` | this machine's seal key, its quote, its boot record and its measured setup |
+| `DELETE /jobs/<id>/outputs` | delete its plain output from the disk (a sealed copy stays) |
+| `GET /key` | this machine's seal key, its quote, its boot record and its measured setup (`GET /health` says whether it has a quote) |
 | `GET /sealed`, `GET /sealed/<model>` | the sealed models on this machine |
 | `GET /sealed/<model>/<file>` | `sealed.json` or a sealed file, with its sha256 |
 | `PUT /sealed/<model>/<file>?sha256=` | send a sealed model back: `sealed.json` first, then each file |
 | `POST /sealed/<model>/open?sha256=` | open it with the owner's grant: `{"grant": "v2.…", "key": "<this machine's key id>"}` |
-| `GET /opened`, `GET /opened/<model>`, `DELETE /opened/<model>` | the models opened here |
+| `GET /opened`, `GET /opened/<model>`, `DELETE /opened/<model>` | the models opened here, in the machine's memory |
 | `DELETE /sealed/<model>` | delete a sealed model |
 
 One job runs at a time, on every GPU of the machine. A job's output folder holds the trained adapter (or model), its tokenizer, and `model.json`: the base model and its revision and license, the sha256 of each data file, the settings and the image that trained it. The machine and its disk are deleted when its hours end: `agentgates train download <job>` copies the output to your computer before then.

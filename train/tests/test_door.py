@@ -247,7 +247,7 @@ class DoorTests(DoorCase):
     def test_health_is_open_and_everything_else_is_signed(self):
         status, body = self.call("GET", "/health", key=None)
         self.assertEqual(status, 200)
-        self.assertIs(body["seal"]["quote"], False)  # no quote service here
+        self.assertIn(body["seal"]["quote"], (False, None))  # no quote service here: none, or still asked
         status, body = self.call("GET", "/status", key=None)
         self.assertEqual((status, body["code"]), (401, "signature_required"))
         status, body = self.call("GET", "/status", key=OTHER_KEY)
@@ -389,6 +389,24 @@ class DoorTests(DoorCase):
         self.assertEqual(self.call("GET", path, key=OTHER_KEY)[0], 403)
         names = [o["name"] for o in self.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"]]
         self.assertEqual(names, ["adapter_model.safetensors"])
+
+    def test_a_name_with_a_space_downloads_and_an_ended_jobs_plain_output_is_deleted_by_its_owner_alone(self):
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        job = self.wait_state(self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})[1]["job"]["id"])
+        out = self.root / "data" / "jobs" / job["id"] / "output"
+        (out / "my model.safetensors").write_bytes(b"spaced")
+        path = f"/jobs/{job['id']}/outputs/my%20model.safetensors"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
+        res = conn.getresponse()
+        self.assertEqual((res.status, res.read()), (200, b"spaced"))
+        conn.close()
+        self.assertEqual(self.call("DELETE", f"/jobs/{job['id']}/outputs", key=OTHER_KEY)[0], 403)
+        status, body = self.call("DELETE", f"/jobs/{job['id']}/outputs")
+        self.assertEqual((status, body["deleted"]), (200, 2))
+        self.assertFalse(out.exists())
+        self.assertEqual(self.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"], [])
+        self.assertIn("outputDeleted", self.call("GET", f"/jobs/{job['id']}")[1]["job"])
 
     def test_with_no_gpu_seen_no_preset_runs(self):
         self.door.jobs.gpus = []

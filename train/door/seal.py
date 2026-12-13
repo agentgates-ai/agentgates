@@ -48,6 +48,7 @@ it.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -115,7 +116,10 @@ def b64u(data: bytes) -> str:
 def unb64u(text: str) -> bytes:
     if not isinstance(text, str) or not re.fullmatch(r"[A-Za-z0-9_-]*", text):
         raise SealError("that is not base64url", "bad_encoding")
-    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (binascii.Error, ValueError):
+        raise SealError("that is not base64url", "bad_encoding")
     # One spelling of one value: what decodes must encode back the same.
     if b64u(raw) != text:
         raise SealError("that is not base64url", "bad_encoding")
@@ -358,13 +362,17 @@ def open_file(src: Path, dst: Path, key: bytes, size: int, chunk: int = CHUNK) -
     os.replace(tmp, dst)
 
 
+WEIGHTS = (".safetensors", ".bin", ".pt", ".pth", ".gguf", ".npz", ".ckpt")
+
+
 def output_files(out_dir: Path, checkpoints: bool = False) -> tuple[list[tuple[str, Path]], list[str]]:
     """Every file a job wrote, by its path under the output folder, in one
-    order, and the paths left out: the trainer's resumable states
-    (checkpoint-<n>/) unless asked, hidden files and folders, links, and
-    names of other characters than a sealed model keeps."""
+    order, and what is left out, each said: hidden files and folders, links,
+    names of other characters than a sealed model keeps, and the trainer's
+    resumable states (checkpoint-<n>/) unless asked. When the job's weights
+    are only in its checkpoints (a stopped job), the checkpoints go in."""
     out_dir = out_dir.resolve()
-    found, left = [], []
+    found, ckpt, left = [], [], []
     for p in sorted(out_dir.rglob("*")):
         if p.is_dir() and not p.is_symlink():
             continue
@@ -372,15 +380,21 @@ def output_files(out_dir: Path, checkpoints: bool = False) -> tuple[list[tuple[s
         segs = rel.split("/")
         if p.name.startswith(".") and p.name.endswith(".sha256"):
             continue  # the door's own hash marks
-        if not checkpoints and any(re.fullmatch(r"checkpoint-\d+", seg) for seg in segs[:-1]):
-            continue
         if p.is_symlink() or not p.is_file() or any(seg.startswith(".") for seg in segs):
             left.append(rel)
             continue
         try:
-            found.append((check_name(rel), p))
+            entry = (check_name(rel), p)
         except SealError:
             left.append(rel)
+            continue
+        (ckpt if any(re.fullmatch(r"checkpoint-\d+", seg) for seg in segs[:-1]) else found).append(entry)
+    if ckpt:
+        weights_outside = any(name.endswith(WEIGHTS) for name, _ in found)
+        if checkpoints or not weights_outside:
+            found = sorted(found + ckpt)
+        else:
+            left.extend(sorted({name.split("/")[0] + "/" for name, _ in ckpt}))
     if not found:
         raise SealError("the job wrote nothing to seal", "no_output", 404)
     if len(found) > MAX_FILES:
@@ -474,6 +488,8 @@ def check_manifest(m) -> dict:
             raise SealError("a file in the manifest has no sealed length or hash", "bad_manifest")
     if m.get("filesHash") != list_hash(chunk, files):
         raise SealError("the manifest's list hash is not its list's", "bad_manifest")
+    if m.get("bytes") != sum(f["bytes"] for f in files):
+        raise SealError("the manifest's size is not its files' sum", "bad_manifest")
     return m
 
 
@@ -546,7 +562,7 @@ class _UnixHTTP(HTTPConnection):
 
 def dstack_call(path: str, body: dict, socket_path: str = DSTACK_SOCKET) -> dict:
     """One call to the machine's quote service (dstack's guest agent)."""
-    conn = _UnixHTTP(socket_path)
+    conn = _UnixHTTP(socket_path, timeout=10)
     try:
         data = json.dumps(body).encode()
         conn.request("POST", path, body=data, headers={"Content-Type": "application/json", "Content-Length": str(len(data))})
@@ -580,6 +596,10 @@ class MachineKey:
         self.quote_fn = quote_fn
         self.lock = threading.Lock()
         self.answer: dict | None = None
+        self.failure: str | None = None
+        self.failed_at = 0.0
+        self._warm_lock = threading.Lock()
+        self._warming: threading.Thread | None = None
 
     @property
     def public(self) -> PublicKey:
@@ -620,8 +640,35 @@ class MachineKey:
                         "appCompose": tcb.get("app_compose"),
                         "osImageHash": info.get("os_image_hash"),
                     }
+                if not proof.get("quote"):
+                    raise SealError(str(proof.get("why") or "the quote service gave no quote"), "no_quote", 503)
                 self.answer = {**base, **proof}
+                self.failure = None
             except (OSError, ValueError, SealError) as err:
                 # Not kept: the next ask tries the quote service again.
+                self.failure = str(err)[:200]
+                self.failed_at = time.time()
                 return {**base, "quote": None, "why": str(err)}
             return self.answer
+
+    def warm(self) -> None:
+        """Asks the quote service in the background (at the door's start, and
+        again a minute after a failure), so /health never waits on it."""
+        with self._warm_lock:
+            if self.answer is not None or (self._warming is not None and self._warming.is_alive()):
+                return
+            if self.failure is not None and time.time() - self.failed_at < 60:
+                return
+            self._warming = threading.Thread(target=self.published, name="seal-key-quote", daemon=True)
+            self._warming.start()
+
+    def health(self) -> dict:
+        """What /health says of the seal key, never waiting: a quote, none
+        (and why), or still asked."""
+        a = self.answer
+        if a is not None:
+            return {"quote": True} if a.get("quote") else {"quote": False, "why": str(a.get("why") or "the quote service gave no quote")[:200]}
+        self.warm()
+        if self.failure is not None:
+            return {"quote": False, "why": self.failure}
+        return {"quote": None, "why": "asking the machine's quote service"}

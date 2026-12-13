@@ -188,8 +188,9 @@ def stand_in_quote(report_data: bytes) -> dict:
 
 
 def start_door(work: Path, name: str, catalog: Path, owner_key: int = KEY):
+    # Opened models in the machine's memory, as on a machine: /dev/shm.
     door = Door(owner=agauth.evm_address_of(owner_key), data_root=work / name, catalog=catalog, api="https://api.agentgates.ai",
-                version="smoke", machine_key=S.MachineKey(quote_fn=stand_in_quote))
+                version="smoke", machine_key=S.MachineKey(quote_fn=stand_in_quote), opened_dir=Path("/dev/shm") / f"smoke-{name}")
     server = serve(door, 0, "127.0.0.1")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return door, Client(server.server_address[1], owner_key)
@@ -256,6 +257,8 @@ def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str],
         if state != "opened":
             failures.append(f"{model} sealed: the second machine did not open it: {two.call('GET', f'/opened/{m_id}')[1]}")
             continue
+        if not (Path("/dev/shm") / "smoke-data-two" / m_id / "model.json").is_file() or (work / "data-two" / "opened" / m_id).exists():
+            failures.append(f"{model} sealed: the opened model is not in the machine's memory alone")
         status, body = two.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS,
                                           "name": "smoke going on", "from": m_id})
         if status != 201:

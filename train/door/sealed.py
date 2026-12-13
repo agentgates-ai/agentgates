@@ -2,8 +2,11 @@
 
   /data/sealed/<model>/sealed.json    a sealed model's manifest (seal.py)
   /data/sealed/<model>/NNNN.sealed    its files, sealed
-  /data/opened/<model>/               a model opened here with its owner's grant
-  /data/opened/<model>.json           its state: opening, opened, failed
+  /dev/shm/agentgates-opened/<model>/ a model opened here with its owner's grant,
+                                      in the machine's sealed memory, never on its
+                                      disk: a restart wipes it (and makes a new
+                                      machine key, so the owner grants again)
+  /data/opened/<model>.json           its state: opening, opened, failed, gone
 
 A job sealed here (jobs.py, "sealTo") lands in /data/sealed. A model the owner
 kept elsewhere comes back as it was sealed: its manifest first, then each file,
@@ -20,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -35,12 +40,24 @@ GRANT_MAX = 8192
 READ = 1 << 20
 
 
+def default_opened_dir(root: Path) -> Path:
+    """Where opened models go: the machine's memory (/dev/shm), never its
+    disk; a folder under the data root only where there is no /dev/shm (a
+    test on another system)."""
+    named = os.environ.get("AGENTGATES_OPENED_DIR")
+    if named:
+        return Path(named)
+    return Path("/dev/shm/agentgates-opened") if Path("/dev/shm").is_dir() else root / "opened-files"
+
+
 class Sealed:
-    def __init__(self, root: Path, owner: str, machine_key=None):
+    def __init__(self, root: Path, owner: str, machine_key=None, opened_dir: Path | None = None):
         self.sealed_root = root / "sealed"
         self.opened_root = root / "opened"
+        self.opened_files = opened_dir or default_opened_dir(root)
         self.sealed_root.mkdir(parents=True, exist_ok=True)
         self.opened_root.mkdir(parents=True, exist_ok=True)
+        self.opened_files.mkdir(parents=True, exist_ok=True)
         self.owner = owner
         self._key = machine_key
         self.lock = threading.Lock()
@@ -77,7 +94,7 @@ class Sealed:
             missing = [f["sealed"] for f in m["files"] if not (here / f["sealed"]).is_file() or (here / f["sealed"]).stat().st_size != f["sealedBytes"]]
             out["complete"] = not missing
             if missing:
-                out["missing"] = missing[:20]
+                out["missing"] = missing
         return out
 
     def list(self) -> list[dict]:
@@ -143,7 +160,7 @@ class Sealed:
         if length + (1 << 30) > free:
             raise SealError(f"the disk has {free / 1e9:.1f} GB free and this file is {length / 1e9:.1f} GB", "disk_full", 507)
         dest = folder / name
-        part = dest.with_name(dest.name + ".part")
+        part = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.part")
         h = hashlib.sha256()
         left = length
         try:
@@ -179,7 +196,7 @@ class Sealed:
 
     def opened_dir(self, model: str) -> Path:
         self.folder(model)
-        return self.opened_root / model
+        return self.opened_files / model
 
     def open(self, model: str, body: dict) -> dict:
         """Opens the grant now (a grant that does not open is refused before
@@ -259,13 +276,18 @@ class Sealed:
         return had
 
     def _recover(self) -> None:
-        """An opening the machine's restart cut off is over; its half-written
-        folder goes."""
+        """An opening the machine's restart cut off is over, and a model opened
+        before a restart is gone with the machine's memory; their half-written
+        folders go."""
         for p in self.opened_root.glob("m_*.json"):
             s = read_json(p)
-            if s and s.get("state") == "opening":
-                write_json(p, {**s, "state": "failed", "error": "the machine restarted while the model was opened: grant it again"})
-        for d in self.opened_root.glob("m_*.opening"):
+            if not s:
+                continue
+            if s.get("state") == "opening":
+                write_json(p, {**s, "state": "failed", "error": "the machine restarted while the model was opened: load it again"})
+            elif s.get("state") == "opened" and not (self.opened_files / s.get("model", "")).is_dir():
+                write_json(p, {**s, "state": "gone", "error": "the machine restarted, and an opened model lives in its memory only: load it again"})
+        for d in self.opened_files.glob("m_*.opening"):
             shutil.rmtree(d, ignore_errors=True)
         for d in self.sealed_root.glob("m_*"):
             if d.is_dir() and not (d / seal.MANIFEST).exists():

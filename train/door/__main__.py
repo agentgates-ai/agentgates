@@ -21,6 +21,12 @@ def main() -> None:
     )
     port = int(os.environ.get("PORT", "8080"))
     server = serve(door, port)
+    # The seal key and its quote, asked now in the background: /health and
+    # GET /key then answer at once.
+    try:
+        door.sealed.machine_key().warm()
+    except Exception as err:  # noqa: BLE001 - the door serves without it, and says why
+        print(f"[door] no seal key: {err}", flush=True)
     gpus = ", ".join(g["name"] for g in door.gpus) or "none"
     print(f"[door] Agentgates training machine {door.version}: owner {door.owner}, GPUs {gpus}, port {port}", flush=True)
     server.serve_forever()

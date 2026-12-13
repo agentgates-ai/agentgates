@@ -17,6 +17,7 @@ machine's owner.
   POST   /jobs/<id>/stop            stop it
   GET    /jobs/<id>/outputs         the files it wrote (they stay on the machine)
   GET    /jobs/<id>/outputs/<name>  one of them, to the owner
+  DELETE /jobs/<id>/outputs         delete its plain output from the disk (a sealed copy stays)
   POST   /jobs/<id>/seal?sha256=    seal its output to the owner's key now
   GET    /key                       this machine's own seal key, with its quote
   GET    /sealed                    the sealed models on this machine
@@ -47,7 +48,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
 from .files import FileError, Files
@@ -129,7 +130,7 @@ def read_gpus() -> list[dict]:
 
 
 class Door:
-    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None):
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -143,7 +144,7 @@ class Door:
         kwargs = {"downloader": downloader} if downloader else {}
         self.models = Models(catalog, data_root / "models", **kwargs)
         self.files = Files(data_root / "files")
-        self.sealed = Sealed(data_root, self.owner, machine_key)
+        self.sealed = Sealed(data_root, self.owner, machine_key, opened_dir)
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner)
 
     # ── the grant ───────────────────────────────────────────────────────────
@@ -176,15 +177,14 @@ class Door:
 
     def seal_health(self) -> dict:
         """Whether this machine can prove its seal key: the quote service
-        answered. Open, so the sweep that watches training machines tells the
-        founder when a machine cannot be granted a sealed model."""
+        answered (true), did not (false, and why), or is still asked (null).
+        Open, so the sweep that watches training machines tells the founder
+        when a machine cannot be granted a sealed model; it never waits on
+        the quote service."""
         try:
-            k = self.sealed.published_key()
+            return self.sealed.machine_key().health()
         except SealError as err:
             return {"quote": False, "why": str(err)[:200]}
-        if k.get("quote"):
-            return {"quote": True}
-        return {"quote": False, "why": str(k.get("why") or "the quote service gave no quote")[:200]}
 
     # ── status ──────────────────────────────────────────────────────────────
 
@@ -353,8 +353,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(202, {"job": d.jobs.seal(job_id, self.json_of(self.read_json_body()))})
                 if method == "GET" and seg[2:] == ["outputs"]:
                     return self.send_json(200, {"outputs": d.jobs.outputs(job_id)})
+                if method == "DELETE" and seg[2:] == ["outputs"]:
+                    return self.send_json(200, {"job": job_id, "deleted": d.jobs.forget(job_id)})
                 if method == "GET" and len(seg) >= 4 and seg[2] == "outputs":
-                    return self.send_file(d.jobs.output_file(job_id, "/".join(seg[3:])))
+                    return self.send_file(d.jobs.output_file(job_id, "/".join(unquote(s) for s in seg[3:])))
             self.refuse(404, f"no door {method} {path}", "not_found")
         except (JobError, FileError, SealError) as err:
             self.refuse(err.status, str(err), err.code)

@@ -520,6 +520,27 @@ class Jobs:
             thread.start()
         return {**self.get(job_id), "sealed": {"state": "sealing", "to": pk.key_id(), "at": now_iso()}}
 
+    def forget(self, job_id: str) -> int:
+        """Deletes an ended job's plain output from the disk; a sealed copy of
+        it (in /data/sealed) stays. Answers how many files went."""
+        status = self.get(job_id)
+        if status["state"] not in END_STATES:
+            raise JobError(f"job {job_id} is {status['state']}: its output is deleted once it ends", 409, "busy")
+        with self.lock:
+            for run in self.running.values():
+                if run.get("sealing") == job_id and run["thread"].is_alive():
+                    raise JobError(f"job {job_id} is being sealed: delete its output once it is", 409, "busy")
+        if (status.get("sealed") or {}).get("state") == "sealing":
+            raise JobError(f"job {job_id} is being sealed: delete its output once it is", 409, "busy")
+        out_dir = self._dir(job_id) / "output"
+        if not out_dir.is_dir():
+            return 0
+        n = sum(1 for p in out_dir.rglob("*") if p.is_file() and not (p.name.startswith(".") and p.name.endswith(".sha256")))
+        shutil.rmtree(out_dir)
+        self._set(job_id, outputDeleted=now_iso())
+        self._log(job_id, f"its plain output was deleted ({n} files); a sealed copy stays where one was made")
+        return n
+
     def _end(self, job_id: str, state: str, code, error) -> None:
         progress = read_json(self.root / job_id / "progress.json") or {}
         self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})

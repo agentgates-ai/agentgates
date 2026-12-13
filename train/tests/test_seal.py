@@ -179,8 +179,28 @@ class SealedWeightsTests(unittest.TestCase):
         self.assertEqual(S.sealed_size(S.CHUNK), S.CHUNK + 16)
         self.assertEqual(S.sealed_size(S.CHUNK + 1), S.CHUNK + 1 + 32)
 
-    def test_hidden_files_and_odd_names_are_left_out_and_said(self):
-        self.assertEqual(sorted(self.m["leftOut"]), [".cache/x", "my notes.txt"])
+    def test_hidden_files_odd_names_and_checkpoints_are_left_out_and_said(self):
+        self.assertEqual(sorted(self.m["leftOut"]), [".cache/x", "checkpoint-2/", "my notes.txt"])
+
+    def test_a_job_whose_weights_are_only_in_a_checkpoint_seals_its_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "output"
+            (out / "checkpoint-9").mkdir(parents=True)
+            (out / "checkpoint-9" / "adapter_model.safetensors").write_bytes(b"w" * 100)
+            (out / "trainer_log.txt").write_text("stopped")
+            m = S.seal_output(out, Path(tmp) / "sealed", OWNER.lower(), self.owner.public)
+            self.assertIn("checkpoint-9/adapter_model.safetensors", [f["name"] for f in m["files"]])
+            self.assertNotIn("leftOut", m)
+
+    def test_a_bad_key_or_grant_is_a_seal_refusal_in_words(self):
+        for bad in ("k2.%%%", "k2.A", "k2." + "A" * 5):
+            with self.assertRaises(SealError):
+                S.decode_public_key(bad)
+        with self.assertRaises(SealError):
+            S.open2(self.owner, "v2.@@@", "ctx")
+        bad = dict(json.loads((self.folder / S.MANIFEST).read_text()), bytes=1)
+        with self.assertRaises(SealError):
+            S.check_manifest(bad)
 
     def test_checkpoints_are_sealed_when_asked(self):
         m = S.seal_output(self.out, self.root / "sealed", OWNER.lower(), self.owner.public, checkpoints=True)
@@ -367,7 +387,8 @@ class DoorSealTests(DoorCase):
         (self.root / f"cat-{label}").mkdir(parents=True, exist_ok=True)
         catalog, files = fake_catalog(self.root / f"cat-{label}")
         door = Door(owner=owner, data_root=self.root / f"data-{label}", catalog=catalog, api="http://127.0.0.1:9", version="test",
-                    gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=self.door.jobs.trainer, downloader=Downloader(files), machine_key=machine(label))
+                    gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=self.door.jobs.trainer, downloader=Downloader(files), machine_key=machine(label),
+                    opened_dir=self.root / f"memory-{label}")
         server = serve(door, 0, "127.0.0.1")
         import threading
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -457,7 +478,7 @@ class DoorSealTests(DoorCase):
         body = json.dumps({"grant": wrong, "key": "old"}).encode()
         status, out = self.call_at(port2, "POST", f"/sealed/{model}/open?sha256={hashlib.sha256(body).hexdigest()}", body)
         self.assertEqual(out["code"], "grant_for_another_key")
-        self.assertFalse((self.root / "data-two" / "opened" / model).exists())
+        self.assertFalse((self.root / "memory-two" / model).exists())
         # The owner's grant for this machine's key opens it.
         grant = S.make_grant(self.owner_key, m, S.decode_public_key(key2["publicKey"]))
         body = json.dumps({"grant": grant, "key": key2["keyId"]}).encode()
@@ -471,7 +492,8 @@ class DoorSealTests(DoorCase):
             time.sleep(0.05)
         self.assertEqual(out["opened"]["state"], "opened", out)
         self.assertEqual(out["opened"]["base"], "toy-1b")
-        opened = self.root / "data-two" / "opened" / model
+        opened = self.root / "memory-two" / model
+        self.assertFalse((self.root / "data-two" / "opened" / model).exists())  # never on the disk
         self.assertEqual((opened / "adapter_model.safetensors").read_bytes(), b"\x07" * 5000)
         # A job goes on from it there; the owner's code sees its folder.
         (self.root / "data-two" / "models").mkdir(parents=True, exist_ok=True)
@@ -494,13 +516,28 @@ class DoorSealTests(DoorCase):
         self.assertEqual(status, 403, body)
         self.assertEqual(body["code"], "not_owner")
 
-    def test_health_says_whether_the_seal_key_has_a_quote(self):
-        self.door.sealed._key = S.MachineKey(quote_fn=lambda rd: {"quote": None, "why": "no quote service"})
+    def test_health_says_whether_the_seal_key_has_a_quote_and_never_waits(self):
+        none = S.MachineKey(quote_fn=lambda rd: {"quote": None, "why": "no quote service"})
+        none.published()
+        self.door.sealed._key = none
         status, body = self.call("GET", "/health", key=None)
         self.assertEqual(body["seal"], {"quote": False, "why": "no quote service"})
-        self.door.sealed._key = S.MachineKey(quote_fn=lambda rd: {"quote": "00" * 10, "eventLog": "[]"})
+        self.assertIsNone(none.answer)  # a missing quote is never kept as the answer
+        good = S.MachineKey(quote_fn=lambda rd: {"quote": "00" * 10, "eventLog": "[]"})
+        good.published()
+        self.door.sealed._key = good
         status, body = self.call("GET", "/health", key=None)
         self.assertEqual(body["seal"], {"quote": True})
+        # A quote service that hangs: /health answers at once, "still asked".
+        import threading as _t
+        gate = _t.Event()
+        slow = S.MachineKey(quote_fn=lambda rd: (gate.wait(5), {"quote": "11" * 10})[1])
+        self.door.sealed._key = slow
+        t0 = time.time()
+        status, body = self.call("GET", "/health", key=None)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual(body["seal"]["quote"], None)
+        gate.set()
 
     def test_the_key_says_why_when_there_is_no_quote_service(self):
         self.door.sealed._key = S.MachineKey(socket_path=str(self.root / "no-socket"))
