@@ -71,7 +71,15 @@ class Served:
         # The trained model's own tokenizer and chat template (the trainer
         # saves them beside it), else its base's.
         own = spec["path"] if self.method != "base" and spec.get("path") and any((Path(spec["path"]) / n).is_file() for n in TOKENIZER_FILES) else None
-        source = own or weights
+        # A machine that serves renters reads every model with its base's
+        # tokenizer and template: the tokens a renter is charged for are
+        # counted the way the base model counts them.
+        if spec.get("tokenizer_from_base") and spec.get("base") and spec["base"].get("path"):
+            own = None
+            weights_for_tokens = spec["base"]["path"]
+        else:
+            weights_for_tokens = weights
+        source = own or weights_for_tokens
         self.tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=False)
         if not self.tokenizer.chat_template:
             from transformers import AutoProcessor

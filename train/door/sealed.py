@@ -79,7 +79,7 @@ class Sealed:
 
     def folder(self, model: str) -> Path:
         if not isinstance(model, str) or not seal.MODEL_ID.fullmatch(model):
-            raise SealError(f'"{str(model)[:40]}" is not a sealed model id (m_ and 20 hex)', "unknown_model", 404)
+            raise SealError(f'"{str(model)[:40]}" is not an encrypted model id (m_ and 20 hex)', "unknown_model", 404)
         return self.sealed_root / model
 
     def manifest(self, model: str) -> dict:
@@ -113,7 +113,7 @@ class Sealed:
         elif seal.SEALED_NAME.fullmatch(name or ""):
             path = folder / name
         else:
-            raise SealError(f'"{str(name)[:40]}" is not a file of a sealed model (sealed.json or NNNN.sealed)', "unknown_file", 404)
+            raise SealError(f'"{str(name)[:40]}" is not a file of an encrypted model (sealed.json or NNNN.sealed)', "unknown_file", 404)
         if not path.is_file():
             raise SealError(f"model {model} has no {name} on this machine", "unknown_file", 404)
         return path
@@ -140,7 +140,7 @@ class Sealed:
             if m["model"] != model:
                 raise SealError(f"that manifest is model {m['model']}'s, not {model}'s", "bad_manifest")
             if m["owner"] != self.owner:
-                raise SealError("that model is sealed for another owner: a machine opens only its owner's models", "not_owner", 403)
+                raise SealError("that model is encrypted for another owner: a machine opens only its owner's models", "not_owner", 403)
             folder.mkdir(parents=True, exist_ok=True)
             if (folder / seal.MANIFEST).is_file():
                 if seal.read_manifest(folder) != m:
@@ -149,7 +149,7 @@ class Sealed:
                 write_json(folder / seal.MANIFEST, m)
             return self.summary(m, folder)
         if not seal.SEALED_NAME.fullmatch(name or ""):
-            raise SealError(f'"{str(name)[:40]}" is not a file of a sealed model', "unknown_file", 404)
+            raise SealError(f'"{str(name)[:40]}" is not a file of an encrypted model', "unknown_file", 404)
         m = seal.read_manifest(folder)
         entry = next((f for f in m["files"] if f["sealed"] == name), None)
         if entry is None:
@@ -205,7 +205,7 @@ class Sealed:
             raise SealError('the body is {"grant": "v2.…", "key": "<the machine key id it was made for>"}', "bad_grant")
         m = self.manifest(model)
         if m["owner"] != self.owner:
-            raise SealError("that model is sealed for another owner", "not_owner", 403)
+            raise SealError("that model is encrypted for another owner", "not_owner", 403)
         key = self.machine_key()
         key_id = key.public.key_id()
         if body.get("key") is not None and body.get("key") != key_id:

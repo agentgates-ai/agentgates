@@ -479,7 +479,7 @@ class Jobs:
                 self._end(job_id, "stopped", code, None)
             elif code == 0:
                 if job.get("sealTo"):
-                    self._set(job_id, state="sealing", phase="sealing the trained model to the owner's key")
+                    self._set(job_id, state="sealing", phase="encrypting the trained model to the owner's key")
                     self._seal(job_id, job["sealTo"], False)
                 self._end(job_id, "done", 0, None)
             else:
@@ -511,11 +511,11 @@ class Jobs:
             sealed = {"state": "sealed", "model": m["model"], "to": m["to"], "files": len(m["files"]), "bytes": m["bytes"],
                       "sealedBytes": sum(f["sealedBytes"] for f in m["files"]), "seconds": round(time.time() - started, 1),
                       **({"leftOut": m["leftOut"]} if m.get("leftOut") else {})}
-            self._log(job_id, f"sealed to the owner's key {m['to'][:12]}…: model {m['model']}, {len(m['files'])} files, {m['bytes'] / 1e6:.1f} MB")
+            self._log(job_id, f"encrypted to the owner's key {m['to'][:12]}…: model {m['model']}, {len(m['files'])} files, {m['bytes'] / 1e6:.1f} MB")
         except Exception as err:  # noqa: BLE001 - every failure is said in words
             code = getattr(err, "code", "seal_failed")
             sealed = {"state": "failed", "error": str(err)[:300], "code": code}
-            self._log(job_id, f"not sealed: {err}")
+            self._log(job_id, f"not encrypted: {err}")
         self._set(job_id, sealed=sealed)
         return sealed
 
@@ -539,7 +539,7 @@ class Jobs:
         with self.lock:
             for run in self.running.values():
                 if run.get("sealing") == job_id and run["thread"].is_alive():
-                    raise JobError(f"job {job_id} is being sealed", 409, "busy")
+                    raise JobError(f"job {job_id} is being encrypted", 409, "busy")
             thread = threading.Thread(target=self._seal, args=(job_id, pk.text(), checkpoints), name=f"seal-{job_id}", daemon=True)
             self.running[f"seal-{job_id}"] = {"thread": thread, "proc": None, "stop": threading.Event(), "sealing": job_id}
             thread.start()
@@ -554,16 +554,16 @@ class Jobs:
         with self.lock:
             for run in self.running.values():
                 if run.get("sealing") == job_id and run["thread"].is_alive():
-                    raise JobError(f"job {job_id} is being sealed: delete its output once it is", 409, "busy")
+                    raise JobError(f"job {job_id} is being encrypted: delete its output once it is", 409, "busy")
         if (status.get("sealed") or {}).get("state") == "sealing":
-            raise JobError(f"job {job_id} is being sealed: delete its output once it is", 409, "busy")
+            raise JobError(f"job {job_id} is being encrypted: delete its output once it is", 409, "busy")
         out_dir = self._dir(job_id) / "output"
         if not out_dir.is_dir():
             return 0
         n = sum(1 for p in out_dir.rglob("*") if p.is_file() and not (p.name.startswith(".") and p.name.endswith(".sha256")))
         shutil.rmtree(out_dir)
         self._set(job_id, outputDeleted=now_iso())
-        self._log(job_id, f"its plain output was deleted ({n} files); a sealed copy stays where one was made")
+        self._log(job_id, f"its plain output was deleted ({n} files); an encrypted copy stays where one was made")
         return n
 
     def _end(self, job_id: str, state: str, code, error) -> None:
@@ -622,7 +622,7 @@ class Jobs:
     def _recover(self) -> None:
         """A job the machine's restart cut off is over: its process is gone. A
         job cut off while its trained model was sealed is done, its seal failed."""
-        cut = {"state": "failed", "error": "the machine restarted while the model was sealed: seal it again", "code": "seal_failed"}
+        cut = {"state": "failed", "error": "the machine restarted while the model was being encrypted: encrypt it again", "code": "seal_failed"}
         for d in self.root.glob("j_*"):
             status = read_json(d / "status.json")
             if not status:

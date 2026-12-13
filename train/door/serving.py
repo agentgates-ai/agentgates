@@ -23,11 +23,19 @@ restart ends it, and it reads stopped, by the restart.
 Chats wait their turn in the order they came, the owner's and renters' alike
 (a machine that serves renters: door/server.py): at most QUEUE_MAX wait, a
 later one is told the model is busy at once, and each waits QUEUE_WAIT_S at
-most. What renters asked is counted apart from the owner's own answers.
+most (a renter's, QUEUE_WAIT_RENT_S). What renters asked is counted apart
+from the owner's own answers.
+
+What is served carries a fingerprint (`identity`): the sha256 of the model's
+name, how it is served (its method, its base, thinking or not) and every file
+it loads, taken before it loads. GET /serve says it, and so does every
+answer, so the AI door that lists it for renters sees at once when other
+weights answer under the same name.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -53,6 +61,9 @@ ANSWER_LIMIT_S = 540
 # and is ended.
 ANSWER_TIMEOUT_S = 900
 QUEUE_WAIT_S = 300
+# A renter's chat waits less: the AI door that asked gives up at 10 minutes,
+# and its answer may take most of what is left.
+QUEUE_WAIT_RENT_S = 240
 # How many chats may wait for the model at once: a renter's swarm asks every
 # few minutes, so a longer line only means answers that come too late.
 QUEUE_MAX = 32
@@ -138,6 +149,24 @@ def rent_refusal(folder: Path) -> str | None:
     if bad:
         return f"a model served to renters holds only safetensors weights and text files, and this one holds {', '.join(bad[:5])}{', ...' if len(bad) > 5 else ''}"
     return None
+
+
+def files_digest(folder: Path) -> str:
+    """The sha256 of a folder's files: each one's path and the sha256 of its
+    bytes, in order. Links are not followed."""
+    h = hashlib.sha256()
+    for f in sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink()):
+        fh = hashlib.sha256()
+        with f.open("rb") as r:
+            for chunk in iter(lambda: r.read(8 << 20), b""):
+                fh.update(chunk)
+        h.update(f"{f.relative_to(folder)}\t{fh.hexdigest()}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def identity_of(model: str, target: dict, thinking: bool, files: str) -> str:
+    """What is served, as one sha256: its name, how, and its files."""
+    return hashlib.sha256(json.dumps({"model": model, "method": target["method"], "base": target["base"], "thinking": thinking, "files": files}, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 class Serving:
@@ -231,6 +260,10 @@ class Serving:
             if why:
                 raise ServeError(why, 409, "rent_files")
         record = read_json(folder / "model.json") or {}
+        if self.rent:
+            named = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
+            if not (named or job_base) or self.models.entry(named or job_base) is None:
+                raise ServeError("a model served to renters names the base model it came from, one this machine lists (its model.json): it is read with that base's tokenizer and chat template", 409, "rent_base")
         adapter = (folder / "adapter_config.json").is_file()
         method = record.get("method") or ("lora" if adapter else "full")
         base = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
@@ -263,7 +296,7 @@ class Serving:
                 raise ServeError(f"job {model} is {job.get('state')}: a done job's model is served", 409, "not_done")
             folder = Path(job.get("output") or "")
             if job.get("outputDeleted") or not folder.is_dir():
-                raise ServeError(f"job {model}'s plain output was deleted from this machine: load its sealed model (agentgates train load <m_…>) and serve that", 409, "output_deleted")
+                raise ServeError(f"job {model}'s plain output was deleted from this machine: load its encrypted model (agentgates train load <m_…>) and serve that", 409, "output_deleted")
             return self._trained(model, "job", folder, job.get("base"))
         if self.models.entry(model) is None:
             known = ", ".join(m["id"] for m in self.models.catalog["models"])
@@ -339,16 +372,22 @@ class Serving:
                 base_path = str(self.models.dir_of(target["base"]))
             if stopping.is_set():
                 return
+            # Its fingerprint, from the files it is about to load.
+            self._set(phase="reading the model's files")
+            files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
+            identity = identity_of(state["model"], target, state["thinking"], files)
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
-                    "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent}
+                    "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,
+                    # A machine that serves renters reads every model with its base's tokenizer and template.
+                    "tokenizer_from_base": self.rent}
             write_json(self.spec_path, spec)
             with self.lock:
                 # A stop that came meanwhile stays a stop.
                 if stopping.is_set():
                     return
                 cur = read_json(self.state_path, {}) or {}
-                cur.update(state="loading", phase="loading the model into the GPUs' memory")
+                cur.update(state="loading", phase="loading the model into the GPUs' memory", identity=identity)
                 write_json(self.state_path, cur)
             env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}
             env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"})
@@ -473,9 +512,10 @@ class Serving:
             req = T.check_chat(body, s)
         except T.ChatError as err:
             raise ServeError(str(err), err.status, err.code)
-        ticket = self.line.enter(QUEUE_WAIT_S)
+        wait = QUEUE_WAIT_RENT_S if renter else QUEUE_WAIT_S
+        ticket = self.line.enter(wait)
         if ticket is None:
-            raise ServeError(f"the model is answering other calls (at most {QUEUE_MAX} wait, each {QUEUE_WAIT_S // 60} minutes at most): ask again", 503, "busy")
+            raise ServeError(f"the model is answering other calls (at most {QUEUE_MAX} wait, each {wait // 60} minutes at most): ask again", 503, "busy")
         try:
             with self.lock:
                 proc, lines = self.proc, self.lines
@@ -527,6 +567,8 @@ class Serving:
                 "id": f"chatcmpl-{rid}", "object": "chat.completion", "created": int(time.time()), "model": req["model"],
                 "choices": [{"index": 0, "message": msg.get("message") or {"role": "assistant", "content": ""}, "finish_reason": msg.get("finish_reason") or "stop"}],
                 "usage": usage, "seconds": msg.get("seconds"),
+                # What answered (the fingerprint taken before it loaded).
+                "identity": s.get("identity"),
             }
         finally:
             self.line.leave(ticket)

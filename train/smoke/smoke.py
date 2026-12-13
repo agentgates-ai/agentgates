@@ -391,7 +391,9 @@ def rented(rent: "Client", files: dict, m_id: str, m: dict, owner_seal, model: s
     rent.call("DELETE", "/serve")
     if s.get("rentAnswered") != 1:
         return False, f"renters' answers counted {s.get('rentAnswered')}"
-    return True, f"{answer['usage']['prompt_tokens']} tokens in, {answer['usage']['completion_tokens']} out"
+    if not s.get("identity") or answer.get("identity") != s["identity"]:
+        return False, f"the answer's fingerprint {answer.get('identity')} is not what is served {s.get('identity')}"
+    return True, f"{answer['usage']['prompt_tokens']} tokens in, {answer['usage']['completion_tokens']} out, fingerprint {s['identity'][:12]}"
 
 
 

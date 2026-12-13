@@ -535,6 +535,10 @@ class RentTests(RentCase):
         folder.mkdir(parents=True)
         for name in ("adapter_model.safetensors", "adapter_config.json", "model.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "README.md"):
             (folder / name).write_text("{}")
+        (folder / "model.json").write_text(json.dumps({"method": "lora"}))
+        with self.assertRaises(ServeError) as e:
+            self.door.serving._trained("m_00000000000000000001", "opened", folder, None)
+        self.assertEqual(e.exception.code, "rent_base")
         (folder / "model.json").write_text(json.dumps({"method": "lora", "base": {"id": "toy-1b"}}))
         (folder / "training_args.bin").write_bytes(b"\x80\x04")
         self.assertIsNone(rent_refusal(folder), "the trainer's record of its settings stays")
@@ -555,6 +559,25 @@ class RentTests(RentCase):
         plain = Door(owner=OWNER, data_root=self.root / "data4", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
                      gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd)
         self.assertEqual(plain.serving._trained("m_00000000000000000001", "opened", folder, None)["method"], "lora")
+
+    def test_what_is_served_has_a_fingerprint_every_answer_names(self):
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertRegex(s["identity"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.call("GET", "/serve", key=DOOR_KEY)[1]["serving"]["identity"], s["identity"])
+        status, answer = self.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "hi"}]}, key=DOOR_KEY)
+        self.assertEqual((status, answer["identity"]), (200, s["identity"]))
+        spec = json.loads((self.root / "data2" / "door" / "serve-spec.json").read_text())
+        self.assertEqual((spec["safetensors_only"], spec["tokenizer_from_base"]), (True, True))
+        # The same model served thinking is another fingerprint.
+        self.call("DELETE", "/serve")
+        self.post("/serve", {"model": "toy-1b", "thinking": True})
+        self.assertNotEqual(self.wait_serving()["identity"], s["identity"])
+
+    def test_a_renters_chat_waits_less_than_the_owners(self):
+        from door import serving as SV
+        self.assertLess(SV.QUEUE_WAIT_RENT_S, SV.QUEUE_WAIT_S)
+        self.assertLessEqual(SV.QUEUE_WAIT_RENT_S + 300, 600, "a renter's wait and a 300 s answer fit the AI door's 10 minutes")
 
     def test_the_door_address_is_checked_at_start(self):
         kw = dict(owner=OWNER, catalog=self.catalog, api="http://127.0.0.1:9", version="test", gpus=[], downloader=Downloader(self.files))
