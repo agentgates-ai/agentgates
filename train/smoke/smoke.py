@@ -5,12 +5,17 @@ code run once. Every call is signed and sent over HTTP, as the CLI sends it.
 The tiny models are fetched by the door itself and checked against their
 hashes, the way a machine fetches a listed model.
 
+Serving, on each architecture: the trained adapter served on its base and
+asked a chat with a swarm's tools, as itself and as its base with the adapter
+off, while a job waits its turn; each listed model's own chat template
+writes a call that the door reads back as the same call.
+
 Then sealed weights, on each architecture: a job sealed to the owner's key
 when it is done, its sealed files read back by the owner, sent to a second
 machine of the same owner, opened there with the owner's grant for that
-machine's key, and trained on from where it ended. A third machine of the
-same owner, given the second one's grant, opens nothing; a machine of
-another owner takes none of it.
+machine's key, trained on from where it ended, and served from the
+machine's memory. A third machine of the same owner, given the second one's
+grant, opens nothing; a machine of another owner takes none of it.
 
     python3 /opt/train/smoke/smoke.py
 """
@@ -36,6 +41,7 @@ os.environ["AGENTGATES_ALLOW_CPU"] = "1"
 
 from door import agauth  # noqa: E402
 from door import seal as S  # noqa: E402
+from door import toolcalls as T  # noqa: E402
 from door.server import Door, serve  # noqa: E402
 
 HUB = "https://huggingface.co"
@@ -51,6 +57,17 @@ TINY = {
 KEY = int("5a" * 32, 16)
 SETTINGS = {"max_steps": 2, "batch_size": 2, "grad_accum": 1, "max_length": 256, "lora_r": 4, "lora_alpha": 8,
             "generations": 2, "max_completion_length": 16, "seed": 7}
+# A swarm trader's turn, as the CLI's swarm sends it to a served model.
+TOOLS = [
+    {"type": "function", "function": {"name": "wait", "description": "Nothing to do now; say why in a few words.",
+                                      "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}}},
+    {"type": "function", "function": {"name": "open_position", "description": "Open a position in one of your markets, with a stop loss.",
+                                      "parameters": {"type": "object", "properties": {"market": {"type": "string"}, "side": {"type": "string", "enum": ["long", "short"]},
+                                                                                      "margin_usd": {"type": "number"}, "leverage": {"type": "integer"}, "stop_loss": {"type": "number"},
+                                                                                      "reason": {"type": "string"}}, "required": ["market", "side", "margin_usd", "leverage", "stop_loss", "reason"]}}},
+]
+CHAT = [{"role": "system", "content": "You are momo, a trader: you alone trade BTC in this swarm."},
+        {"role": "user", "content": "BTC moved 2% in the last hour and funding is high. Decide with your tools."}]
 
 
 def hub(url: str):
@@ -172,13 +189,80 @@ def listed_models_load(work: Path) -> list[str]:
             text = tok.apply_chat_template([{"role": "user", "content": "BTC moved 2% in the hour. ANSWER: long | short | flat"}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
             if not isinstance(text, str) or "BTC moved" not in text:
                 raise RuntimeError("its chat template wrote no prompt")
+            trip = template_round_trip(tok)
+            if trip:
+                raise RuntimeError(f"a tool call through its own chat template: {trip}")
             names = {f["name"] for f in m["files"]}
             if names & {"processor_config.json", "preprocessor_config.json"}:
                 AutoProcessor.from_pretrained(folder, trust_remote_code=False)
-            print(f"{m['id']:40} tokenizer, config, template{' and processor' if names & {'processor_config.json', 'preprocessor_config.json'} else ''} load")
+            print(f"{m['id']:40} tokenizer, config, template{' and processor' if names & {'processor_config.json', 'preprocessor_config.json'} else ''} load; a tool call reads back through its template")
         except Exception as err:  # noqa: BLE001
             failures.append(f"{m['id']}: {type(err).__name__}: {str(err)[:400]}")
     return failures
+
+
+def template_round_trip(tok) -> str | None:
+    """The model's own chat template writes an earlier call of the swarm's
+    (its arguments as the CLI sends them, a JSON string), and the door's
+    reader reads that text back as the same call: what the model learned to
+    write is what the door reads. None when it holds."""
+    args = {"market": "BTC", "side": "short", "margin_usd": 20.5, "leverage": 3, "stop_loss": 101250.5, "reason": "The figure came hot.\nFunding is crowded."}
+    messages = CHAT + [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(args)}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "opened BTC short"},
+        {"role": "user", "content": "An hour later: decide again."},
+    ]
+    text = tok.apply_chat_template(T.template_messages(messages), tools=TOOLS, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    if "open_position" not in text.split("<|im_start|>assistant", 1)[0]:
+        return "its prompt does not list the tools"
+    start = text.index("<|im_start|>assistant") + len("<|im_start|>assistant")
+    written = text[start:text.index("<|im_end|>", start)]
+    read = T.read_answer(written, TOOLS)
+    calls = read["tool_calls"]
+    if len(calls) != 1 or calls[0]["function"]["name"] != "open_position":
+        return f"the reader found {len(calls)} calls in {written!r}"
+    got = json.loads(calls[0]["function"]["arguments"])
+    return None if got == args else f"the call read back as {got}, written as {written!r}"
+
+
+def wait_serving(client: Client, timeout: float = 900) -> dict:
+    end = time.time() + timeout
+    while time.time() < end:
+        _, body = client.call("GET", "/serve")
+        s = body["serving"]
+        if s and s["state"] in ("ready", "failed", "stopped"):
+            return s
+        time.sleep(1)
+    raise SystemExit(f"serving did not get ready in {timeout} s")
+
+
+def serve_and_ask(client: Client, what: str, base: str | None) -> tuple[bool, str]:
+    """Serves `what`, asks it a swarm's turn (and its base, for an adapter),
+    and stops it. (it held, the line said)."""
+    t = time.time()
+    status, body = client.post("/serve", {"model": what})
+    if status != 202:
+        return False, f"serve refused {status} {body}"
+    s = wait_serving(client)
+    if s["state"] != "ready":
+        logs = client.call("GET", "/serve/logs?from=-4000&max=4000")[1]["text"]
+        return False, f"not ready: {s}\n{logs}"
+    status, a = client.post("/v1/chat/completions", {"messages": CHAT, "tools": TOOLS, "max_tokens": 24, "temperature": 0})
+    if status != 200:
+        client.call("DELETE", "/serve")
+        return False, f"the chat answered {status} {a}"
+    words = f"{a['usage']['prompt_tokens']} tokens in, {a['usage']['completion_tokens']} out, {a['choices'][0]['finish_reason']}"
+    ok = a["usage"]["completion_tokens"] > 0 and a["choices"][0]["finish_reason"] in ("stop", "length", "tool_calls") and a["model"] == what
+    if base:
+        status, b = client.post("/v1/chat/completions", {"model": base, "messages": CHAT, "tools": TOOLS, "max_tokens": 8, "temperature": 0})
+        ok = ok and status == 200 and b["model"] == base
+        words += f"; as its base {status}"
+    status, body = client.post("/jobs", {"goal": "imitate", "base": base or what, "data": ["imitate.jsonl"], "settings": SETTINGS})
+    ok = ok and status == 409 and body.get("code") == "serving"
+    words += f"; a job waited its turn: {status}"
+    status, body = client.call("DELETE", "/serve")
+    ok = ok and status == 200 and body["serving"]["state"] == "stopped"
+    return ok, f"{words}; {round(time.time() - t)} s"
 
 
 def stand_in_quote(report_data: bytes) -> dict:
@@ -271,10 +355,13 @@ def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str],
             record = json.loads(data) if status == 200 else None
         logs = two.call("GET", f"/jobs/{on['id']}/logs?from=-4000&max=4000")[1]["text"]
         ok = on["state"] == "done" and record and record.get("from") == m_id and "adapter's" in logs
+        served, words = serve_and_ask(two, m_id, model)
         results.append(f"{model:40} sealed {m['bytes'] / 1e6:.1f} MB in {sealed.get('seconds')} s, opened on its grant's machine, "
-                       f"went on {on['state']}; without the grant: {'refused' if refused_three else 'OPENED'}  {time.time() - t:.0f} s")
+                       f"went on {on['state']}, served from its memory: {'yes' if served else 'NO'}; without the grant: {'refused' if refused_three else 'OPENED'}  {time.time() - t:.0f} s")
         if not ok:
             failures.append(f"{model} going on: {on['state']} {on.get('error')} record {record}\n{logs}")
+        if not served:
+            failures.append(f"{model} served from memory: {words}")
     first = client.call("GET", "/sealed")[1]["sealed"]
     if first:
         m_id = first[0]["model"]
@@ -324,6 +411,7 @@ def main() -> None:
     results.append(f"{models[0]:40} imitate  {job.get('state')} with checkpointing and eval rows; output read back: {got}")
     if job.get("state") != "done" or not got:
         failures.append(f"checkpointing and eval: {job}")
+    trained = {}
     for model in models:
         for goal in ("imitate", "prefer", "reward"):
             t = time.time()
@@ -334,6 +422,8 @@ def main() -> None:
             job = wait(client, body["job"]["id"])
             outputs = [o["name"] for o in client.call("GET", f"/jobs/{job['id']}/outputs")[1]["outputs"]]
             ok = job["state"] == "done" and "model.json" in outputs and any(o.startswith("adapter_model") for o in outputs)
+            if ok and goal == "imitate":
+                trained[model] = job["id"]
             results.append(f"{model:40} {goal:8} {job['state']:7} steps {job.get('step')} loss {job.get('loss')} reward {job.get('reward')} {time.time() - t:.0f} s")
             if not ok:
                 logs = client.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"]
@@ -344,6 +434,17 @@ def main() -> None:
         if job["state"] != "done":
             logs = client.call("GET", "/jobs/" + job["id"] + "/logs")[1]["text"][-3000:]
             failures.append(f"{model} code: {job.get('error')}\n{logs}")
+    for model in models:
+        if model not in trained:
+            continue
+        served, words = serve_and_ask(client, trained[model], model)
+        results.append(f"{model:40} served   {words}")
+        if not served:
+            failures.append(f"{model} served: {words}")
+    served, words = serve_and_ask(client, models[0], None)
+    results.append(f"{models[0]:40} a base model served alone: {words}")
+    if not served:
+        failures.append(f"{models[0]} served alone: {words}")
     sealed_weights(work, catalog, client, models, results, failures)
     failures.extend(listed_models_load(work))
     print("\n".join(results))

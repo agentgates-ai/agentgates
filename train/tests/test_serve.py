@@ -1,0 +1,381 @@
+"""Serving a model to its owner (door/serving.py, door/toolcalls.py): Python's
+standard library alone, a stand-in serving process in place of the model.
+
+    python3 -I tests/test_serve.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+from door import agauth, toolcalls as T  # noqa: E402
+from door.server import Door, serve  # noqa: E402
+from door.serving import Serving  # noqa: E402
+from test_door import FAKE_TRAINER, OWNER, OWNER_KEY, Downloader, fake_catalog  # noqa: E402
+
+os.environ["TRAIN_DIR"] = str(HERE.parent)
+
+# The serving process's stand-in: it speaks the door's JSON lines and reads
+# its answers with the real reader (toolcalls.py), as server/serve.py does.
+FAKE_SERVER = r'''
+import json, os, sys, time
+sys.path.insert(0, os.environ["TRAIN_DIR"])
+from door import toolcalls as T
+spec = json.load(open(sys.argv[1]))
+mode = os.environ.get("FAKE_SERVE", "")
+print("[serve] loading " + spec["model"], file=sys.stderr, flush=True)
+if mode == "fail":
+    print("[serve] not loaded: RuntimeError: a stand-in failure", file=sys.stderr, flush=True)
+    print(json.dumps({"failed": "RuntimeError: a stand-in failure"}), flush=True)
+    sys.exit(1)
+print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if mode == "die":
+        print("[serve] a stand-in crash", file=sys.stderr, flush=True)
+        sys.exit(3)
+    last = req["messages"][-1]["content"]
+    if "too long" in last:
+        print(json.dumps({"id": req["id"], "ok": False, "code": "too_long", "error": "the chat is 9000 tokens and asks for up to 1024 more: this model reads 4096 at most"}), flush=True)
+        continue
+    if req.get("tools"):
+        text = 'Thinking aloud.\n<tool_call>\n{"name": "wait", "arguments": {"reason": "adapter ' + str(req["adapter"]) + '"}}\n</tool_call>'
+    else:
+        text = "plain words: " + last
+    read = T.read_answer(text, req.get("tools") or [], False)
+    msg = {"role": "assistant", "content": read["content"] or None}
+    if read["tool_calls"]:
+        msg["tool_calls"] = read["tool_calls"]
+    print(json.dumps({"id": req["id"], "ok": True, "message": msg, "finish_reason": "tool_calls" if read["tool_calls"] else "stop",
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}, "seconds": 0.01}), flush=True)
+'''
+
+ROWS = b'{"prompt":"a","completion":"b"}\n'
+WAIT = {"type": "function", "function": {"name": "wait", "description": "Nothing to do now.", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}}}
+OPEN = {"type": "function", "function": {"name": "open_position", "description": "Open a position.", "parameters": {"type": "object", "properties": {
+    "market": {"type": "string"}, "side": {"type": "string", "enum": ["long", "short"]}, "margin_usd": {"type": "number"}, "leverage": {"type": "integer"},
+    "stop_loss": {"type": "number"}, "reduce": {"type": "boolean"}, "sides": {"type": "object"}, "reason": {"type": "string"}}}}}
+
+
+class ServeCase(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("FAKE_SERVE", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        catalog, files = fake_catalog(self.root)
+        trainer_py = self.root / "fake_trainer.py"
+        trainer_py.write_text(FAKE_TRAINER)
+        server_py = self.root / "fake_server.py"
+        server_py.write_text(FAKE_SERVER)
+        self.catalog, self.files = catalog, files
+        self.server_cmd = [sys.executable, str(server_py)]
+        self.door = Door(owner=OWNER, data_root=self.root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=[sys.executable, str(trainer_py)],
+                         downloader=Downloader(files), server=self.server_cmd)
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        try:
+            self.door.serving.stop()
+        except Exception:
+            pass
+        for job_id in list(self.door.jobs.running):
+            try:
+                self.door.jobs.stop(job_id)
+            except Exception:
+                pass
+        self.server.shutdown()
+        self.server.server_close()
+        os.environ.pop("FAKE_SERVE", None)
+        time.sleep(0.05)
+        self.tmp.cleanup()
+
+    def call(self, method: str, path: str, body: bytes | None = None, key: int | None = OWNER_KEY):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        headers = {}
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        if key is not None:
+            headers["X-Wallet-Auth"] = agauth.header_for(key, method, path, int(time.time()))
+        conn.request(method, path, body=body, headers=headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, json.loads(data) if data else None
+
+    def post(self, path: str, obj, key: int | None = OWNER_KEY):
+        body = json.dumps(obj).encode()
+        return self.call("POST", f"{path}?sha256={hashlib.sha256(body).hexdigest()}", body, key)
+
+    def chat(self, obj, key: int | None = OWNER_KEY):
+        return self.post("/v1/chat/completions", obj, key)
+
+    def serving(self) -> dict:
+        return self.call("GET", "/serve")[1]["serving"]
+
+    def wait_serving(self, states=("ready", "failed", "stopped"), timeout: float = 20.0) -> dict:
+        end = time.time() + timeout
+        while time.time() < end:
+            s = self.serving()
+            if s and s["state"] in states:
+                return s
+            time.sleep(0.1)
+        self.fail(f"serving never reached {states}: {self.serving()}")
+
+    def done_job(self, adapter: bool = True) -> str:
+        self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual(status, 201, body)
+        job_id = body["job"]["id"]
+        end = time.time() + 20
+        while time.time() < end and self.call("GET", f"/jobs/{job_id}")[1]["job"]["state"] not in ("done", "failed", "stopped"):
+            time.sleep(0.1)
+        out = self.root / "data" / "jobs" / job_id / "output"
+        if adapter:
+            (out / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": 32, "base_model_name_or_path": "/data/models/toy-1b"}))
+            (out / "model.json").write_text(json.dumps({"method": "lora", "base": {"id": "toy-1b"}, "goal": "imitate"}))
+        return job_id
+
+
+class ServeTests(ServeCase):
+    def test_a_base_model_is_served_to_its_owner_and_answers_with_its_tool_calls(self):
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual(status, 202, body)
+        self.assertIn(body["serving"]["state"], ("fetching", "loading"))
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["method"], s["device"]), ("ready", "base", "cpu"), s)
+        self.assertTrue(self.door.models.ready("toy-1b"))
+        status, answer = self.chat({"messages": [{"role": "system", "content": "You trade BTC."}, {"role": "user", "content": "BTC is flat."}], "tools": [WAIT], "max_tokens": 64})
+        self.assertEqual(status, 200, answer)
+        message = answer["choices"][0]["message"]
+        self.assertEqual(answer["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(message["content"], "Thinking aloud.")
+        self.assertEqual(message["tool_calls"][0]["function"]["name"], "wait")
+        self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"]), {"reason": "adapter True"})
+        self.assertEqual((answer["model"], answer["usage"]["prompt_tokens"], answer["usage"]["completion_tokens"]), ("toy-1b", 11, 5))
+        status, answer = self.chat({"messages": [{"role": "user", "content": "hello"}]})
+        self.assertEqual(answer["choices"][0]["message"]["content"], "plain words: hello")
+        s = self.serving()
+        self.assertEqual((s["answered"], s["tokensIn"], s["tokensOut"]), (2, 22, 10))
+        # The open health check says the state, never what is served.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read())
+        conn.close()
+        self.assertEqual(health["serve"], {"state": "ready"})
+        self.assertEqual(self.call("GET", "/status")[1]["serving"]["model"], "toy-1b")
+        # Only the owner asks it anything.
+        self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]}, key=None)[0], 401)
+        self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]}, key=int("33" * 32, 16))[1]["code"], "not_owner")
+        status, body = self.call("DELETE", "/serve")
+        self.assertEqual((status, body["serving"]["state"], body["serving"]["by"]), (200, "stopped", "owner"))
+        status, body = self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((status, body["code"]), (409, "not_serving"))
+        self.assertIn("loading toy-1b", self.call("GET", "/serve/logs")[1]["text"])
+
+    def test_the_same_model_asked_again_is_the_same_serving(self):
+        self.post("/serve", {"model": "toy-1b"})
+        first = self.wait_serving()
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual((status, body["serving"]["startedAt"]), (202, first["startedAt"]))
+        status, body = self.post("/serve", {"model": "toy-1b", "thinking": True})
+        self.assertEqual((status, body["code"]), (409, "serving"))
+
+    def test_a_machine_trains_or_serves_one_at_a_time(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "serving"))
+        self.assertIn("one at a time", body["error"])
+        self.call("DELETE", "/serve")
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"max_steps": 9}})
+        self.assertEqual(status, 201, body)
+        job_id = body["job"]["id"]
+        end = time.time() + 10
+        while time.time() < end and self.call("GET", f"/jobs/{job_id}")[1]["job"]["state"] != "training":
+            time.sleep(0.05)
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual((status, body["code"]), (409, "busy"))
+        self.call("POST", f"/jobs/{job_id}/stop", b"")
+
+    def test_a_done_jobs_adapter_is_served_on_its_base_and_answers_as_its_base_too(self):
+        job_id = self.done_job()
+        status, body = self.post("/serve", {"model": job_id})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["kind"], s["method"], s["base"]), ("ready", "job", "lora", "toy-1b"), s)
+        spec = json.loads((self.root / "data" / "door" / "serve-spec.json").read_text())
+        self.assertEqual(spec["method"], "lora")
+        self.assertTrue(spec["path"].endswith(f"{job_id}/output"))
+        self.assertTrue(spec["base"]["path"].endswith("models/toy-1b"))
+        trained = self.chat({"model": job_id, "messages": [{"role": "user", "content": "BTC?"}], "tools": [WAIT]})[1]
+        base = self.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "BTC?"}], "tools": [WAIT]})[1]
+        self.assertEqual(json.loads(trained["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])["reason"], "adapter True")
+        self.assertEqual(json.loads(base["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])["reason"], "adapter False")
+        self.assertEqual((trained["model"], base["model"]), (job_id, "toy-1b"))
+        status, body = self.chat({"model": "qwen3-32b", "messages": [{"role": "user", "content": "BTC?"}]})
+        self.assertEqual((status, body["code"]), (409, "not_served"))
+        status, body = self.call("DELETE", f"/jobs/{job_id}/outputs")
+        self.assertEqual((status, body["code"]), (409, "serving"))
+
+    def test_what_cannot_be_served_is_refused_in_words(self):
+        status, body = self.post("/serve", {"model": "m_" + "0" * 20})
+        self.assertEqual((status, body["code"]), (409, "not_opened"))
+        self.assertIn("agentgates train load", body["error"])
+        status, body = self.post("/serve", {"model": "gpt-9"})
+        self.assertEqual((status, body["code"]), (404, "unknown_model"))
+        self.assertIn("toy-1b", body["error"])
+        self.assertEqual(self.post("/serve", {"model": "toy-1b", "thinking": "yes"})[1]["code"], "bad_serve")
+        self.assertEqual(self.post("/serve", {})[1]["code"], "model_required")
+        # A done job whose output is no model this machine can load.
+        job_id = self.done_job(adapter=False)
+        status, body = self.post("/serve", {"model": job_id})
+        self.assertEqual((status, body["code"]), (409, "no_model"))
+        self.call("DELETE", f"/jobs/{job_id}/outputs")
+        status, body = self.post("/serve", {"model": job_id})
+        self.assertEqual((status, body["code"]), (409, "output_deleted"))
+
+    def test_a_chat_is_checked_before_the_model_reads_it(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        bad = [
+            ({"messages": [{"role": "user", "content": "hi"}], "stream": True}, "no_stream"),
+            ({"messages": [{"role": "system", "content": "only rules"}]}, "bad_chat"),
+            ({"messages": [{"role": "user", "content": "a"}, {"role": "system", "content": "late"}]}, "bad_chat"),
+            ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, "text_only"),
+            ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 0}, "bad_chat"),
+            ({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "no spaces"}}]}, "bad_tool"),
+            ({"messages": [{"role": "user", "content": "hi"}], "temperature": 3}, "bad_chat"),
+            ({"messages": []}, "bad_chat"),
+        ]
+        for body, code in bad:
+            status, answer = self.chat(body)
+            self.assertEqual((status, answer["code"]), (400, code), body)
+        status, answer = self.chat({"messages": [{"role": "user", "content": "this is too long"}]})
+        self.assertEqual((status, answer["code"]), (400, "too_long"))
+        self.assertIn("4096", answer["error"])
+        # The model is still served after a refused chat.
+        self.assertEqual(self.chat({"messages": [{"role": "user", "content": [{"type": "text", "text": "parts"}]}]})[1]["choices"][0]["message"]["content"], "plain words: parts")
+
+    def test_a_model_that_does_not_load_says_why(self):
+        os.environ["FAKE_SERVE"] = "fail"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual(s["state"], "failed")
+        self.assertIn("a stand-in failure", s["why"])
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read())
+        conn.close()
+        self.assertEqual(health["serve"]["state"], "failed")
+        self.assertIn("a stand-in failure", health["serve"]["why"])
+        # A failed serving takes no chat, and does not hold the machine.
+        self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]})[1]["code"], "not_serving")
+        self.assertIsNone(self.door.serving.busy())
+
+    def test_the_serving_process_ending_is_said(self):
+        os.environ["FAKE_SERVE"] = "die"
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        status, body = self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((status, body["code"]), (502, "serve_failed"))
+        self.assertIn("a stand-in crash", body["error"])
+        s = self.wait_serving(states=("failed",))
+        self.assertIn("ended", s["why"])
+
+    def test_a_restart_ends_what_was_served(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        again = Serving(self.root / "data", self.door.models, self.door.jobs, self.door.sealed, gpus=self.door.gpus, gate=threading.Lock(), worker=self.server_cmd)
+        s = again.state()
+        self.assertEqual((s["state"], s["by"]), ("stopped", "restart"))
+        self.assertIn("serve it again", s["why"])
+
+
+class ToolCallTests(unittest.TestCase):
+    def test_the_json_form_reads_its_calls_and_keeps_its_words(self):
+        text = 'BTC is flat, so wait.\n<tool_call>\n{"name": "wait", "arguments": {"reason": "flat"}}\n</tool_call>\n<tool_call>\n{"name": "open_position", "arguments": "{\\"market\\": \\"ETH\\"}"}\n</tool_call>'
+        read = T.read_answer(text, [WAIT, OPEN])
+        self.assertEqual(read["content"], "BTC is flat, so wait.")
+        self.assertEqual([c["function"]["name"] for c in read["tool_calls"]], ["wait", "open_position"])
+        self.assertEqual(json.loads(read["tool_calls"][1]["function"]["arguments"]), {"market": "ETH"})
+        self.assertTrue(all(c["id"].startswith("call_") for c in read["tool_calls"]))
+        self.assertFalse(read["unfinished"])
+
+    def test_a_call_that_names_nothing_stays_in_the_words_and_a_cut_call_is_no_call(self):
+        read = T.read_answer('<tool_call>\n{"name": "wait", "arguments": {"reason": \n</tool_call>', [WAIT])
+        self.assertEqual(read["tool_calls"], [])
+        self.assertIn("<tool_call>", read["content"])
+        read = T.read_answer('I will wait.\n<tool_call>\n{"name": "wait", "argu', [WAIT])
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I will wait.", [], True))
+
+    def test_the_xml_form_reads_each_value_by_its_type(self):
+        text = ("Short ETH.\n\n<tool_call>\n<function=open_position>\n<parameter=market>\nETH\n</parameter>\n<parameter=side>\nshort\n</parameter>\n"
+                "<parameter=margin_usd>\n20.5\n</parameter>\n<parameter=leverage>\n3\n</parameter>\n<parameter=stop_loss>\n4100\n</parameter>\n"
+                "<parameter=reduce>\nfalse\n</parameter>\n<parameter=sides>\n{\"ETH\": \"short\"}\n</parameter>\n"
+                "<parameter=reason>\nThe figure came hot.\nFunding is crowded long.\n</parameter>\n</function>\n</tool_call>")
+        read = T.read_answer(text, [OPEN])
+        self.assertEqual(read["content"], "Short ETH.")
+        args = json.loads(read["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(args, {"market": "ETH", "side": "short", "margin_usd": 20.5, "leverage": 3, "stop_loss": 4100, "reduce": False,
+                                "sides": {"ETH": "short"}, "reason": "The figure came hot.\nFunding is crowded long."})
+
+    def test_the_xml_form_without_its_wrapper_and_without_a_schema(self):
+        read = T.read_answer("<function=wait>\n<parameter=reason>\nnothing new\n</parameter>\n<parameter=minutes>\n15\n</parameter>\n</function>", [WAIT])
+        self.assertEqual(json.loads(read["tool_calls"][0]["function"]["arguments"]), {"reason": "nothing new", "minutes": 15})
+        self.assertEqual(T.typed("01", {"type": "string"}), "01")
+        self.assertEqual(T.typed("BTC", None), "BTC")
+        self.assertEqual(T.typed("true", None), True)
+        self.assertEqual(T.typed("nan", {"type": "number"}), "nan")
+
+    def test_thinking_is_never_the_answer(self):
+        read = T.read_answer("BTC broke out.\nI should open.\n</think>\n\nI open BTC.", [], opened=True)
+        self.assertEqual((read["reasoning"], read["content"]), ("BTC broke out.\nI should open.", "I open BTC."))
+        read = T.read_answer("still thinking about the figure", [], opened=True)
+        self.assertEqual((read["reasoning"], read["content"], read["cut_in_thinking"]), ("still thinking about the figure", "", True))
+        read = T.read_answer("<think>\nquick look\n</think>\n\n<tool_call>\n{\"name\": \"wait\", \"arguments\": {\"reason\": \"quiet\"}}\n</tool_call>", [WAIT])
+        self.assertEqual((read["reasoning"], read["content"], len(read["tool_calls"])), ("quick look", "", 1))
+        self.assertEqual(T.read_answer("no tags at all", [])["reasoning"], None)
+
+    def test_messages_go_to_the_template_with_their_arguments_as_objects(self):
+        out = T.template_messages([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "wait", "arguments": "{\"reason\": \"x\"}"}},
+                                                                   {"id": "c2", "type": "function", "function": {"name": "wait", "arguments": "not json"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ])
+        self.assertEqual(out[1]["content"], "")
+        self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"reason": "x"})
+        self.assertEqual(out[1]["tool_calls"][1]["function"]["arguments"], {"arguments": "not json"})
+        self.assertEqual(out[2], {"role": "tool", "content": "ok", "tool_call_id": "c1"})
+
+    def test_a_base_is_asked_by_name_only_under_an_adapter(self):
+        msgs = {"messages": [{"role": "user", "content": "hi"}]}
+        lora = {"model": "m_" + "1" * 20, "method": "lora", "base": "qwen3-4b"}
+        self.assertEqual(T.check_chat({**msgs, "model": "qwen3-4b"}, lora)["adapter"], False)
+        self.assertEqual(T.check_chat(msgs, lora)["adapter"], True)
+        with self.assertRaises(T.ChatError) as e:
+            T.check_chat({**msgs, "model": "qwen3-4b"}, {"model": "m_" + "1" * 20, "method": "full", "base": "qwen3-4b"})
+        self.assertEqual(e.exception.code, "not_served")
+        req = T.check_chat({**msgs, "tools": [WAIT], "tool_choice": "none", "max_completion_tokens": 77, "temperature": 0, "seed": 3, "thinking": True}, lora)
+        self.assertEqual((req["tools"], req["max_tokens"], req["temperature"], req["seed"], req["thinking"]), (None, 77, 0.0, 3, True))
+
+
+if __name__ == "__main__":
+    unittest.main()

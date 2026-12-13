@@ -104,8 +104,12 @@ def clean_settings(raw) -> dict:
 
 
 class Jobs:
-    def __init__(self, root: Path, models: Models, files: Files, *, api: str, grant, gpus: list[dict], trainer: list[str] | None = None, version: str = "dev", sealed=None, owner: str = ""):
+    def __init__(self, root: Path, models: Models, files: Files, *, api: str, grant, gpus: list[dict], trainer: list[str] | None = None, version: str = "dev", sealed=None, owner: str = "", gate: threading.Lock | None = None):
         self.root = root
+        # A machine trains or serves (serving.py): both take this lock to look
+        # at the other before they start, and `serving` says what is served.
+        self.gate = gate or threading.Lock()
+        self.serving = None  # () -> the model served or being made ready, or None
         self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
         self.owner = owner
         self.root.mkdir(parents=True, exist_ok=True)
@@ -330,6 +334,13 @@ class Jobs:
 
     def start(self, spec) -> dict:
         job = self.check(spec)
+        with self.gate:
+            served = self.serving() if self.serving else None
+            if served:
+                raise JobError(f"{served} is served on this machine: a machine trains or serves, one at a time. Stop serving it (DELETE /serve, or agentgates train serve --stop), then start the job", 409, "serving")
+            return self._start(job)
+
+    def _start(self, job: dict) -> dict:
         with self.lock:
             for job_id, run in self.running.items():
                 if run["thread"].is_alive() and not run.get("sealing"):

@@ -1,6 +1,6 @@
 # The Agentgates training machine
 
-A GPU machine of [Agentgates](https://agentgates.ai) that comes ready to train an open-weight model: the base models, a trainer with presets, market data to train on, and an API that answers only the wallet that rented the machine. Its memory is sealed (Intel TDX, with the GPUs in confidential mode). The trained model is sealed on the machine to its owner's key (X25519 and ML-KEM-1024 together), kept by the owner, and opened only on a machine the owner's key grants.
+A GPU machine of [Agentgates](https://agentgates.ai) that comes ready to train an open-weight model: the base models, a trainer with presets, market data to train on, and an API that answers only the wallet that rented the machine. Its memory is sealed (Intel TDX, with the GPUs in confidential mode). The trained model is sealed on the machine to its owner's key (X25519 and ML-KEM-1024 together), kept by the owner, and opened only on a machine the owner's key grants. The machine then serves it to its owner: their trading swarms and their own calls ask it, in the shape of OpenAI's chat API.
 
 This folder is the machine's image: `ghcr.io/agentgates-ai/train`, built and checked by [`train-image.yml`](../.github/workflows/train-image.yml). A machine runs it by digest, so its attestation names exactly this code.
 
@@ -18,7 +18,20 @@ agentgates train stop
 agentgates train load <model>                           # on another training machine: prove it, grant it, it opens the model
 agentgates train start --from <model> --base qwen3-4b --goal imitate --data more.jsonl
 agentgates train open <model>                           # the plain files, on your computer
+
+agentgates train serve <model>                          # serve it: a sealed model (loaded first), a job's, or a base model
+agentgates train ask "BTC moved 2% in the hour. What do you do?"
+agentgates swarm launch momo --model mine:<model> ...    # a swarm that trades on it
+agentgates train serve --stop
 ```
+
+## Serving your model
+
+The machine serves one model at a time to its owner, on every GPU: a model opened here with the owner's grant, a done job's trained model, or a base model. A model trained as an adapter is served on its base and also answers as that base with its adapter off (name the base in `"model"`), so the trained model and the one it came from are asked the same questions. The model loads the way the trainer loaded it, in its own process beside the door; a stop ends that process and frees the GPUs' memory. The machine trains or serves, one at a time: a job waits until serving stops, and serving waits until the job ends.
+
+A chat is `POST /v1/chat/completions` with OpenAI's fields (`messages`, `tools`, `tool_choice`, `max_tokens`, `temperature`, `top_p`, `seed`) and `thinking` (true: a model that can think writes its thinking first, returned as `reasoning_content`). Answers come whole, one at a time; `usage` counts the tokens in and out. The model's calls are read from the form its own chat template teaches it (Qwen3: JSON in `<tool_call>`; Qwen3.6 and Qwen3.8: `<function=…>` with each `<parameter=…>` read by the type the tool names), and the build checks each listed model's template writes a call the door reads back as the same call. No chat is written anywhere on the machine: the serving process's log (`GET /serve/logs`) holds its own lines only.
+
+A served model lives in the machine's memory: a restart ends it (it reads `stopped`, by the restart), and the owner serves it again. The swarm in the CLI does that by itself for a model it loaded.
 
 ## Sealed weights
 
@@ -98,6 +111,10 @@ Every call but `GET /health` carries `X-Wallet-Auth`: base64 JSON `{address, tim
 | `POST /sealed/<model>/open?sha256=` | open it with the owner's grant: `{"grant": "v2.…", "key": "<this machine's key id>"}` |
 | `GET /opened`, `GET /opened/<model>`, `DELETE /opened/<model>` | the models opened here, in the machine's memory |
 | `DELETE /sealed/<model>` | delete a sealed model |
+| `POST /serve?sha256=` | serve a model: `{"model": "m_… \| j_… \| <base model>", "thinking": false}` |
+| `GET /serve`, `DELETE /serve` | what is served (its answers and tokens so far), and stop serving it |
+| `GET /serve/logs?from=&max=` | the serving process's own lines |
+| `POST /v1/chat/completions?sha256=` | a chat with the served model, in the shape of OpenAI's chat API |
 
 One job runs at a time, on every GPU of the machine. A job's output folder holds the trained adapter (or model), its tokenizer, and `model.json`: the base model and its revision and license, the sha256 of each data file, the settings and the image that trained it. The machine and its disk are deleted when its hours end: `agentgates train download <job>` copies the output to your computer before then.
 
@@ -107,5 +124,6 @@ A model that is a mixture of experts takes no adapter dropout. For `reward`, eig
 
 ```bash
 cd train && python3 -I tests/test_door.py     # the door's tests: Python's standard library only
+cd train && python3 -I tests/test_serve.py    # serving: the standard library, a stand-in in place of the model
 cd train && python3 -I tests/test_seal.py     # the seal's: needs cryptography (requirements.lock)
 ```

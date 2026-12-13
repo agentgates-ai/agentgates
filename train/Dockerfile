@@ -1,6 +1,8 @@
 # The Agentgates training machine: a sealed GPU machine's image, with the
 # door (an HTTP API on 8080 that answers only the machine's owner), the
-# trainer and its presets, and the list of base models it fetches and checks.
+# trainer and its presets, the serving process that answers the owner's
+# chats with a trained model, and the list of base models it fetches and
+# checks.
 #
 # Built and checked by .github/workflows/train-image.yml, never by hand: the
 # door's tests, then a short training run of every preset on a tiny model of
@@ -26,6 +28,7 @@ RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/trai
 
 COPY door /opt/train/door
 COPY trainer /opt/train/trainer
+COPY server /opt/train/server
 COPY models.json /opt/train/models.json
 COPY tools/agentgates-data /usr/local/bin/agentgates-data
 RUN chmod 0755 /usr/local/bin/agentgates-data && python3 -m compileall -q /opt/train

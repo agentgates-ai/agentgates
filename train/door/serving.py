@@ -1,0 +1,399 @@
+"""A model served on this machine to its owner: their swarms and their own
+calls ask it questions through the door, signed like every other call.
+
+  POST   /serve               {"model": "m_… | j_… | <base model>", "thinking": false}
+  GET    /serve               what is served, and how many answers and tokens so far
+  DELETE /serve               stop serving it (the GPUs' memory is freed)
+  GET    /serve/logs          the serving process's own lines (never a chat)
+  POST   /v1/chat/completions a chat, in the shape of OpenAI's chat API, answered whole
+
+What can be served: a model opened here with its owner's grant (m_…, after
+`agentgates train load`), the trained model of a job done here whose plain
+output is still on the disk (j_…), or a base model the machine lists. A model
+trained as an adapter is served on its base, and answers as that base too
+with its adapter off when a chat names the base: the same day's prices
+judged by both.
+
+The machine trains or serves, one at a time: both want every GPU. The model
+is loaded by a process of its own (server/serve.py), which the door talks to
+over its stdin and stdout, one answer at a time; a stop ends that process and
+frees the GPUs' memory. A served model lives in the machine's memory: a
+restart ends it, and it reads stopped, by the restart.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import toolcalls as T
+from .jobs import JobError, now_iso
+from .models import ModelError
+from .seal import SealError
+from .store import read_json, write_json
+
+LOAD_TIMEOUT_S = 3600
+ANSWER_TIMEOUT_S = 900
+QUEUE_WAIT_S = 300
+STOP_GRACE_S = 15
+LOG_PAGE_MAX = 1 << 20
+LIVE = ("fetching", "loading", "ready")
+
+
+class ServeError(Exception):
+    def __init__(self, words: str, status: int = 400, code: str = "bad_serve"):
+        super().__init__(words)
+        self.status = status
+        self.code = code
+
+
+def worker_command() -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve().parent.parent / "server" / "serve.py")]
+
+
+class Serving:
+    def __init__(self, root: Path, models, jobs, sealed, *, gpus: list[dict], gate: threading.Lock, worker: list[str] | None = None, version: str = "dev"):
+        self.dir = root / "door"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir / "serving.json"
+        self.log_path = self.dir / "serve.log"
+        self.spec_path = self.dir / "serve-spec.json"
+        self.models = models
+        self.jobs = jobs
+        self.sealed = sealed
+        self.gpus = gpus
+        self.gate = gate  # shared with the jobs: a machine trains or serves
+        self.worker = worker or worker_command()
+        self.version = version
+        self.lock = threading.Lock()
+        self.ask_lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.lines: queue.Queue | None = None
+        self.stopping: threading.Event | None = None
+        self._recover()
+
+    # ── reading ─────────────────────────────────────────────────────────────
+
+    def state(self) -> dict | None:
+        return read_json(self.state_path)
+
+    def busy(self) -> str | None:
+        """What is served or being made ready, or None."""
+        s = self.state()
+        return s["model"] if s and s.get("state") in LIVE else None
+
+    def health(self) -> dict:
+        """For the open /health: the state alone, never what is served."""
+        s = self.state()
+        if not s:
+            return {"state": "none"}
+        out = {"state": s.get("state")}
+        if s.get("state") == "failed" and s.get("why"):
+            out["why"] = str(s["why"])[:200]
+        return out
+
+    def logs(self, start: int = 0, limit: int = 64 << 10) -> dict:
+        size = self.log_path.stat().st_size if self.log_path.exists() else 0
+        if start < 0:
+            start = max(0, size + start)
+        start = min(start, size)
+        limit = max(1, min(limit, LOG_PAGE_MAX))
+        text = b""
+        if size:
+            with self.log_path.open("rb") as f:
+                f.seek(start)
+                text = f.read(limit)
+        return {"text": text.decode("utf-8", "replace"), "from": start, "next": start + len(text), "size": size}
+
+    def _set(self, **fields) -> dict:
+        with self.lock:
+            s = read_json(self.state_path, {}) or {}
+            s.update(fields)
+            write_json(self.state_path, s)
+            return s
+
+    def _log(self, line: str) -> None:
+        try:
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(f"[{now_iso()}] [door] {line}\n")
+        except OSError:
+            pass
+
+    # ── what to serve ───────────────────────────────────────────────────────
+
+    def _trained(self, model: str, kind: str, folder: Path, job_base: str | None) -> dict:
+        record = read_json(folder / "model.json") or {}
+        adapter = (folder / "adapter_config.json").is_file()
+        method = record.get("method") or ("lora" if adapter else "full")
+        base = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
+        base = base or job_base
+        if method == "lora":
+            if not adapter:
+                raise ServeError(f"{model} was trained as an adapter, and holds no adapter_config.json", 409, "no_model")
+            if not base or self.models.entry(base) is None:
+                raise ServeError(f"{model} is an adapter, and its base model ({base or 'none named in its model.json'}) is not one this machine lists", 409, "unknown_base")
+            return {"kind": kind, "method": "lora", "path": str(folder), "base": base}
+        if not (folder / "config.json").is_file():
+            raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
+        return {"kind": kind, "method": "full", "path": str(folder), "base": base}
+
+    def _resolve(self, model) -> dict:
+        if not isinstance(model, str) or not model:
+            raise ServeError('"model" names what to serve: a model opened here (m_…), a done job (j_…), or a base model (GET /models)', code="model_required")
+        if model.startswith("m_"):
+            try:
+                folder = self.sealed.opened_folder(model)
+            except SealError as err:
+                raise ServeError(f"{model} is not opened on this machine ({err}): load it first (agentgates train load {model})", 409, "not_opened")
+            return self._trained(model, "opened", folder, None)
+        if model.startswith("j_"):
+            try:
+                job = self.jobs.get(model)
+            except JobError as err:
+                raise ServeError(str(err), err.status, err.code)
+            if job.get("state") != "done":
+                raise ServeError(f"job {model} is {job.get('state')}: a done job's model is served", 409, "not_done")
+            folder = Path(job.get("output") or "")
+            if job.get("outputDeleted") or not folder.is_dir():
+                raise ServeError(f"job {model}'s plain output was deleted from this machine: load its sealed model (agentgates train load <m_…>) and serve that", 409, "output_deleted")
+            return self._trained(model, "job", folder, job.get("base"))
+        if self.models.entry(model) is None:
+            known = ", ".join(m["id"] for m in self.models.catalog["models"])
+            raise ServeError(f'nothing here is named "{model[:60]}": serve a model opened here (m_…), a done job (j_…), or a base model ({known})', 404, "unknown_model")
+        return {"kind": "base", "method": "base", "path": None, "base": model}
+
+    # ── serving ─────────────────────────────────────────────────────────────
+
+    def start(self, spec) -> dict:
+        if not isinstance(spec, dict):
+            raise ServeError('the body is {"model": "<m_…, j_… or a base model>", "thinking": false}')
+        thinking = spec.get("thinking", False)
+        if not isinstance(thinking, bool):
+            raise ServeError('"thinking" is true or false: whether the model thinks before it answers (models that can)')
+        model = spec.get("model")
+        if not self.gpus and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
+            raise ServeError("this machine sees no GPU, so nothing is served: the machine is told to us, and the GPUs should come back with a restart of the machine", 503, "no_gpu")
+        with self.gate:
+            cur = self.state()
+            if cur and cur.get("state") in LIVE:
+                if cur.get("model") == model and cur.get("thinking") == thinking:
+                    return cur
+                raise ServeError(f"{cur.get('model')} is served on this machine: one model at a time. Stop serving it first (DELETE /serve)", 409, "serving")
+            running = self.jobs.current()
+            if running:
+                raise ServeError(f"job {running} is training: a machine trains or serves, one at a time. Stop the job (POST /jobs/{running}/stop) or wait for its end", 409, "busy")
+            target = self._resolve(model)
+            fetch = target["base"] is not None and not self.models.ready(target["base"])
+            state = {
+                "model": model, "kind": target["kind"], "method": target["method"], "base": target["base"], "thinking": thinking,
+                "state": "fetching" if fetch else "loading", "phase": f"fetching the base model {target['base']}" if fetch else "loading the model into the GPUs' memory",
+                "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None,
+                "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
+            }
+            with self.lock:
+                write_json(self.state_path, state)
+                self.stopping = threading.Event()
+                stopping = self.stopping
+            threading.Thread(target=self._run, args=(target, state, stopping), name="serve", daemon=True).start()
+        self._log(f"serving {model} ({target['method']}{', base ' + target['base'] if target['base'] and target['method'] != 'base' else ''})")
+        return state
+
+    def _next(self, lines: queue.Queue, timeout: float, stopping: threading.Event):
+        end = time.time() + timeout
+        while time.time() < end:
+            if stopping.is_set():
+                return None
+            try:
+                raw = lines.get(timeout=1)
+            except queue.Empty:
+                continue
+            if raw is None:
+                return None
+            try:
+                return json.loads(raw)
+            except ValueError:
+                continue
+        return None
+
+    def _run(self, target: dict, state: dict, stopping: threading.Event) -> None:
+        proc = None
+        try:
+            base_path = None
+            if target["base"] is not None:
+                last = {"t": 0.0}
+
+                def progress(s: dict) -> None:
+                    if time.time() - last["t"] > 10:
+                        last["t"] = time.time()
+                        self._set(phase=f"fetching the base model {target['base']}: {s.get('fetched', 0) / 1e9:.1f} of {s['bytes'] / 1e9:.1f} GB")
+
+                self.models.wait_ready(target["base"], stopping.is_set, progress)
+                base_path = str(self.models.dir_of(target["base"]))
+            if stopping.is_set():
+                return
+            spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
+                    "base": {"id": target["base"], "path": base_path} if base_path else None,
+                    "thinking": state["thinking"], "gpus": len(self.gpus)}
+            write_json(self.spec_path, spec)
+            self._set(state="loading", phase="loading the model into the GPUs' memory")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}
+            env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"})
+            with self.log_path.open("ab") as log:
+                proc = subprocess.Popen([*self.worker, str(self.spec_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                        cwd=str(self.dir), env=env, start_new_session=True)
+            lines: queue.Queue = queue.Queue()
+
+            def pump() -> None:
+                for raw in proc.stdout:
+                    lines.put(raw)
+                lines.put(None)
+
+            threading.Thread(target=pump, name="serve-out", daemon=True).start()
+            with self.lock:
+                self.proc, self.lines = proc, lines
+            first = self._next(lines, LOAD_TIMEOUT_S, stopping)
+            if stopping.is_set():
+                return
+            if not first or not first.get("ready"):
+                why = (first or {}).get("failed") or self._last_line() or "the model did not load within the hour"
+                self._kill(proc)
+                self._set(state="failed", phase="failed", why=f"the model did not load: {why}"[:400], endedAt=now_iso(), by="failed")
+                self._log(f"{state['model']} did not load: {why}")
+                return
+            self._set(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"))
+            self._log(f"{state['model']} is ready on {first.get('device')}")
+            proc.wait()
+            if not stopping.is_set():
+                self._kill(proc)
+                why = self._last_line() or f"the serving process ended with code {proc.returncode}"
+                self._set(state="failed", phase="failed", why=f"the serving process ended: {why}"[:400], endedAt=now_iso(), by="failed")
+        except ModelError as err:
+            if not stopping.is_set():
+                self._set(state="failed", phase="failed", why=f"the base model: {err}"[:400], endedAt=now_iso(), by="failed")
+        except Exception as err:  # noqa: BLE001 - every failure is said in words
+            if proc is not None:
+                self._kill(proc)
+            if not stopping.is_set():
+                self._set(state="failed", phase="failed", why=f"{type(err).__name__}: {str(err)[:300]}", endedAt=now_iso(), by="failed")
+
+    def _kill(self, proc: subprocess.Popen) -> None:
+        """Ends the serving process (the GPUs' memory goes with it) and
+        closes its pipes."""
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=STOP_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=STOP_GRACE_S)
+            except ProcessLookupError:
+                pass
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except OSError:
+                pass
+
+    def stop(self, by: str = "owner") -> dict | None:
+        with self.gate:
+            s = self.state()
+            if not s or s.get("state") not in LIVE:
+                return s
+            with self.lock:
+                if self.stopping is not None:
+                    self.stopping.set()
+                proc = self.proc
+                self.proc, self.lines = None, None
+            if proc is not None:
+                self._kill(proc)
+            self._log(f"{s.get('model')} is no longer served ({by})")
+            return self._set(state="stopped", phase="stopped", endedAt=now_iso(), by=by, why=None)
+
+    def _last_line(self) -> str | None:
+        if not self.log_path.exists():
+            return None
+        with self.log_path.open("rb") as f:
+            f.seek(max(0, self.log_path.stat().st_size - 4096))
+            lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip() and "[door]" not in l]
+        return lines[-1][:300] if lines else None
+
+    def _recover(self) -> None:
+        """A model served before a restart is gone with the machine's memory."""
+        s = self.state()
+        if s and s.get("state") in LIVE:
+            s.update(state="stopped", phase="stopped", endedAt=now_iso(), by="restart",
+                     why="the machine restarted, and a served model lives in its memory only: serve it again")
+            write_json(self.state_path, s)
+
+    # ── a chat ──────────────────────────────────────────────────────────────
+
+    def chat(self, body) -> dict:
+        s = self.state()
+        if not s or s.get("state") not in LIVE:
+            was = f" ({s.get('model')} was {s.get('state')}{': ' + str(s['why']) if s and s.get('why') else ''})" if s else ""
+            raise ServeError(f"no model is served on this machine{was}: serve one first (POST /serve, or agentgates train serve)", 409, "not_serving")
+        if s.get("state") != "ready":
+            raise ServeError(f"{s.get('model')} is not ready yet: {s.get('phase')}. Ask again in a minute", 409, "loading")
+        try:
+            req = T.check_chat(body, s)
+        except T.ChatError as err:
+            raise ServeError(str(err), err.status, err.code)
+        if not self.ask_lock.acquire(timeout=QUEUE_WAIT_S):
+            raise ServeError(f"the model has been answering other calls for {QUEUE_WAIT_S // 60} minutes: ask again", 503, "busy")
+        try:
+            with self.lock:
+                proc, lines = self.proc, self.lines
+            if proc is None or lines is None or proc.poll() is not None:
+                raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
+            rid = secrets.token_hex(8)
+            try:
+                proc.stdin.write((json.dumps({"id": rid, **req}) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                raise ServeError("the serving process is gone: serve the model again", 502, "serve_failed")
+            end = time.time() + ANSWER_TIMEOUT_S
+            while True:
+                left = end - time.time()
+                if left <= 0:
+                    self._kill(proc)
+                    self._set(state="failed", phase="failed", why=f"one answer took over {ANSWER_TIMEOUT_S // 60} minutes, so the serving process was ended: serve the model again", endedAt=now_iso(), by="failed")
+                    raise ServeError(f"the answer took over {ANSWER_TIMEOUT_S // 60} minutes: the serving process was ended; serve the model again", 504, "too_slow")
+                try:
+                    raw = lines.get(timeout=min(left, 5))
+                except queue.Empty:
+                    continue
+                if raw is None:
+                    raise ServeError(f"the serving process ended while it answered: {self._last_line() or 'no words'}", 502, "serve_failed")
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if msg.get("id") == rid:
+                    break
+            if not msg.get("ok"):
+                code = msg.get("code") or "answer_failed"
+                raise ServeError(f"the model did not answer: {msg.get('error')}", 400 if code in ("too_long", "bad_messages") else 500, code)
+            usage = msg.get("usage") or {}
+            with self.lock:
+                cur = read_json(self.state_path, {}) or {}
+                cur.update(answered=int(cur.get("answered") or 0) + 1, lastAt=now_iso(),
+                           tokensIn=int(cur.get("tokensIn") or 0) + int(usage.get("prompt_tokens") or 0),
+                           tokensOut=int(cur.get("tokensOut") or 0) + int(usage.get("completion_tokens") or 0))
+                write_json(self.state_path, cur)
+            return {
+                "id": f"chatcmpl-{rid}", "object": "chat.completion", "created": int(time.time()), "model": req["model"],
+                "choices": [{"index": 0, "message": msg.get("message") or {"role": "assistant", "content": ""}, "finish_reason": msg.get("finish_reason") or "stop"}],
+                "usage": usage, "seconds": msg.get("seconds"),
+            }
+        finally:
+            self.ask_lock.release()

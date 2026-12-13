@@ -27,6 +27,11 @@ machine's owner.
   POST   /sealed/<model>/open?sha256=    open it with the owner's grant (the CLI makes it)
   GET    /opened                    the models opened here; GET /opened/<model> one
   DELETE /opened/<model>            delete an opened model's files
+  POST   /serve?sha256=<hex>        serve a model to its owner: one opened here (m_…), a done job's (j_…), or a base model
+  GET    /serve                     what is served, and its answers and tokens so far
+  DELETE /serve                     stop serving it
+  GET    /serve/logs?from=&max=     the serving process's own lines
+  POST   /v1/chat/completions?sha256=<hex>  a chat with the served model, in the shape of OpenAI's chat API
 
 Every call but /health carries X-Wallet-Auth signed by the owner over its
 method, its path with the query, a nonce used once, and a time within five
@@ -57,10 +62,12 @@ from .models import ModelError, Models
 from . import seal as S
 from .seal import SealError
 from .sealed import Sealed
+from .serving import ServeError, Serving
 from .store import read_json, write_json
 
 SKEW_S = 300
 JSON_MAX = 1 << 20
+CHAT_MAX = 8 << 20
 GRANT_MAX = 4096
 
 
@@ -130,7 +137,7 @@ def read_gpus() -> list[dict]:
 
 
 class Door:
-    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None):
+    def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -145,7 +152,12 @@ class Door:
         self.models = Models(catalog, data_root / "models", **kwargs)
         self.files = Files(data_root / "files")
         self.sealed = Sealed(data_root, self.owner, machine_key, opened_dir)
-        self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner)
+        # A machine trains or serves, one at a time: both look at the other
+        # under this lock before they start.
+        self.gate = threading.Lock()
+        self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
+        self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version)
+        self.jobs.serving = self.serving.busy
 
     # ── the grant ───────────────────────────────────────────────────────────
 
@@ -198,6 +210,7 @@ class Door:
             "gpus": self.gpus,
             "disk": {"freeGb": round(usage.free / 1e9, 1), "totalGb": round(usage.total / 1e9, 1)},
             "job": current,
+            "serving": self.serving.state(),
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
         }
 
@@ -279,12 +292,12 @@ class Handler(BaseHTTPRequestHandler):
     def body_hash(self) -> str | None:
         return (parse_qs(urlsplit(self.path).query).get("sha256") or [None])[0]
 
-    def read_json_body(self):
+    def read_json_body(self, limit: int = JSON_MAX):
         length = int(self.headers.get("Content-Length") or 0)
         if self.headers.get("Transfer-Encoding"):
             raise JobError("send the body with a Content-Length", 411, "length_required")
-        if length > JSON_MAX:
-            raise JobError("the body is over 1 MB", 413, "too_large")
+        if length > limit:
+            raise JobError(f"the body is over {limit >> 20} MB", 413, "too_large")
         body = self.rfile.read(length) if length else b""
         self.body_read = True
         named = self.body_hash()
@@ -310,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         query = parse_qs(parts.query)
         if method == "GET" and path in ("/", "/health"):
-            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health()})
+            self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "seal": self.door.seal_health(), "serve": self.door.serving.health()})
             return
         if not self.signed():
             return
@@ -339,6 +352,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.sealed_route(method, seg)
             if seg and seg[0] == "opened":
                 return self.opened_route(method, seg)
+            if seg and seg[0] == "serve":
+                return self.serve_route(method, seg, query)
+            if method == "POST" and seg == ["v1", "chat", "completions"]:
+                return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX))))
             if len(seg) >= 2 and seg[0] == "jobs":
                 job_id = seg[1]
                 if method == "GET" and len(seg) == 2:
@@ -354,11 +371,13 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET" and seg[2:] == ["outputs"]:
                     return self.send_json(200, {"outputs": d.jobs.outputs(job_id)})
                 if method == "DELETE" and seg[2:] == ["outputs"]:
+                    if d.serving.busy() == job_id:
+                        return self.refuse(409, f"{job_id}'s model is served: stop serving it first (DELETE /serve)", "serving")
                     return self.send_json(200, {"job": job_id, "deleted": d.jobs.forget(job_id)})
                 if method == "GET" and len(seg) >= 4 and seg[2] == "outputs":
                     return self.send_file(d.jobs.output_file(job_id, "/".join(unquote(s) for s in seg[3:])))
             self.refuse(404, f"no door {method} {path}", "not_found")
-        except (JobError, FileError, SealError) as err:
+        except (JobError, FileError, SealError, ServeError) as err:
             self.refuse(err.status, str(err), err.code)
         except ModelError as err:
             self.refuse(404, str(err), "unknown_base")
@@ -425,8 +444,25 @@ class Handler(BaseHTTPRequestHandler):
         if len(seg) == 2 and method == "GET":
             return self.send_json(200, {"opened": d.sealed.opened(seg[1])})
         if len(seg) == 2 and method == "DELETE":
+            if d.serving.busy() == seg[1]:
+                return self.refuse(409, f"{seg[1]} is served: stop serving it first (DELETE /serve)", "serving")
             return self.send_json(200, {"deleted": d.sealed.close(seg[1])})
         return self.refuse(404, "opened models: GET /opened, GET|DELETE /opened/<model>", "not_found")
+
+    def serve_route(self, method: str, seg: list[str], query: dict) -> None:
+        d = self.door
+        if seg == ["serve"]:
+            if method == "POST":
+                return self.send_json(202, {"serving": d.serving.start(self.json_of(self.read_json_body()))})
+            if method == "GET":
+                return self.send_json(200, {"serving": d.serving.state()})
+            if method == "DELETE":
+                return self.send_json(200, {"serving": d.serving.stop()})
+        if method == "GET" and seg == ["serve", "logs"]:
+            start = int((query.get("from") or ["0"])[0])
+            limit = int((query.get("max") or [str(64 << 10)])[0])
+            return self.send_json(200, d.serving.logs(start, limit))
+        return self.refuse(404, "serving: POST|GET|DELETE /serve, GET /serve/logs, POST /v1/chat/completions", "not_found")
 
     def do_GET(self):
         self.route("GET")
