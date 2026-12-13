@@ -132,6 +132,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(got["certs"], {"vcek": "Y2VydA=="})
         self.assertEqual(got["kind"], "amd-sev-snp")
 
+    def test_the_bytes_the_owners_computer_recomputes(self):
+        # The checker on the owner's computer holds the same value for the same input.
+        got = reports.report_data(b'{"v":1}', ["k1" + "0" * 64, "t1" + "1" * 64])
+        self.assertEqual(got.hex(), "7b989cf63cf9c0271e11b71f412ecbd407abe2cf583189caf2e324e309a4078760d805f01c03cb0364934f59977801294c1d0914aa55be981ba4504802e16015")
+
     def test_no_caller_can_have_other_settings_written(self):
         r, asked = self.fake()
         for body in ({"nonces": self.NONCES, "settings": "other"}, {"nonces": self.NONCES, "owner": "0x" + "11" * 20}):

@@ -30,9 +30,15 @@ ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C TZ=UTC \
     NVATTEST_DEB=2.1.0.1795211591-1
 
 # Ubuntu's archive as it stood on one day: the same packages at every build.
+# The base image holds no certificate authorities yet, and the archive of
+# one day is served over https alone, so the first read does not check the
+# connection: every package is still checked against the archive's own
+# signature, as always. Every read after it checks both.
 RUN printf 'APT::Snapshot "%s";\nAPT::Install-Recommends "false";\nAPT::Install-Suggests "false";\nAcquire::Retries "4";\n' "$APT_SNAPSHOT" > /etc/apt/apt.conf.d/50agentgates \
+ && apt-get -o Acquire::https::Verify-Peer=false -o Acquire::https::Verify-Host=false update \
+ && apt-get -o Acquire::https::Verify-Peer=false -o Acquire::https::Verify-Host=false install -y ca-certificates \
  && apt-get update \
- && apt-get install -y ca-certificates curl
+ && apt-get install -y curl
 
 # The kernel and its modules (no firmware for hardware a virtual machine
 # does not have), and its version written down for the stages below.
