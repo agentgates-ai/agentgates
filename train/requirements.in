@@ -7,5 +7,3 @@ accelerate==1.16.0
 datasets==5.2.0
 safetensors==0.8.0
 huggingface-hub==2.5.0
-# The base image ships a tool that needs click below 8.4.
-click>=8.0,<8.4,!=8.3.0

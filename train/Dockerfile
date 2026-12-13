@@ -20,7 +20,9 @@ ENV PYTHONUNBUFFERED=1 \
     AGENTGATES_TRAIN_VERSION=${VERSION}
 
 COPY requirements.lock /opt/train/requirements.lock
-RUN pip install --no-deps --require-hashes -r /opt/train/requirements.lock && pip check
+# The base ships `spin`, a tool for building packages that this image never
+# runs, which wants an older click than the hub's client: it goes.
+RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/train/requirements.lock && pip check
 
 COPY door /opt/train/door
 COPY trainer /opt/train/trainer
