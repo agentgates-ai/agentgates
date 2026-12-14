@@ -62,6 +62,12 @@ door's signature as well as the owner's, and it trains nothing and runs no
 code of the owner's (files, the data grant and jobs are refused), so nobody
 else's code ever runs beside the renters' chats. Every other call stays the
 owner's.
+
+A chat whose caller closes its connection before its answer is not answered
+(Train your AI session 14): it leaves the line, or the model stops answering
+it at its next word, and nothing is sent back. The AI door closes its
+connection the moment a renter leaves, so an owner's machine never spends
+its GPU on an answer nobody can take (door/serving.py).
 """
 
 from __future__ import annotations
@@ -72,7 +78,9 @@ import io
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -87,7 +95,7 @@ from .models import ModelError, Models
 from . import seal as S
 from .seal import SealError
 from .sealed import Sealed
-from .serving import ServeError, Serving
+from .serving import CallerGone, ServeError, Serving
 from .store import read_json, write_json
 
 SKEW_S = 300
@@ -427,6 +435,49 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.send_json(status, {"error": words, "code": code})
 
+    def caller_gone(self) -> bool:
+        """Whether the caller has closed its connection (sent its end, or a
+        reset) while its call waits. Read from the socket's state, never by
+        reading from it: nothing the caller sent is taken. Behind a
+        provider's gateway the gateway passes a caller's end on to the
+        machine as its own; where the door serves its own https, the
+        caller's end reaches it directly."""
+        try:
+            fd = self.connection.fileno()
+        except (OSError, ValueError):
+            return True
+        if fd < 0:
+            return True
+        rdhup = getattr(select, "POLLRDHUP", 0)
+        poller = select.poll()
+        # Linux says the caller's end itself (POLLRDHUP), even with bytes
+        # still unread before it (a TLS closing alert). Elsewhere a read that
+        # would find nothing is the end.
+        poller.register(fd, select.POLLHUP | select.POLLERR | (rdhup or select.POLLIN))
+        try:
+            events = poller.poll(0)
+        except OSError:
+            return False
+        for _, ev in events:
+            if ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL | rdhup):
+                return True
+            if ev & select.POLLIN:
+                return self._nothing_left_to_read(fd)
+        return False
+
+    def _nothing_left_to_read(self, fd: int) -> bool:
+        """Where the system cannot say a caller's end (no POLLRDHUP): a look at
+        the bytes waiting, taking none, on a copy of the socket."""
+        # A copy of the descriptor shares the socket's flags: they are left as
+        # they are, and the look never waits (MSG_DONTWAIT).
+        try:
+            with socket.socket(fileno=os.dup(fd)) as raw:
+                return raw.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
     # ── the owner's signature ───────────────────────────────────────────────
 
     def signed(self, door_ok: bool = False, watch_ok: bool = False) -> str | None:
@@ -553,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             if seg and seg[0] == "serve":
                 return self.serve_route(method, seg, query)
             if method == "POST" and seg == ["v1", "chat", "completions"]:
-                return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX)), renter=signer == "door"))
+                return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX)), renter=signer == "door", gone=self.caller_gone))
             if len(seg) >= 2 and seg[0] == "jobs":
                 job_id = seg[1]
                 if method == "GET" and len(seg) == 2:
@@ -575,6 +626,10 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET" and len(seg) >= 4 and seg[2] == "outputs":
                     return self.send_file(d.jobs.output_file(job_id, "/".join(unquote(s) for s in seg[3:])))
             self.refuse(404, f"no door {method} {path}", "not_found")
+        except CallerGone:
+            # Nobody is there: nothing is sent, and the connection ends.
+            self.close_connection = True
+            self.log_message('"%s" %s %s', self.requestline, "left", "-")
         except (JobError, FileError, SealError, ServeError) as err:
             self.refuse(err.status, str(err), err.code)
         except ModelError as err:

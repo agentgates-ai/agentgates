@@ -23,6 +23,10 @@ machine's key, trained on from where it ended, and served from the
 machine's memory. A third machine of the same owner, given the second one's
 grant, opens nothing; a machine of another owner takes none of it.
 
+A caller that leaves: the serving process's stop ends a real answer at the
+word it comes, and a chat whose caller ends its connection through the door
+while the model answers is stopped, and the model goes on serving.
+
     python3 /opt/train/smoke/smoke.py
 """
 
@@ -33,6 +37,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import sys
 import tarfile
 import tempfile
@@ -333,6 +338,77 @@ def serve_and_ask(client: Client, what: str, base: str | None) -> tuple[bool, st
     return ok, f"{words}; {round(time.time() - t)} s"
 
 
+def stops_when_its_caller_leaves(door: Door, client: Client, model: str, results: list[str], failures: list[str]) -> None:
+    """Train your AI session 14, on the real serving process and a real tiny
+    model: generate stops at the word after the door says the caller left,
+    and a chat whose caller ends its connection through the door is stopped
+    there while the model answers, and the model goes on serving."""
+    import importlib.util
+
+    loader = importlib.util.spec_from_file_location("serve_worker", "/opt/train/server/serve.py")
+    worker = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(worker)
+    path = str(door.models.dir_of(model))
+    served = worker.Served({"model": model, "method": "base", "path": path, "base": {"id": model, "path": path}, "thinking": False, "gpus": 0})
+    asked = []
+
+    def stopped() -> bool:
+        asked.append(1)
+        return len(asked) > 5
+
+    try:
+        a = served.answer({"messages": CHAT, "max_tokens": 64, "temperature": 0}, stopped)
+        failures.append(f"{model}: a stop after five words did not stop the answer ({a['usage']}, asked {len(asked)} times)")
+        words = "NOT stopped"
+    except worker.Cancelled:
+        words = f"stopped at the word the stop came, asked {len(asked)} times"
+        if len(asked) < 6:
+            failures.append(f"{model}: the stop was asked {len(asked)} times, fewer than once a word")
+    a = served.answer({"messages": CHAT, "max_tokens": 8, "temperature": 0}, lambda: False)
+    if a["usage"]["completion_tokens"] < 1:
+        failures.append(f"{model}: with no stop the answer wrote nothing: {a}")
+    del served
+    results.append(f"{model:40} a stop in generate: {words}; with none, {a['usage']['completion_tokens']} words")
+
+    # Through the door: a caller that ends its connection while the model answers.
+    t = time.time()
+    status, body = client.post("/serve", {"model": model})
+    s = wait_serving(client)
+    if status != 202 or s["state"] != "ready":
+        failures.append(f"{model}: served for the stop through the door {status} {body} {s}")
+        return
+    chat = json.dumps({"messages": CHAT, "max_tokens": 4096, "temperature": 0}).encode()
+    path = f"/v1/chat/completions?sha256={hashlib.sha256(chat).hexdigest()}"
+    conn = socket.create_connection(("127.0.0.1", client.port), timeout=30)
+    conn.sendall(f"POST {path} HTTP/1.1\r\nHost: door\r\nContent-Length: {len(chat)}\r\nX-Wallet-Auth: {agauth.header_for(client.key, 'POST', path, int(time.time()))}\r\n\r\n".encode() + chat)
+    time.sleep(1.0)
+    conn.setblocking(False)
+    try:
+        early = conn.recv(1)
+    except BlockingIOError:
+        early = None
+    conn.close()
+    if early is not None:
+        failures.append(f"{model}: the long answer came within a second, so the stop through the door was not tested")
+    left_at = time.time()
+    end = left_at + 60
+    s = {}
+    while time.time() < end:
+        s = client.call("GET", "/serve")[1]["serving"]
+        if s.get("left") == 1:
+            break
+        time.sleep(0.2)
+    took = time.time() - left_at
+    logs = client.call("GET", "/serve/logs?from=-8000&max=8000")[1]["text"]
+    if s.get("left") != 1 or "an answer was stopped: its caller left" not in logs:
+        failures.append(f"{model}: a caller that left through the door: serving {s}; the log's end:\n{logs[-1500:]}")
+    status, a = client.post("/v1/chat/completions", {"messages": CHAT, "max_tokens": 8, "temperature": 0})
+    if status != 200:
+        failures.append(f"{model}: after a stop the model did not answer: {status} {a}")
+    client.call("DELETE", "/serve")
+    results.append(f"{model:40} a caller that left through the door: stopped {took:.1f} s after it left, the next chat {status}; {round(time.time() - t)} s")
+
+
 def stand_in_quote(report_data: bytes) -> dict:
     """The build has no quote service: the door's key is the real one, its
     quote a stand-in (the owner's computer checks a real one)."""
@@ -607,6 +683,7 @@ def main() -> None:
     results.append(f"{models[0]:40} a base model served alone: {words}")
     if not served:
         failures.append(f"{models[0]} served alone: {words}")
+    stops_when_its_caller_leaves(door, client, models[0], results, failures)
     sealed_weights(work, catalog, client, models, results, failures)
     failures.extend(listed_models_load(work))
     print("\n".join(results))

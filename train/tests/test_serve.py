@@ -10,6 +10,8 @@ import hashlib
 import http.client
 import json
 import os
+import select
+import socket
 import sys
 import tempfile
 import threading
@@ -44,14 +46,39 @@ if mode == "fail":
 if mode == "slow_load":
     time.sleep(3)
 print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096}), flush=True)
-for line in sys.stdin:
-    req = json.loads(line)
+# The door's lines are read on a thread of their own, as server/serve.py
+# reads them: a stop ({"cancel": id}) reaches a chat while it is answered.
+import queue, threading
+chats, stops = queue.Queue(), set()
+def read():
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        if set(msg) == {"cancel"}:
+            stops.add(msg["cancel"])
+            print("[serve] a stop came", file=sys.stderr, flush=True)
+        else:
+            chats.put(msg)
+    chats.put(None)
+threading.Thread(target=read, daemon=True).start()
+while True:
+    req = chats.get()
+    if req is None:
+        break
+    print("[serve] a chat begun", file=sys.stderr, flush=True)
     if mode == "die":
         print("[serve] loaded " + spec["model"] + " and then a stand-in crash", file=sys.stderr, flush=True)
         sys.exit(3)
     if mode == "slow_answer":
         time.sleep(5)
     last = req["messages"][-1]["content"]
+    # A long answer: 30 seconds, or until a stop comes.
+    if last.startswith("[long]"):
+        end = time.time() + 30
+        while time.time() < end and req["id"] not in stops:
+            time.sleep(0.05)
+        if req["id"] in stops:
+            print(json.dumps({"id": req["id"], "ok": False, "code": "cancelled", "error": "its caller left, so the answer was stopped"}), flush=True)
+            continue
     if "too long" in last:
         print(json.dumps({"id": req["id"], "ok": False, "code": "too_long", "error": "the chat is 9000 tokens and asks for up to 1024 more: this model reads 4096 at most"}), flush=True)
         continue
@@ -66,6 +93,13 @@ for line in sys.stdin:
     print(json.dumps({"id": req["id"], "ok": True, "message": msg, "finish_reason": "tool_calls" if read["tool_calls"] else "stop",
                       "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}, "seconds": req.get("max_seconds")}), flush=True)
 '''
+
+def read_answer(conn: socket.socket) -> tuple[int, dict]:
+    """The door's answer on a connection of the test's own."""
+    res = http.client.HTTPResponse(conn)
+    res.begin()
+    return res.status, json.loads(res.read())
+
 
 ROWS = b'{"prompt":"a","completion":"b"}\n'
 WAIT = {"type": "function", "function": {"name": "wait", "description": "Nothing to do now.", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}}}
@@ -131,6 +165,30 @@ class ServeCase(unittest.TestCase):
 
     def serving(self) -> dict:
         return self.call("GET", "/serve")[1]["serving"]
+
+    def open_chat(self, obj, key: int = OWNER_KEY, wrap=None) -> socket.socket:
+        """A chat sent on a connection of the test's own, left open: the test
+        ends it as a caller that leaves would. `wrap`: makes it https."""
+        body = json.dumps(obj).encode()
+        path = f"/v1/chat/completions?sha256={hashlib.sha256(body).hexdigest()}"
+        auth = agauth.header_for(key, "POST", path, int(time.time()))
+        conn = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+        if wrap is not None:
+            conn = wrap(conn)
+        conn.sendall(f"POST {path} HTTP/1.1\r\nHost: door\r\nContent-Length: {len(body)}\r\nX-Wallet-Auth: {auth}\r\n\r\n".encode() + body)
+        return conn
+
+    def log_count(self, words: str) -> int:
+        return self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"].count(words)
+
+    def wait_until(self, test, timeout: float = 10.0, what: str = "it"):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = test()
+            if got:
+                return got
+            time.sleep(0.05)
+        self.fail(f"{what} did not happen in {timeout} s")
 
     def wait_serving(self, states=("ready", "failed", "stopped"), timeout: float = 20.0) -> dict:
         end = time.time() + timeout
@@ -574,6 +632,77 @@ class RentTests(RentCase):
         self.post("/serve", {"model": "toy-1b", "thinking": True})
         self.assertNotEqual(self.wait_serving()["identity"], s["identity"])
 
+    def test_a_renter_who_leaves_while_the_model_answers_stops_the_answer(self):
+        # Train your AI session 14: the AI door ends its connection the moment
+        # a renter leaves; the machine stops that answer at its next word and
+        # the next chat finds the model free at once.
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        conn = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "[long] an answer"}]}, key=DOOR_KEY)
+        self.wait_until(lambda: self.log_count("a chat begun") == 1, what="the chat's start")
+        left_at = time.time()
+        conn.close()
+        self.wait_until(lambda: self.log_count("a stop came") == 1, timeout=5, what="the stop")
+        s = self.wait_until(lambda: (lambda v: v if v.get("rentLeft") == 1 else None)(self.serving()), timeout=5, what="the count")
+        self.assertLess(time.time() - left_at, 5, "stopped within seconds, not the answer's 30")
+        self.assertEqual((s["left"], s["rentLeft"], s["answered"], s.get("rentAnswered", 0), s["state"]), (1, 1, 0, 0, "ready"))
+        self.assertEqual(self.log_count("a renter left while the model answered: the answer was stopped"), 1)
+        # The next chat takes the model at once.
+        started = time.time()
+        status, answer = self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200, answer)
+        self.assertLess(time.time() - started, 5)
+        s = self.serving()
+        self.assertEqual((s["answered"], s["left"], s["rentLeft"]), (1, 1, 1))
+
+    def test_a_renter_who_leaves_while_its_chat_waits_leaves_the_line_unasked(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        # The owner's long answer holds the model; a renter's chat waits behind it.
+        first = self.open_chat({"messages": [{"role": "user", "content": "[long] an answer"}]})
+        self.wait_until(lambda: self.log_count("a chat begun") == 1, what="the first chat's start")
+        second = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "[long] a renter's"}]}, key=DOOR_KEY)
+        self.wait_until(lambda: self.door.serving.line.waiting() == 2, what="the renter's wait")
+        second.close()
+        self.wait_until(lambda: self.serving().get("rentLeft") == 1, timeout=5, what="the renter's leave")
+        self.assertEqual(self.door.serving.line.waiting(), 1, "only the first chat holds the line")
+        self.assertEqual(self.log_count("a renter left while its chat waited its turn: the model was not asked"), 1)
+        # The owner leaves too: its answer is stopped, and the model was
+        # never asked the renter's chat.
+        first.close()
+        self.wait_until(lambda: self.serving().get("left") == 2, timeout=5, what="the owner's leave")
+        s = self.serving()
+        self.assertEqual((s["left"], s["rentLeft"], s["answered"]), (2, 1, 0))
+        self.assertEqual(self.log_count("a chat begun"), 1)
+        self.assertEqual(self.door.serving.line.waiting(), 0)
+        status, answer = self.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "hi"}]}, key=DOOR_KEY)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(self.serving()["rentAnswered"], 1)
+
+    @unittest.skipUnless(hasattr(select, "POLLRDHUP"), "this system does not say a caller's end with bytes still unread before it")
+    def test_a_caller_that_ends_with_bytes_unread_is_gone_too(self):
+        # A TLS closing alert is such bytes: the end behind them is what counts.
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        conn = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "[long] an answer"}]}, key=DOOR_KEY)
+        self.wait_until(lambda: self.log_count("a chat begun") == 1, what="the chat's start")
+        conn.sendall(b"\x15\x03\x03\x00\x02\x01\x00")
+        conn.shutdown(socket.SHUT_WR)
+        self.wait_until(lambda: self.serving().get("rentLeft") == 1, timeout=5, what="the leave")
+        conn.close()
+
+    def test_a_caller_still_there_is_answered_whole(self):
+        # A caller that waits is never taken for one that left.
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        conn = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "plain"}]}, key=DOOR_KEY)
+        status, answer = read_answer(conn)
+        conn.close()
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["choices"][0]["message"]["content"], "plain words: plain")
+        s = self.serving()
+        self.assertEqual((s["rentAnswered"], s.get("left", 0)), (1, 0))
+
     def test_a_renters_chat_waits_less_than_the_owners(self):
         from door import serving as SV
         self.assertLess(SV.QUEUE_WAIT_RENT_S, SV.QUEUE_WAIT_S)
@@ -586,7 +715,96 @@ class RentTests(RentCase):
                 Door(data_root=self.root / "bad", rent_door=bad, **kw)
 
 
+@unittest.skipUnless(__import__("shutil").which("openssl"), "no openssl program on this machine")
+class OwnHttpsLeaveTests(ServeCase):
+    """A machine with no gateway in front: the door's own https, and the AI
+    door's connection ends there directly."""
+
+    def setUp(self):
+        super().setUp()
+        self.server.shutdown()
+        self.server.server_close()
+        import ssl
+        import subprocess as sp
+        from door import tlsdoor
+        key_path, cert_path = self.root / "k.pem", self.root / "c.pem"
+        sp.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", str(key_path), "-out", str(cert_path),
+                "-subj", "/CN=agentgates-door", "-days", "30"], check=True, capture_output=True)
+        spki = sp.run(["openssl", "x509", "-in", str(cert_path), "-pubkey", "-noout"], check=True, capture_output=True).stdout
+        spki_der = sp.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=spki, check=True, capture_output=True).stdout
+        door_key = tlsdoor.DoorKey(cert_path.read_bytes(), key_path.read_bytes(), spki_der)
+        self.door = Door(owner=OWNER, data_root=self.root / "data4", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd, rent_door=DOOR,
+                         tls_pin=door_key.pin)
+        in_memory = hasattr(os, "memfd_create") or os.path.isdir("/dev/shm")
+        self.server = serve(self.door, 0, "127.0.0.1", tls=door_key, tls_folder=None if in_memory else str(self.root))
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.load_verify_locations(cadata=cert_path.read_text())
+        self.ctx = ctx
+
+    def call(self, method: str, path: str, body: bytes | None = None, key: int | None = OWNER_KEY):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=30, context=self.ctx)
+        headers = {}
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        if key is not None:
+            headers["X-Wallet-Auth"] = agauth.header_for(key, method, path, int(time.time()))
+        conn.request(method, path, body=body, headers=headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, json.loads(data) if data else None
+
+    def test_a_renter_who_leaves_is_heard_over_the_doors_own_https(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        wrap = lambda raw: self.ctx.wrap_socket(raw, server_hostname="agentgates-door")  # noqa: E731
+        conn = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "[long] an answer"}]}, key=DOOR_KEY, wrap=wrap)
+        self.wait_until(lambda: self.log_count("a chat begun") == 1, what="the chat's start")
+        conn.close()
+        self.wait_until(lambda: self.log_count("a stop came") == 1, timeout=5, what="the stop")
+        self.wait_until(lambda: self.serving().get("rentLeft") == 1, timeout=5, what="the count")
+        # A renter still there is answered whole over the same https.
+        conn = self.open_chat({"model": "toy-1b", "messages": [{"role": "user", "content": "plain"}]}, key=DOOR_KEY, wrap=wrap)
+        status, answer = read_answer(conn)
+        conn.close()
+        self.assertEqual(status, 200, answer)
+        self.assertEqual((self.serving()["rentAnswered"], self.serving()["rentLeft"]), (1, 1))
+
+
 class LineTests(unittest.TestCase):
+    def test_a_chat_whose_caller_left_leaves_the_line_and_never_holds_it(self):
+        from door.serving import CallerGone, Line
+        line = Line(8)
+        first = line.enter(1)
+        gone = threading.Event()
+        got = []
+
+        def waiter():
+            try:
+                got.append(line.enter(30, gone.is_set))
+            except CallerGone:
+                got.append("left")
+
+        th = threading.Thread(target=waiter)
+        th.start()
+        time.sleep(0.2)
+        self.assertEqual(line.waiting(), 2)
+        started = time.time()
+        gone.set()
+        th.join(5)
+        self.assertEqual(got, ["left"])
+        self.assertLess(time.time() - started, 2.5, "seen within a look or two")
+        self.assertEqual(line.waiting(), 1)
+        line.leave(first)
+        third = line.enter(1)
+        self.assertIsNotNone(third)  # the ticket of the one that left never holds the line
+        line.leave(third)
+        self.assertEqual(line.waiting(), 0)
+
     def test_chats_take_the_model_in_the_order_they_came(self):
         from door.serving import Line
         line = Line(8)

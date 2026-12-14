@@ -9,6 +9,12 @@ line out on its stdout. Its first line out says it is ready, or why it is
 not. Its own words go to stderr, which the door keeps in serve.log; no chat
 is written there.
 
+A chat whose caller left is stopped (Train your AI session 14): the door
+sends {"cancel": "<the chat's id>"}, read on a thread of its own while the
+model answers, and the answer stops at its next word (a rule generate asks
+after each one) with {"id", "ok": false, "code": "cancelled"}. A chat stopped
+before its turn is not begun.
+
     python3 serve.py <spec.json>
 """
 
@@ -16,8 +22,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sys
+import threading
 import time
+from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -37,6 +46,57 @@ def say(line: str) -> None:
     print(f"[serve] {line}", file=sys.stderr, flush=True)
 
 
+class Cancelled(Exception):
+    """The door said this chat's caller left: its answer is stopped."""
+
+
+class Inbox:
+    """What the door sends, read on a thread of its own, so a stop reaches an
+    answer while the model writes it. Chats wait in the order they came; a
+    stop ({"cancel": id}) is kept until its chat ends (the last KEEP, for a
+    stop that crossed its chat's end)."""
+
+    KEEP = 256
+
+    def __init__(self, stream):
+        self.chats: queue.Queue = queue.Queue()
+        self.stops: OrderedDict[str, bool] = OrderedDict()
+        self.lock = threading.Lock()
+        threading.Thread(target=self._read, args=(stream,), name="inbox", daemon=True).start()
+
+    def _read(self, stream) -> None:
+        try:
+            for raw in stream:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if set(msg) == {"cancel"} and isinstance(msg["cancel"], str):
+                    with self.lock:
+                        self.stops[msg["cancel"]] = True
+                        while len(self.stops) > self.KEEP:
+                            self.stops.popitem(last=False)
+                    continue
+                self.chats.put(msg)
+        finally:
+            self.chats.put(None)
+
+    def stopped(self, rid) -> bool:
+        if not isinstance(rid, str):
+            return False
+        with self.lock:
+            return rid in self.stops
+
+    def done(self, rid) -> None:
+        with self.lock:
+            self.stops.pop(rid, None)
+
+
 class Served:
     def __init__(self, spec: dict):
         import torch
@@ -44,6 +104,19 @@ class Served:
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         self.torch = torch
+        from transformers import StoppingCriteria, StoppingCriteriaList
+
+        class Stop(StoppingCriteria):
+            """Asked by generate after each word: true once the door said
+            this chat's caller left."""
+
+            def __init__(self, stopped):
+                self.stopped = stopped
+
+            def __call__(self, input_ids, scores, **kwargs):
+                return torch.full((input_ids.shape[0],), bool(self.stopped()), device=input_ids.device, dtype=torch.bool)
+
+        self.stop_rule = lambda stopped: StoppingCriteriaList([Stop(stopped)])
         cuda = torch.cuda.is_available()
         if not cuda and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
             raise RuntimeError("this machine's GPUs are not visible to the serving process, so nothing is served")
@@ -107,7 +180,10 @@ class Served:
             return None
         return round(sum(torch.cuda.memory_allocated(i) for i in range(torch.cuda.device_count())) / 1e9, 1)
 
-    def answer(self, req: dict) -> dict:
+    def answer(self, req: dict, stopped=None) -> dict:
+        """One chat's answer. `stopped`: whether the door said its caller
+        left; asked before the model starts and after each word, and the
+        answer then ends with Cancelled."""
         torch = self.torch
         started = time.time()
         tools = req.get("tools") or None
@@ -136,9 +212,15 @@ class Served:
         if req.get("seed") is not None:
             torch.manual_seed(int(req["seed"]))
         off = self.method == "lora" and req.get("adapter") is False
+        if stopped is not None:
+            kwargs["stopping_criteria"] = self.stop_rule(stopped)
+            if stopped():
+                raise Cancelled()
         enc = {k: v.to(self.device) for k, v in enc.items()}
         with torch.inference_mode(), (self.model.disable_adapter() if off else nullcontext()):
             made = self.model.generate(**enc, **kwargs)
+        if stopped is not None and stopped():
+            raise Cancelled()
         new = made[0][n_in:].tolist()
         n_out = len(new)
         ended = False
@@ -173,17 +255,17 @@ def main(spec_path: str) -> int:
         out({"failed": f"{type(err).__name__}: {str(err)[:300]}"})
         return 1
     out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context})
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except ValueError:
-            continue
+    inbox = Inbox(sys.stdin)
+    while True:
+        req = inbox.chats.get()
+        if req is None:
+            break
         rid = req.get("id")
         try:
-            out({"id": rid, "ok": True, **served.answer(req)})
+            out({"id": rid, "ok": True, **served.answer(req, lambda: inbox.stopped(rid))})
+        except Cancelled:
+            say("an answer was stopped: its caller left")
+            out({"id": rid, "ok": False, "code": "cancelled", "error": "its caller left, so the answer was stopped"})
         except T.ChatError as err:
             out({"id": rid, "ok": False, "error": str(err), "code": err.code})
         except Exception as err:  # noqa: BLE001 - one answer fails, the model stays served
@@ -199,6 +281,8 @@ def main(spec_path: str) -> int:
             if not memory and "cuda" in str(err).lower():
                 say("the GPU reported an error that every later answer would meet: the serving process ends")
                 return 3
+        finally:
+            inbox.done(rid)
     return 0
 
 

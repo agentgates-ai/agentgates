@@ -26,6 +26,15 @@ later one is told the model is busy at once, and each waits QUEUE_WAIT_S at
 most (a renter's, QUEUE_WAIT_RENT_S). What renters asked is counted apart
 from the owner's own answers.
 
+A chat whose caller is gone is not answered (Train your AI session 14): the
+door watches the caller's connection while the chat waits its turn and while
+the model answers it. Gone while it waits, it leaves the line at once and
+the next chat takes its turn; gone while the model answers, the serving
+process is told to stop that answer, and stops it at its next word. Nobody
+could take that answer: the door keeps no answer, and the AI door that asks
+for renters pays for an answer only once it has it. What callers left is
+counted (`left`, and renters' apart, `rentLeft`).
+
 What is served carries a fingerprint (`identity`): the sha256 of the model's
 name, how it is served (its method, its base, thinking or not) and every file
 it loads, taken before it loads. GET /serve says it, and so does every
@@ -70,6 +79,8 @@ QUEUE_MAX = 32
 STOP_GRACE_S = 15
 LOG_PAGE_MAX = 1 << 20
 LIVE = ("fetching", "loading", "ready")
+# How often a waiting chat looks whether its caller is still there.
+GONE_POLL_S = 1.0
 
 
 class ServeError(Exception):
@@ -79,10 +90,18 @@ class ServeError(Exception):
         self.code = code
 
 
+class CallerGone(Exception):
+    """The chat's caller closed its connection before its answer: nothing is
+    sent back, there is nobody to send it to."""
+
+
 class Line:
     """Chats take the model in the order they came. `enter` waits for this
     chat's turn and answers its ticket, or None when the line is full or the
-    wait ran out (that ticket is then skipped); `leave` hands the model on."""
+    wait ran out (that ticket is then skipped); `leave` hands the model on.
+    A chat whose caller is gone (`gone`, asked every GONE_POLL_S while it
+    waits) leaves the line at once, as a wait that ran out does, and
+    CallerGone is raised."""
 
     def __init__(self, cap: int):
         self.cap = cap
@@ -100,7 +119,7 @@ class Line:
             self.gone.discard(self.head)
             self.head += 1
 
-    def enter(self, timeout: float) -> int | None:
+    def enter(self, timeout: float, gone=None) -> int | None:
         with self.cond:
             if self.tail - self.head - len(self.gone) > self.cap:
                 return None
@@ -109,12 +128,15 @@ class Line:
             end = time.time() + timeout
             while self.head != ticket:
                 left = end - time.time()
-                if left <= 0:
+                caller_left = gone is not None and gone()
+                if left <= 0 or caller_left:
                     self.gone.add(ticket)
                     self._skip()
                     self.cond.notify_all()
+                    if caller_left:
+                        raise CallerGone()
                     return None
-                self.cond.wait(left)
+                self.cond.wait(min(left, GONE_POLL_S) if gone is not None else left)
             return ticket
 
     def leave(self, ticket: int) -> None:
@@ -187,6 +209,9 @@ class Serving:
         # from safetensors and text alone.
         self.rent = rent
         self.lock = threading.Lock()
+        # One writer at a time on the serving process's stdin: a chat, or a
+        # chat's stop.
+        self.stdin_lock = threading.Lock()
         self.line = Line(QUEUE_MAX)
         self.proc: subprocess.Popen | None = None
         self.lines: queue.Queue | None = None
@@ -499,9 +524,36 @@ class Serving:
 
     # ── a chat ──────────────────────────────────────────────────────────────
 
-    def chat(self, body, renter: bool = False) -> dict:
+    def _send(self, proc: subprocess.Popen, obj: dict) -> bool:
+        """One line to the serving process; False when it is gone."""
+        try:
+            with self.stdin_lock:
+                proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def _left(self, renter: bool, when: str) -> None:
+        """Counts a chat whose caller left before its answer, and says when in
+        the serving log (never what it asked)."""
+        with self.lock:
+            cur = read_json(self.state_path, {}) or {}
+            if cur:
+                cur["left"] = int(cur.get("left") or 0) + 1
+                if renter:
+                    cur["rentLeft"] = int(cur.get("rentLeft") or 0) + 1
+                write_json(self.state_path, cur)
+        who = "a renter" if renter else "a caller"
+        self._log(f"{who} left {when}")
+
+    def chat(self, body, renter: bool = False, gone=None) -> dict:
         """One chat, answered whole. `renter`: asked by Agentgates' AI door
-        for someone renting this model (counted apart from the owner's)."""
+        for someone renting this model (counted apart from the owner's).
+        `gone`: whether the caller has closed its connection (door/server.py
+        reads its socket). A chat whose caller is gone leaves the line, or
+        its answer is stopped, and CallerGone is raised: there is nobody to
+        hand an answer to."""
         s = self.state()
         if not s or s.get("state") not in LIVE:
             was = f" ({s.get('model')} was {s.get('state')}{': ' + str(s['why']) if s and s.get('why') else ''})" if s else ""
@@ -513,7 +565,11 @@ class Serving:
         except T.ChatError as err:
             raise ServeError(str(err), err.status, err.code)
         wait = QUEUE_WAIT_RENT_S if renter else QUEUE_WAIT_S
-        ticket = self.line.enter(wait)
+        try:
+            ticket = self.line.enter(wait, gone)
+        except CallerGone:
+            self._left(renter, "while its chat waited its turn: the model was not asked")
+            raise
         if ticket is None:
             raise ServeError(f"the model is answering other calls (at most {QUEUE_MAX} wait, each {wait // 60} minutes at most): ask again", 503, "busy")
         try:
@@ -521,27 +577,45 @@ class Serving:
                 proc, lines = self.proc, self.lines
             if proc is None or lines is None or proc.poll() is not None:
                 raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
+            # Gone as its turn came: the model is not asked.
+            if gone is not None and gone():
+                self._left(renter, "as its chat's turn came: the model was not asked")
+                raise CallerGone()
             rid = secrets.token_hex(8)
             # The answer's own limit: it ends there and reads "length".
             req["max_seconds"] = min(req.get("max_seconds") or ANSWER_LIMIT_S, ANSWER_LIMIT_S)
-            try:
-                proc.stdin.write((json.dumps({"id": rid, **req}) + "\n").encode("utf-8"))
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
+            if not self._send(proc, {"id": rid, **req}):
                 raise ServeError("the serving process is gone: serve the model again", 502, "serve_failed")
             end = time.time() + ANSWER_TIMEOUT_S
+            # Set once the caller left while the model answers: the serving
+            # process was told to stop this answer, and the line waits for it
+            # to say so (at its next word), so the next chat finds the model
+            # free.
+            stopped = False
+            look_at = time.time() + GONE_POLL_S
             while True:
+                if gone is not None and not stopped and time.time() >= look_at:
+                    look_at = time.time() + GONE_POLL_S
+                    if gone():
+                        stopped = True
+                        self._send(proc, {"cancel": rid})
                 left = end - time.time()
                 if left <= 0:
                     # Written first: the end of the process must not say another reason.
                     self._fail("too_slow", f"one answer took over {ANSWER_TIMEOUT_S // 60} minutes, so the serving process was ended: serve the model again")
                     self._kill(proc)
+                    if stopped:
+                        self._left(renter, "while the model answered: the answer was stopped")
+                        raise CallerGone()
                     raise ServeError(f"the answer took over {ANSWER_TIMEOUT_S // 60} minutes: the serving process was ended; serve the model again", 504, "too_slow")
                 try:
-                    raw = lines.get(timeout=min(left, 5))
+                    raw = lines.get(timeout=min(left, GONE_POLL_S if gone is not None and not stopped else 5))
                 except queue.Empty:
                     continue
                 if raw is None:
+                    if stopped:
+                        self._left(renter, "while the model answered: the answer was stopped")
+                        raise CallerGone()
                     raise ServeError(f"the serving process ended while it answered: {self._last_line() or 'no words'}", 502, "serve_failed")
                 try:
                     msg = json.loads(raw)
@@ -549,6 +623,9 @@ class Serving:
                     continue
                 if msg.get("id") == rid:
                     break
+            if stopped:
+                self._left(renter, "while the model answered: the answer was stopped")
+                raise CallerGone()
             if not msg.get("ok"):
                 code = msg.get("code") or "answer_failed"
                 raise ServeError(f"the model did not answer: {msg.get('error')}", 400 if code in ("too_long", "bad_messages") else 500, code)
