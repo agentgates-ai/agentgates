@@ -128,7 +128,10 @@ class Line:
             end = time.time() + timeout
             while self.head != ticket:
                 left = end - time.time()
-                caller_left = gone is not None and gone()
+                try:
+                    caller_left = gone is not None and bool(gone())
+                except Exception:  # noqa: BLE001 - a look that fails is no leave, and never stops the line
+                    caller_left = False
                 if left <= 0 or caller_left:
                     self.gone.add(ticket)
                     self._skip()
@@ -355,6 +358,7 @@ class Serving:
                 "state": "fetching" if fetch else "loading", "phase": f"fetching the base model {target['base']}" if fetch else "loading the model into the GPUs' memory",
                 "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None, "code": None,
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
+                "left": 0, "rentLeft": 0,
             }
             with self.lock:
                 write_json(self.state_path, state)
@@ -537,13 +541,16 @@ class Serving:
     def _left(self, renter: bool, when: str) -> None:
         """Counts a chat whose caller left before its answer, and says when in
         the serving log (never what it asked)."""
-        with self.lock:
-            cur = read_json(self.state_path, {}) or {}
-            if cur:
-                cur["left"] = int(cur.get("left") or 0) + 1
-                if renter:
-                    cur["rentLeft"] = int(cur.get("rentLeft") or 0) + 1
-                write_json(self.state_path, cur)
+        try:
+            with self.lock:
+                cur = read_json(self.state_path, {}) or {}
+                if cur:
+                    cur["left"] = int(cur.get("left") or 0) + 1
+                    if renter:
+                        cur["rentLeft"] = int(cur.get("rentLeft") or 0) + 1
+                    write_json(self.state_path, cur)
+        except OSError:
+            pass
         who = "a renter" if renter else "a caller"
         self._log(f"{who} left {when}")
 
@@ -572,15 +579,21 @@ class Serving:
             raise
         if ticket is None:
             raise ServeError(f"the model is answering other calls (at most {QUEUE_MAX} wait, each {wait // 60} minutes at most): ask again", 503, "busy")
+        def still_there() -> bool:
+            try:
+                return gone is None or not gone()
+            except Exception:  # noqa: BLE001 - a look that fails is no leave
+                return True
+
         try:
+            # Gone as its turn came: the model is not asked.
+            if not still_there():
+                self._left(renter, "as its chat's turn came: the model was not asked")
+                raise CallerGone()
             with self.lock:
                 proc, lines = self.proc, self.lines
             if proc is None or lines is None or proc.poll() is not None:
                 raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
-            # Gone as its turn came: the model is not asked.
-            if gone is not None and gone():
-                self._left(renter, "as its chat's turn came: the model was not asked")
-                raise CallerGone()
             rid = secrets.token_hex(8)
             # The answer's own limit: it ends there and reads "length".
             req["max_seconds"] = min(req.get("max_seconds") or ANSWER_LIMIT_S, ANSWER_LIMIT_S)
@@ -592,11 +605,11 @@ class Serving:
             # to say so (at its next word), so the next chat finds the model
             # free.
             stopped = False
-            look_at = time.time() + GONE_POLL_S
+            look_at = time.monotonic() + GONE_POLL_S
             while True:
-                if gone is not None and not stopped and time.time() >= look_at:
-                    look_at = time.time() + GONE_POLL_S
-                    if gone():
+                if gone is not None and not stopped and time.monotonic() >= look_at:
+                    look_at = time.monotonic() + GONE_POLL_S
+                    if not still_there():
                         stopped = True
                         self._send(proc, {"cancel": rid})
                 left = end - time.time()
@@ -626,6 +639,11 @@ class Serving:
             if stopped:
                 self._left(renter, "while the model answered: the answer was stopped")
                 raise CallerGone()
+            # The last look, as the answer came: one nobody can take is not
+            # counted as answered, and nothing is sent.
+            if not still_there():
+                self._left(renter, "as its answer came: the answer was not sent")
+                raise CallerGone()
             if not msg.get("ok"):
                 code = msg.get("code") or "answer_failed"
                 raise ServeError(f"the model did not answer: {msg.get('error')}", 400 if code in ("too_long", "bad_messages") else 500, code)
@@ -647,5 +665,12 @@ class Serving:
                 # What answered (the fingerprint taken before it loaded).
                 "identity": s.get("identity"),
             }
+        except ServeError:
+            # A refusal after the line to a caller that left is a leave:
+            # nothing is sent (second review of session 14).
+            if not still_there():
+                self._left(renter, "as its chat was refused: nothing was sent")
+                raise CallerGone()
+            raise
         finally:
             self.line.leave(ticket)

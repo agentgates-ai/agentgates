@@ -691,6 +691,31 @@ class RentTests(RentCase):
         self.wait_until(lambda: self.serving().get("rentLeft") == 1, timeout=5, what="the leave")
         conn.close()
 
+    def test_a_caller_that_leaves_as_its_answer_comes_is_not_counted_answered_and_gets_nothing(self):
+        # Second review of session 14: the last look comes after the answer
+        # arrived, before it is counted or sent.
+        from door.serving import CallerGone
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["left"], s["rentLeft"]), (0, 0), "counted from the start")
+        looks = []
+
+        def gone():
+            looks.append(1)
+            return len(looks) >= 2  # there at its turn, gone as its answer came
+
+        with self.assertRaises(CallerGone):
+            self.door.serving.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "plain"}]}, renter=True, gone=gone)
+        s = self.serving()
+        self.assertEqual((s["answered"], s.get("rentAnswered", 0), s["left"], s["rentLeft"]), (0, 0, 1, 1))
+        self.assertEqual(self.log_count("a renter left as its answer came: the answer was not sent"), 1)
+        self.assertEqual(self.door.serving.line.waiting(), 0)
+        # A refusal after the line to a caller that left is a leave too.
+        looks.clear()
+        with self.assertRaises(CallerGone):
+            self.door.serving.chat({"model": "toy-1b", "messages": [{"role": "user", "content": "this is too long"}]}, renter=True, gone=gone)
+        self.assertEqual(self.serving()["rentLeft"], 2)
+
     def test_a_caller_still_there_is_answered_whole(self):
         # A caller that waits is never taken for one that left.
         self.post("/serve", {"model": "toy-1b"})
@@ -776,6 +801,28 @@ class OwnHttpsLeaveTests(ServeCase):
 
 
 class LineTests(unittest.TestCase):
+    def test_a_look_that_fails_is_no_leave_and_never_stops_the_line(self):
+        from door.serving import Line
+        line = Line(8)
+        first = line.enter(1)
+
+        def boom():
+            raise MemoryError("a stand-in for any failure of the look")
+
+        got = []
+        th = threading.Thread(target=lambda: got.append(line.enter(30, boom)))
+        th.start()
+        time.sleep(0.3)
+        line.leave(first)
+        th.join(5)
+        self.assertEqual(len(got), 1)
+        self.assertIsNotNone(got[0], "it got its turn as any chat does")
+        line.leave(got[0])
+        self.assertEqual(line.waiting(), 0)
+        third = line.enter(1)
+        self.assertIsNotNone(third)
+        line.leave(third)
+
     def test_a_chat_whose_caller_left_leaves_the_line_and_never_holds_it(self):
         from door.serving import CallerGone, Line
         line = Line(8)

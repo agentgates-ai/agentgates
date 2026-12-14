@@ -541,6 +541,12 @@ class Handler(BaseHTTPRequestHandler):
         self.body_read = False
         try:
             self._route(method)
+        except (BrokenPipeError, ConnectionResetError):
+            # The caller left as its answer was written: nothing more is
+            # sent, and no trace is printed for it (second review of
+            # session 14).
+            self.close_connection = True
+            self.log_message('"%s" %s %s', getattr(self, "requestline", ""), "left", "-")
         finally:
             # A body this call did not read would be read as the next call on
             # the same connection: close it instead. A chunked body is never

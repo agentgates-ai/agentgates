@@ -42,7 +42,8 @@ A machine bought to serve renters (`agentgates gpu buy --plan <a GPU plan> --tra
 - serves a model only when its files are safetensors weights and text (configs, tokenizers, templates), loads safetensors alone, and reads every model with its base model's tokenizer and chat template, so the tokens a renter is charged for are counted as the base counts them (`409 rent_files`, `409 rent_base` otherwise);
 - gives what it serves a fingerprint: the sha256 of the model's name, how it is served and every file it loads, taken before it loads; `GET /serve` and every answer (`identity`) say it, so Agentgates sees at once when other weights answer under a listed name;
 - answers chats in the order they came, the owner's and renters' alike, one at a time: at most 32 wait, a later one is told the model is busy at once, and a renter's waits 4 minutes at most;
-- counts what renters asked (`rentAnswered`, `rentTokensIn`, `rentTokensOut` in `GET /serve`) apart from the owner's own answers, and writes no chat anywhere.
+- counts what renters asked (`rentAnswered`, `rentTokensIn`, `rentTokensOut` in `GET /serve`) apart from the owner's own answers, and writes no chat anywhere;
+- answers nobody who left: a chat whose caller closed its connection leaves the line at once and the model is never asked, or the model stops answering it at its next word, and nothing is sent back (Agentgates' AI door closes its connection the moment a renter leaves); `GET /serve` counts them (`left`, and renters' apart, `rentLeft`).
 
 `GET /health` says whether a machine serves renters (`"rent": true`).
 
