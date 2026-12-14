@@ -82,10 +82,32 @@ def parse_mode(feature: tuple[int, str], devtools: tuple[int, str]) -> tuple[str
     return "on", None
 
 
+def claim_refusal(c: dict) -> str | None:
+    """PURE. Why one GPU's claims are no pass, or None. Beyond the tool's own
+    verdict (its default policy checks the measurements and the certificate
+    chains), what the GPU itself signed must say: the report answered this
+    very request (its nonce), its signature was verified, the GPU started
+    from its maker's firmware (secure boot on), and its debug access is
+    disabled. The last two are the GPU maker's own example of a policy for
+    whoever relies on a report."""
+    if str(c.get("measres", "")).lower() != "success":
+        return "a GPU's measurements did not match the maker's reference values"
+    if c.get("x-nvidia-gpu-attestation-report-nonce-match") is not True:
+        return "a GPU's report did not answer this request (its nonce did not match)"
+    if c.get("x-nvidia-gpu-attestation-report-signature-verified") is not True:
+        return "a GPU's report did not come with a verified signature"
+    if c.get("secboot") is not True:
+        return "a GPU's own report does not say it started from its maker's firmware (secure boot)"
+    if str(c.get("dbgstat", "")).lower() != "disabled":
+        return "a GPU's own report does not say its debug access is disabled"
+    return None
+
+
 def parse_attestation(code: int, said: str, count: int) -> tuple[bool, str | None]:
     """PURE. Whether the attestation tool's JSON answer says every GPU passed:
-    its result code 0, and one claim set for each GPU whose measurements
-    matched. Anything else, or an answer that does not read, is no pass."""
+    its result code 0, and one claim set for each GPU that passes
+    claim_refusal. Anything else, or an answer that does not read, is no
+    pass."""
     start = said.find("{")
     try:
         out = json.loads(said[start:]) if start >= 0 else None
@@ -101,8 +123,9 @@ def parse_attestation(code: int, said: str, count: int) -> tuple[bool, str | Non
     if len(sets) < count:
         return False, f"the attestation tool answered for {len(sets)} of {count} GPUs"
     for c in sets:
-        if str(c.get("measres", "")).lower() != "success":
-            return False, "a GPU's measurements did not match the maker's reference values"
+        why = claim_refusal(c)
+        if why:
+            return False, why
     return True, None
 
 

@@ -125,6 +125,9 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "agentgates-starter"
     # One call a connection: nothing unread is ever taken for a next call.
     protocol_version = "HTTP/1.0"
+    # A connection that says nothing is closed after this many seconds: a
+    # program in the container cannot hold the starter's threads open.
+    timeout = 15
 
     def log_message(self, fmt, *args):  # the starter's own log says what matters
         pass
@@ -165,10 +168,29 @@ class _Handler(BaseHTTPRequestHandler):
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
+    # At most this many calls at once; one more is closed unanswered.
+    MAX_CALLS = 16
 
     def __init__(self, path: str, reports: Reports):
         self.reports = reports
+        self._calls = threading.BoundedSemaphore(self.MAX_CALLS)
         super().__init__(path, _Handler)
+
+    def process_request(self, request, client_address):
+        if not self._calls.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._calls.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._calls.release()
 
 
 def serve(reports: Reports, path: str = SOCKET_PATH) -> _Server:

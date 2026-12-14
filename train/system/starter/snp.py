@@ -49,6 +49,11 @@ OFF_CHIP_ID = 0x1A0
 OFF_SIGNATURE = 0x2A0
 
 
+# The request's key choice (the firmware's ABI specification, table 26):
+# 1 asks for a report signed by the chip's own key.
+KEY_SEL_CHIP = 1
+
+
 class SnpError(Exception):
     pass
 
@@ -89,13 +94,18 @@ class Device:
             self.open()
             last = ""
             # The host may ask a guest to slow down: the same ask again, a
-            # few times, a little later each time.
-            for wait in (0, 0.5, 2, 5):
+            # few times, a little later each time. The report is asked signed
+            # by the chip's own key (KEY_SEL 1, the request's byte 44h): left
+            # at 0 the firmware signs with a key the host loaded, when it
+            # loaded one, and no owner's computer takes such a report. A
+            # firmware that refuses the choice is asked once more without it.
+            for wait, key_sel in ((0, KEY_SEL_CHIP), (0.5, KEY_SEL_CHIP), (2, 0), (5, 0)):
                 if wait:
                     time.sleep(wait)
                 req = _ReportReq()
                 ctypes.memmove(req.user_data, report_data, 64)
                 req.vmpl = vmpl
+                req.rsvd[0] = key_sel
                 resp = (ctypes.c_uint8 * RESP_SIZE)()
                 call = _GuestRequest()
                 call.msg_version = 1

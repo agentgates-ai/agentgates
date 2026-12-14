@@ -84,7 +84,11 @@ def find_config_disk() -> str | None:
 
 def mount_config_disk(wait_s: float = 30) -> Path | None:
     """The config disk mounted read-only, with nothing on it runnable; None
-    when the machine has none."""
+    when the machine has none. Mounted once: a later call (a start that is
+    tried again) finds it where it is, since the kernel mounts no filesystem
+    a second time on the same folder."""
+    if os.path.ismount(CONFIG_MOUNT):
+        return Path(CONFIG_MOUNT)
     deadline = time.monotonic() + wait_s
     dev = find_config_disk()
     while dev is None and time.monotonic() < deadline:
@@ -135,12 +139,27 @@ def write_resolv(dns: list[str]) -> None:
     os.replace(tmp, RESOLV)
 
 
-def apply_dhcp(name: str = INTERFACE, script: str = "/usr/local/lib/agentgates/dhcp-lease") -> None:
+DHCP_PID = "/run/agentgates-udhcpc.pid"
+
+
+def dhcp_running(pidfile: str = DHCP_PID) -> bool:
+    """Whether the DHCP client this starter began is still there."""
+    try:
+        pid = int(Path(pidfile).read_text().strip())
+        return pid > 1 and "udhcpc" in Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+
+
+def apply_dhcp(name: str = INTERFACE, script: str = "/usr/local/lib/agentgates/dhcp-lease", pidfile: str = DHCP_PID) -> None:
     """One lease from the network's DHCP server, kept renewed in the
     background (busybox udhcpc; its lease script applies the address, the
-    route, the name servers and the MTU, each parsed before it is used)."""
+    route, the name servers and the MTU, each parsed before it is used).
+    One client a machine: a start that is tried again begins no second."""
     run(["ip", "link", "set", name, "up"])
-    run(["udhcpc", "-i", name, "-s", script, "-t", "10", "-T", "3", "-A", "5", "-b", "-S", "-O", "mtu"], timeout=90)
+    if dhcp_running(pidfile):
+        return
+    run(["udhcpc", "-i", name, "-s", script, "-p", pidfile, "-t", "10", "-T", "3", "-A", "5", "-b", "-S", "-O", "mtu"], timeout=90)
 
 
 def bring_up(log=print) -> dict:

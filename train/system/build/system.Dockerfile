@@ -49,7 +49,9 @@ RUN apt-get install -y linux-image-virtual kmod \
 
 # What the system itself calls while it runs.
 RUN apt-get install -y busybox-static cryptsetup-bin python3 runc iproute2 nftables e2fsprogs util-linux pciutils \
- && ln -sf /usr/bin/busybox /usr/sbin/udhcpc
+ && ln -sf /usr/bin/busybox /usr/sbin/udhcpc \
+ && ln -sf /usr/bin/busybox /usr/sbin/poweroff \
+ && test -x /usr/sbin/nft
 
 # NVIDIA's repository: its key checked against its hash, the driver held at
 # one version.
@@ -105,7 +107,11 @@ RUN printf 'install nvidia /sbin/modprobe -q ecdsa_generic; /sbin/modprobe -q ec
 
 # The system's own: its first program, the starter, the DHCP client's lease
 # program, the firewall's rules, the modules it loads. No account has a
-# password, and no remote shell is installed.
+# password, and no remote shell is installed. The starter's files are
+# checked for errors here and kept as source alone: a compiled file carries
+# the date of its source, which differs from one copy of this repository to
+# the next, and every byte of this system is under the hash the launch
+# measurement covers.
 COPY init/agentgates-init /sbin/agentgates-init
 COPY starter /usr/local/lib/agentgates/starter
 COPY init/firewall.nft /etc/agentgates/firewall.nft
@@ -114,7 +120,8 @@ RUN chmod 0755 /sbin/agentgates-init \
  && mkdir -p /data /image /run/agentgates \
  && printf '#!/bin/sh\nexec /usr/bin/python3 -I -c '"'"'import sys; sys.path.insert(0, "/usr/local/lib/agentgates"); from starter.dhcp_lease import main; sys.exit(main(sys.argv))'"'"' "$@"\n' > /usr/local/lib/agentgates/dhcp-lease \
  && chmod 0755 /usr/local/lib/agentgates/dhcp-lease \
- && python3 -I -m compileall -q /usr/local/lib/agentgates/starter \
+ && python3 -I -m py_compile /usr/local/lib/agentgates/starter/*.py \
+ && find /usr/local/lib/agentgates -name __pycache__ -prune -exec rm -rf {} + \
  && printf '%s\n' "$SYSTEM_VERSION" > /etc/agentgates/system-version \
  && passwd -l root >/dev/null \
  && ! command -v sshd \

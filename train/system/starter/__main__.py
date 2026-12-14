@@ -39,16 +39,23 @@ IMAGE_JSON = "/etc/agentgates/image.json"
 STATE = "/run/agentgates-state.json"
 SYSTEM_PARTITION = "/run/agentgates-system-partition"
 TEST_FLAG = "agentgates.test=1"
+# Whether this build of the system serves renters (see read_settings).
+SERVES_RENTERS = False
 IMAGE_MAPPED = "agentgates-image"
 
 
 def log(line: str) -> None:
+    """One line on the machine's console, once: the console itself on a
+    machine (root on Linux), else wherever this program's output goes (a
+    test, a developer's computer)."""
+    if sys.platform == "linux" and os.geteuid() == 0:
+        try:
+            with open("/dev/console", "w") as console:
+                console.write(line + "\n")
+            return
+        except OSError:
+            pass
     print(line, flush=True)
-    try:
-        with open("/dev/console", "w") as console:
-            console.write(line + "\n")
-    except OSError:
-        pass
 
 
 def load_state() -> dict:
@@ -127,10 +134,29 @@ def mount_image(image: dict) -> None:
         raise RuntimeError(f"the training image's partition does not mount: {res.stderr.strip()[:200]}")
 
 
-def read_settings(config_folder: Path | None) -> dict:
+def read_settings(config_folder: Path | None, state: dict) -> dict:
+    """Whose machine this is, decided ONCE a start. The line read first is
+    kept (in memory that ends with the machine, where nothing the image runs
+    can write), and a later run of this program in the same start takes that
+    line and never looks at the config disk again: its host can change that
+    disk at any moment, and the disk at /data holds what the first owner put
+    there."""
+    kept = state.get("settings")
+    if isinstance(kept, str):
+        return settings.parse(kept.encode())
     if config_folder is None:
         raise settings.SettingsError("the machine was started with no settings: it has no config disk")
-    return settings.parse(settings.find_line(config_folder))
+    line = settings.find_line(config_folder)
+    machine = settings.parse(line)
+    # This system is the one built for training, where the owner's own code
+    # runs. A machine that serves other people's chats needs a system built
+    # for that, with a launch measurement of its own, so that nothing a
+    # training machine could ever write passes for one.
+    if machine.get("rentDoor") and not SERVES_RENTERS:
+        raise settings.SettingsError("this system is built for training and serves no renters: its settings name an AI door")
+    state["settings"] = line.decode()
+    save_state(state)
+    return machine
 
 
 def main() -> None:
@@ -146,7 +172,7 @@ def main() -> None:
     while machine is None:
         try:
             net = netconf.bring_up(log)
-            machine = read_settings(net.get("config"))
+            machine = read_settings(net.get("config"), state)
         except (netconf.NetError, settings.SettingsError, OSError, subprocess.SubprocessError) as err:
             log(f"[starter] not started: {err}. Trying again in 30 seconds.")
             time.sleep(30)

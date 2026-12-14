@@ -92,6 +92,7 @@ echo "== the door answers: $(cat "$W/health.json")"
 
 PYTHONPATH="$ROOT" python3 -I "$HERE/smoke_check.py" "$ROOT" "127.0.0.1" "$PORT" "$OWNER_KEY" "$WATCH_KEY" "$OUT/manifest.json" || fail "the door's proof did not check out"
 grep -q "the system partition checks out" "$W/serial.log" || fail "the start-up files did not say the system partition checked out"
+grep -q "firewall: loaded, everything from outside is dropped but the door's port" "$W/serial.log" || fail "the firewall did not load"
 grep -q "/data: .* encrypted with a key made at this start" "$W/serial.log" || fail "/data was not put on the encrypted disk"
 grep -q "network: .*$( [ "$NET" = static ] && echo 'by the config disk' || echo 'by DHCP')" "$W/serial.log" || fail "the network did not come up the $NET way"
 echo "== the machine's console (its last lines):"

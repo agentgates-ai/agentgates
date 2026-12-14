@@ -40,10 +40,12 @@ NAME = "door"
 DRIVER_DIR = "/usr/local/nvidia"
 
 # What a container's root may do. No MKNOD (no device nodes of its own), no
-# SYS_ADMIN, SYS_MODULE, SYS_RAWIO, SYS_PTRACE over the host, NET_ADMIN.
+# SYS_ADMIN, SYS_MODULE, SYS_RAWIO, SYS_PTRACE over the host, NET_ADMIN, and
+# no NET_RAW (the container shares the machine's own network: it opens
+# ordinary connections there, never raw ones).
 CAPABILITIES = [
     "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP",
-    "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE", "CAP_NET_RAW", "CAP_SYS_NICE", "CAP_IPC_LOCK",
+    "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE", "CAP_SYS_NICE", "CAP_IPC_LOCK",
 ]
 
 # System calls a training job has no use for and a way out of a container
@@ -56,6 +58,27 @@ REFUSED_CALLS = [
     "clock_adjtime", "adjtimex", "vhangup", "nfsservctl", "create_module", "get_kernel_syms", "query_module", "uselib", "ustat", "sysfs", "_sysctl",
     "process_madvise", "pidfd_getfd",
 ]
+
+# A new namespace is how a container's root gets rights it was not given (a
+# user namespace above all). `unshare` and `setns` are refused above; these
+# are the flags of `clone` that make the same namespaces, each refused. And
+# `clone3` hides its flags in a structure the filter cannot read, so it is
+# answered as a call this kernel does not have (ENOSYS, 38): every C library
+# then falls back to `clone`, which the filter reads.
+NEW_NAMESPACE_FLAGS = [0x00020000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000]  # mount, cgroup, uts, ipc, user, pid, net
+ENOSYS = 38
+
+
+def seccomp_rules() -> list[dict]:
+    """PURE. The filter's rules: everything is allowed but these."""
+    rules = [{"names": REFUSED_CALLS, "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]
+    rules.append({"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": ENOSYS})
+    for flag in NEW_NAMESPACE_FLAGS:
+        # (flags & flag) == flag: this namespace was asked for.
+        rules.append({"names": ["clone"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1,
+                      "args": [{"index": 0, "value": flag, "valueTwo": flag, "op": "SCMP_CMP_MASKED_EQ"}]})
+    return rules
+
 
 # Devices every container has. Each is (type, major, minor).
 BASE_DEVICES = [
@@ -112,7 +135,11 @@ def spec(image: dict, settings: dict, *, gpu_nodes: list[dict], driver: bool, so
     `gpu_nodes`: empty when the starter's GPU check did not pass."""
     env = [e for e in image.get("env", []) if not e.startswith("AGENTGATES_OWNER=") and not e.startswith("AGENTGATES_API=")
            and not e.startswith("AGENTGATES_RENT_DOOR=") and not e.startswith("AGENTGATES_WATCH=") and not e.startswith("AGENTGATES_STARTER_SOCKET=")]
-    env += [f"AGENTGATES_OWNER={settings['owner']}", f"AGENTGATES_API={settings['api']}", f"AGENTGATES_STARTER_SOCKET={socket_dir}/starter.sock"]
+    env = [e for e in env if not e.startswith("AGENTGATES_DOOR_QUIET=")]
+    # The container's output is the machine's console, which its host reads:
+    # the door prints no line a call here (a call's path names the owner's
+    # files, jobs and models).
+    env += [f"AGENTGATES_OWNER={settings['owner']}", f"AGENTGATES_API={settings['api']}", f"AGENTGATES_STARTER_SOCKET={socket_dir}/starter.sock", "AGENTGATES_DOOR_QUIET=1"]
     if settings.get("rentDoor"):
         env.append(f"AGENTGATES_RENT_DOOR={settings['rentDoor']}")
     if settings.get("watch"):
@@ -167,7 +194,7 @@ def spec(image: dict, settings: dict, *, gpu_nodes: list[dict], driver: bool, so
             "seccomp": {
                 "defaultAction": "SCMP_ACT_ALLOW",
                 "architectures": ["SCMP_ARCH_X86_64"],
-                "syscalls": [{"names": REFUSED_CALLS, "action": "SCMP_ACT_ERRNO", "errnoRet": 1}],
+                "syscalls": seccomp_rules(),
             },
         },
     }
@@ -207,10 +234,15 @@ def run_forever(log=print, runtime: str = "runc") -> None:
     wait = 2.0
     while True:
         started = time.monotonic()
-        subprocess.run([runtime, "delete", "--force", NAME], capture_output=True, timeout=60)
-        log("[starter] the image's container starts")
-        res = subprocess.run([runtime, "run", "--bundle", BUNDLE, NAME])
+        # Nothing here ends the starter: a runtime that does not answer in
+        # time, or cannot be started, is said and tried again.
+        try:
+            subprocess.run([runtime, "delete", "--force", NAME], capture_output=True, timeout=60)
+            log("[starter] the image's container starts")
+            code: object = subprocess.run([runtime, "run", "--bundle", BUNDLE, NAME]).returncode
+        except (subprocess.SubprocessError, OSError) as err:
+            code = f"no result ({type(err).__name__})"
         ran = time.monotonic() - started
-        log(f"[starter] the image's container ended after {ran:.0f} s with {res.returncode}")
+        log(f"[starter] the image's container ended after {ran:.0f} s with {code}")
         wait = 2.0 if ran > 300 else min(wait * 2, 60.0)
         time.sleep(wait)

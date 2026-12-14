@@ -22,9 +22,9 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import json
 import re
+import zlib
 from pathlib import Path
 
 MARK = b"agentgates-machine-settings-v1"
@@ -55,10 +55,7 @@ def _lines_in(data: bytes, depth: int = 0) -> set[bytes]:
     if depth >= 2:
         return found
     if data[:2] == b"\x1f\x8b":
-        try:
-            found |= _lines_in(gzip.decompress(data)[:MAX_FILE], depth + 1)
-        except (OSError, EOFError, ValueError):
-            pass
+        found |= _lines_in(_gunzip(data), depth + 1)
     for m in WRAPPED.finditer(data):
         try:
             inner = base64.b64decode(m.group(0) + b"=" * (-len(m.group(0)) % 4), validate=False)
@@ -67,6 +64,15 @@ def _lines_in(data: bytes, depth: int = 0) -> set[bytes]:
         if MARK in inner or inner[:2] == b"\x1f\x8b":
             found |= _lines_in(inner[:MAX_FILE], depth + 1)
     return found
+
+
+def _gunzip(data: bytes) -> bytes:
+    """The first MAX_FILE bytes a gzip file opens to, and never more held in
+    memory: a small file that opens to gigabytes costs this machine nothing."""
+    try:
+        return zlib.decompressobj(wbits=31).decompress(data, MAX_FILE)
+    except zlib.error:
+        return b""
 
 
 def find_line(folder: Path) -> bytes:
@@ -92,7 +98,8 @@ def parse(line: bytes) -> dict:
     setting the starter does not know is never passed on."""
     try:
         obj = json.loads(_unb64url(line))
-    except (ValueError, binascii.Error) as err:
+    except (ValueError, binascii.Error, RecursionError) as err:
+        # RecursionError: a line nested deeper than this reads is no settings.
         raise SettingsError(f"the settings line does not read ({type(err).__name__})")
     if not isinstance(obj, dict):
         raise SettingsError("the settings are no object")

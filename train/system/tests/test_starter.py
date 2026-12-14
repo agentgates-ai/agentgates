@@ -52,6 +52,19 @@ class SettingsTests(unittest.TestCase):
         folder = self.disk_with({"user-data": b"#!/bin/sh\n# " + line + b"\n"})
         self.assertEqual(settings.parse(settings.find_line(folder)), want)
 
+    def test_the_line_whoever_starts_a_machine_writes_is_this_exact_text(self):
+        # The same settings give the same text wherever they are written: the
+        # one who sells a machine writes this line in another language, and
+        # pins the same vector in its own tests.
+        want = {"owner": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a", "api": "https://api.agentgates.ai", "watch": "0x" + "22" * 20}
+        self.assertEqual(
+            settings.encode(want),
+            "eyJhcGkiOiJodHRwczovL2FwaS5hZ2VudGdhdGVzLmFpIiwib3duZXIiOiIweDE5ZTdlMzc2ZTdjMjEzYjdlN2U3ZTQ2Y2M3MGE1ZGQwODZkYWZmMmEiLCJ2IjoxLCJ3YXRjaCI6IjB4MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9",
+        )
+        # And as a start-up text of two lines, the way it reaches the config disk.
+        text = b"#!/bin/sh\n# agentgates-machine-settings-v1 " + settings.encode(want).encode() + b"\n"
+        self.assertEqual(settings.parse(settings.find_line(self.disk_with({"user-data": text}))), {**want, "rentDoor": None})
+
     def test_a_start_up_text_wrapped_in_base64_or_gzip_is_still_read(self):
         script = b"#!/bin/sh\n# " + line_for({"v": 1, "owner": OWNER, "watch": WATCH}) + b"\n"
         wrapped = b"#cloud-config\nwrite_files:\n- encoding: b64\n  content: " + base64.b64encode(script) + b"\n  path: /run/x\n"
@@ -220,6 +233,37 @@ class SnpTests(unittest.TestCase):
         with self.assertRaises(snp.SnpError):
             snp.Device("/nonexistent/sev-guest").report(b"\x00" * 63)
 
+    def test_the_report_is_asked_signed_by_the_chips_own_key(self):
+        # The request's byte 44h (the first after the level asked) chooses
+        # the signing key: 1 asks for the chip's own. The first two asks
+        # carry it; a firmware that refuses the choice is asked without it.
+        import ctypes
+        self.assertEqual(snp.KEY_SEL_CHIP, 1)
+        self.assertEqual(snp._ReportReq.rsvd.offset, 0x44)
+        asked: list[int] = []
+        kept_ioctl, kept_sleep = snp.fcntl.ioctl, snp.time.sleep
+
+        def fake_ioctl(fd, number, call):
+            req = snp._ReportReq.from_address(call.req_data)
+            asked.append(req.rsvd[0])
+            if req.rsvd[0] == snp.KEY_SEL_CHIP:
+                raise OSError(22, "Invalid argument")
+            # A report of the right size that carries what was asked.
+            out = bytearray(snp.RESP_SIZE)
+            out[0:8] = (0).to_bytes(4, "little") + snp.REPORT_SIZE.to_bytes(4, "little")
+            out[32 + snp.OFF_REPORT_DATA:32 + snp.OFF_REPORT_DATA + 64] = bytes(req.user_data)
+            ctypes.memmove(call.resp_data, bytes(out), snp.RESP_SIZE)
+            return 0
+
+        snp.fcntl.ioctl, snp.time.sleep = fake_ioctl, lambda s: None
+        try:
+            device = snp.Device("/dev/null")
+            report = device.report(bytes(range(64)))
+        finally:
+            snp.fcntl.ioctl, snp.time.sleep = kept_ioctl, kept_sleep
+        self.assertEqual(asked, [1, 1, 0])
+        self.assertEqual(report[snp.OFF_REPORT_DATA:snp.OFF_REPORT_DATA + 64], bytes(range(64)))
+
     def test_the_fields_it_reads(self):
         report = bytearray(snp.REPORT_SIZE)
         report[0:4] = (3).to_bytes(4, "little")
@@ -245,6 +289,45 @@ class NetTests(unittest.TestCase):
         self.assertIsNone(netconf.parse_network_config("addresses:\n  - \"999.1.1.1/24\"\nvia: 1.1.1.1\n"))
         self.assertIsNone(netconf.parse_network_config("addresses:\n  - \"10.0.0.2/24; rm -rf /\"\nvia: 10.0.0.1\n"))
         self.assertIsNone(netconf.parse_network_config("addresses:\n  - \"10.0.0.2/24\"\nvia: $(reboot)\n"))
+
+    def test_the_config_disk_is_mounted_once_and_one_dhcp_client_runs(self):
+        # A start that is tried again finds the config disk where it is (the
+        # kernel mounts no filesystem twice on one folder), and begins no
+        # second DHCP client.
+        import subprocess
+        folder = Path(tempfile.mkdtemp())
+        kept = (netconf.CONFIG_MOUNT, netconf.os.path.ismount, netconf.find_config_disk, netconf.run)
+        netconf.CONFIG_MOUNT = str(folder / "config")
+        looked: list[str] = []
+        netconf.find_config_disk = lambda: looked.append("find") or None
+        try:
+            netconf.os.path.ismount = lambda p: str(p) == netconf.CONFIG_MOUNT
+            self.assertEqual(netconf.mount_config_disk(wait_s=0), Path(netconf.CONFIG_MOUNT))
+            self.assertEqual(looked, [], "the disk was looked for again though it is mounted")
+            netconf.os.path.ismount = lambda p: False
+            self.assertIsNone(netconf.mount_config_disk(wait_s=0))
+            # One DHCP client: a pid file that names a live udhcpc means none is started.
+            pidfile = folder / "udhcpc.pid"
+            self.assertFalse(netconf.dhcp_running(str(pidfile)))
+            pidfile.write_text("not a pid\n")
+            self.assertFalse(netconf.dhcp_running(str(pidfile)))
+            pidfile.write_text(f"{os.getpid()}\n")  # this test is no udhcpc
+            self.assertFalse(netconf.dhcp_running(str(pidfile)))
+            ran: list[list[str]] = []
+            netconf.run = lambda args, **kw: ran.append(args) or subprocess.CompletedProcess(args, 0, b"", b"")
+            netconf.apply_dhcp(pidfile=str(pidfile))
+            self.assertEqual([a[0] for a in ran], ["ip", "udhcpc"])
+            self.assertIn(str(pidfile), ran[1])
+            kept_running = netconf.dhcp_running
+            netconf.dhcp_running = lambda pidfile=netconf.DHCP_PID: True
+            try:
+                ran.clear()
+                netconf.apply_dhcp(pidfile=str(pidfile))
+                self.assertEqual([a[0] for a in ran], ["ip"], "a second DHCP client was started")
+            finally:
+                netconf.dhcp_running = kept_running
+        finally:
+            netconf.CONFIG_MOUNT, netconf.os.path.ismount, netconf.find_config_disk, netconf.run = kept
 
     def test_a_lease(self):
         self.assertEqual(dhcp_lease.lease_of({"ip": "10.0.0.5", "subnet": "255.255.240.0", "router": "169.254.0.1", "dns": "169.254.169.254", "mtu": "8950"}),
@@ -346,10 +429,76 @@ class ContainerTests(unittest.TestCase):
         self.assertNotIn({"type": "network"}, self.spec()["linux"]["namespaces"])
 
     def test_calls_out_of_a_container_are_refused(self):
-        rule = self.spec()["linux"]["seccomp"]["syscalls"][0]
-        self.assertEqual(rule["action"], "SCMP_ACT_ERRNO")
+        rules = self.spec()["linux"]["seccomp"]["syscalls"]
+        self.assertEqual(self.spec()["linux"]["seccomp"]["defaultAction"], "SCMP_ACT_ALLOW")
+        rule = rules[0]
+        self.assertEqual((rule["action"], rule["errnoRet"]), ("SCMP_ACT_ERRNO", 1))
+        self.assertNotIn("args", rule)
         for name in ("bpf", "mount", "unshare", "setns", "init_module", "finit_module", "kexec_load", "io_uring_setup", "open_by_handle_at"):
             self.assertIn(name, rule["names"])
+
+    def test_no_new_namespace_by_any_call(self):
+        # unshare and setns are refused outright; clone3 is answered as a
+        # call the kernel does not have (so a C library falls back to clone,
+        # never fails to start a thread); clone is refused with any flag
+        # that makes a namespace, and allowed with none (a plain thread).
+        rules = self.spec()["linux"]["seccomp"]["syscalls"]
+        clone3 = [r for r in rules if r["names"] == ["clone3"]]
+        self.assertEqual([(r["action"], r["errnoRet"]) for r in clone3], [("SCMP_ACT_ERRNO", 38)])
+        self.assertNotIn("args", clone3[0])
+        clone = [r for r in rules if r["names"] == ["clone"]]
+        flags = sorted(r["args"][0]["value"] for r in clone)
+        # mount, cgroup, uts, ipc, user, pid, net.
+        self.assertEqual(flags, [0x00020000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000])
+        for r in clone:
+            arg = r["args"][0]
+            self.assertEqual((r["action"], arg["index"], arg["op"], arg["value"], arg["valueTwo"]), ("SCMP_ACT_ERRNO", 0, "SCMP_CMP_MASKED_EQ", arg["value"], arg["value"]))
+        # A thread's flags (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | ...) hold none of them.
+        thread = 0x3D0F00
+        self.assertFalse(any(thread & f for f in flags))
+        for name in ("unshare", "setns"):
+            self.assertIn(name, rules[0]["names"])
+
+    def test_no_raw_sockets_and_a_door_that_prints_no_call(self):
+        s = self.spec()
+        for kind in ("bounding", "effective", "permitted"):
+            self.assertNotIn("CAP_NET_RAW", s["process"]["capabilities"][kind])
+        # The console is the host's to read: the door prints no line a call.
+        self.assertIn("AGENTGATES_DOOR_QUIET=1", s["process"]["env"])
+        loud = container.spec({"cmd": ["x"], "env": ["AGENTGATES_DOOR_QUIET=0", "A=1"], "cwd": "/"}, {"owner": OWNER, "api": "https://api.agentgates.ai"},
+                              gpu_nodes=[], driver=False, socket_dir="/run/agentgates", shm=1)
+        self.assertEqual([e for e in loud["process"]["env"] if e.startswith("AGENTGATES_DOOR_QUIET=")], ["AGENTGATES_DOOR_QUIET=1"])
+
+    def test_a_runtime_that_does_not_answer_never_ends_the_starter(self):
+        # The loop that keeps the container running survives its runtime: a
+        # delete that takes over its time, a runtime that cannot be started.
+        import subprocess
+        calls: list[str] = []
+        lines: list[str] = []
+
+        class Done(Exception):
+            pass
+
+        def fake_run(args, **kw):
+            calls.append(args[1])
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(args, 60)
+            if len(calls) == 2:
+                raise FileNotFoundError("runc")
+            if len(calls) >= 5:
+                raise Done()
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        kept_run, kept_sleep = container.subprocess.run, container.time.sleep
+        container.subprocess.run, container.time.sleep = fake_run, lambda s: None
+        try:
+            with self.assertRaises(Done):
+                container.run_forever(lines.append)
+        finally:
+            container.subprocess.run, container.time.sleep = kept_run, kept_sleep
+        self.assertEqual(calls, ["delete", "delete", "delete", "run", "delete"])
+        self.assertTrue(any("no result (TimeoutExpired)" in line for line in lines))
+        self.assertTrue(any("no result (FileNotFoundError)" in line for line in lines))
 
     def test_shared_memory(self):
         self.assertEqual(container.shm_bytes(90 * 1024 * 1024), 32 * 1024 ** 3)
@@ -416,7 +565,13 @@ class GpuCheckTests(unittest.TestCase):
     """A GPU reaches the image only when its mode is on and its own signed
     report passed; anything unclear is no pass."""
 
-    GOOD = json.dumps({"claims": [{"x-nvidia-device-type": "gpu", "measres": "success"}], "result_code": 0, "result_message": "Ok"})
+    # One GPU's claims as the maker's tool writes them for a GPU that passes
+    # (the fields this system reads; its documentation's own example).
+    CLAIM = {
+        "x-nvidia-device-type": "gpu", "measres": "success", "secboot": True, "dbgstat": "disabled",
+        "x-nvidia-gpu-attestation-report-nonce-match": True, "x-nvidia-gpu-attestation-report-signature-verified": True,
+    }
+    GOOD = json.dumps({"claims": [CLAIM], "result_code": 0, "result_message": "Ok"})
 
     def tools(self, answers: dict, calls: list):
         def run(args, timeout=120):
@@ -471,8 +626,18 @@ class GpuCheckTests(unittest.TestCase):
 
     def test_a_report_that_did_not_pass(self):
         for said in (
-            json.dumps({"claims": [{"measres": "fail"}], "result_code": 0, "result_message": "Ok"}),
-            json.dumps({"claims": [{"measres": "success"}], "result_code": 12, "result_message": "overall result false"}),
+            json.dumps({"claims": [{**self.CLAIM, "measres": "fail"}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [self.CLAIM], "result_code": 12, "result_message": "overall result false"}),
+            # What the GPU itself signed: debug access on, no secure boot, a
+            # report for another request, a signature not verified. Each
+            # alone is no pass, whatever the tool's own verdict.
+            json.dumps({"claims": [{**self.CLAIM, "dbgstat": "enabled"}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{k: v for k, v in self.CLAIM.items() if k != "dbgstat"}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{**self.CLAIM, "secboot": False}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{k: v for k, v in self.CLAIM.items() if k != "secboot"}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{**self.CLAIM, "x-nvidia-gpu-attestation-report-nonce-match": False}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{**self.CLAIM, "x-nvidia-gpu-attestation-report-signature-verified": False}], "result_code": 0, "result_message": "Ok"}),
+            json.dumps({"claims": [{"measres": "success"}], "result_code": 0, "result_message": "Ok"}),
             json.dumps({"claims": [], "result_code": 0, "result_message": "Ok"}),
             "not json at all",
         ):
@@ -484,7 +649,7 @@ class GpuCheckTests(unittest.TestCase):
         self.assertFalse(verdict["ok"])
 
     def test_every_gpu_must_answer(self):
-        two = json.dumps({"claims": [{"measres": "success"}, {"measres": "success"}], "result_code": 0, "result_message": "Ok"})
+        two = json.dumps({"claims": [self.CLAIM, self.CLAIM], "result_code": 0, "result_message": "Ok"})
         verdict, calls = self.run_check(self.good(nvattest=(0, two)), count=2)
         self.assertTrue(verdict["ok"])
         self.assertEqual(calls[0], ["modprobe", "nvidia"])
@@ -526,6 +691,147 @@ class StartTests(unittest.TestCase):
         self.assertEqual((len(report), report[snp.OFF_REPORT_DATA:snp.OFF_REPORT_DATA + 64]), (snp.REPORT_SIZE, data))
         # Signed by nothing: its signature is all zero.
         self.assertEqual(report[snp.OFF_SIGNATURE:], bytes(snp.REPORT_SIZE - snp.OFF_SIGNATURE))
+
+    def test_whose_machine_it_is_is_decided_once_a_start(self):
+        # The starter may be started again within one start of the machine
+        # (it ended, and the system runs it again). The disk at /data still
+        # holds what the first owner put there, and the machine's host can
+        # change the config disk at any moment: the second run takes the
+        # settings the first run read, never the disk's.
+        import starter.__main__ as main
+        folder = Path(tempfile.mkdtemp())
+        kept = main.STATE
+        main.STATE = str(folder / "state.json")
+        try:
+            config = folder / "config"
+            config.mkdir()
+            first, second = "0x" + "aa" * 20, "0x" + "bb" * 20
+            (config / "user-data").write_bytes(b"#!/bin/sh\n# " + line_for({"v": 1, "owner": first}) + b"\n")
+            state = main.load_state()
+            self.assertEqual(main.read_settings(config, state)["owner"], first)
+            # The host swaps the settings; the starter runs again.
+            (config / "user-data").write_bytes(b"#!/bin/sh\n# " + line_for({"v": 1, "owner": second}) + b"\n")
+            again = main.load_state()
+            self.assertEqual(main.read_settings(config, again)["owner"], first)
+            # Even with the config disk gone.
+            self.assertEqual(main.read_settings(None, main.load_state())["owner"], first)
+            # A first run with no config disk starts nothing, and keeps nothing.
+            main.STATE = str(folder / "other.json")
+            with self.assertRaises(settings.SettingsError):
+                main.read_settings(None, main.load_state())
+            self.assertEqual(main.load_state(), {})
+        finally:
+            main.STATE = kept
+
+    def test_the_training_system_serves_no_renters(self):
+        import starter.__main__ as main
+        folder = Path(tempfile.mkdtemp())
+        kept = main.STATE
+        main.STATE = str(folder / "state.json")
+        try:
+            config = folder / "config"
+            config.mkdir()
+            (config / "user-data").write_bytes(b"#!/bin/sh\n# " + line_for({"v": 1, "owner": OWNER, "rentDoor": DOOR}) + b"\n")
+            self.assertFalse(main.SERVES_RENTERS)
+            with self.assertRaises(settings.SettingsError) as refused:
+                main.read_settings(config, main.load_state())
+            self.assertIn("serves no renters", str(refused.exception))
+            # Nothing was kept: the machine is nobody's.
+            self.assertEqual(main.load_state(), {})
+        finally:
+            main.STATE = kept
+
+    def test_the_whole_start_twice_in_one_start_of_the_machine(self):
+        # The starter's own main(), with every call that would touch a real
+        # machine stood in for. Run 1 ends (its runtime did not answer). The
+        # host swaps the config disk. Run 2: the same owner, the same /data,
+        # the same boot value, the GPUs checked once, /data opened once.
+        import subprocess
+        import starter.__main__ as main
+        work = Path(tempfile.mkdtemp())
+        config = work / "config"
+        config.mkdir()
+        (work / "image.json").write_text(json.dumps({"image": "ghcr.io/agentgates-ai/train@sha256:" + "ab" * 32, "version": "0.6.0", "system": "1",
+                                                    "cmd": ["python3", "-m", "door"], "env": [], "cwd": "/opt/train", "partition": "agentgates-image", "rootHash": "00", "hashOffset": 0}))
+        first, second = "0x" + "aa" * 20, "0x" + "bb" * 20
+        write = lambda owner: (config / "user-data").write_bytes(b"#!/bin/sh\n# " + line_for({"v": 1, "owner": owner}) + b"\n")  # noqa: E731
+        counts = {"gpu": 0, "data": 0, "layer": 0}
+        mounted: set[str] = set()
+        docs: list[dict] = []
+        owners: list[str] = []
+
+        class Ended(Exception):
+            pass
+
+        def gpu_check(log=print, **kw):
+            counts["gpu"] += 1
+            return {"ok": True, "mode": "on", "count": 1, "names": ["x"], "attested": True, "why": None}
+
+        def open_data(system_disk, log=print):
+            counts["data"] += 1
+            mounted.add(disk.DATA)
+            return "disk"
+
+        def prepare_rootfs():
+            counts["layer"] += 1
+            mounted.add(container.ROOTFS)
+
+        def write_bundle(spec):
+            owners.append(next(e for e in spec["process"]["env"] if e.startswith("AGENTGATES_OWNER=")).split("=", 1)[1])
+
+        def serve(service, path=reports.SOCKET_PATH):
+            docs.append(json.loads(service.settings_doc))
+
+        def run_forever(log=print, runtime="runc"):
+            raise Ended()
+
+        kept = {
+            "IMAGE_JSON": main.IMAGE_JSON, "STATE": main.STATE, "SYSTEM_PARTITION": main.SYSTEM_PARTITION, "is_test_start": main.is_test_start, "log": main.log,
+            "mount_image": main.mount_image, "ismount": main.os.path.ismount, "bring_up": netconf.bring_up, "check": gpu.check, "open_data": disk.open_data,
+            "serve": reports.serve, "nodes": container.gpu_device_nodes, "prepare": container.prepare_rootfs, "bundle": container.write_bundle, "forever": container.run_forever,
+        }
+        main.IMAGE_JSON, main.STATE, main.SYSTEM_PARTITION = str(work / "image.json"), str(work / "state.json"), str(work / "none")
+        main.is_test_start = lambda cmdline="/proc/cmdline": True
+        main.log = lambda line: None
+        main.mount_image = lambda image: None
+        main.os.path.ismount = lambda p: str(p) in mounted
+        netconf.bring_up = lambda log=print: {"how": "static", "config": config}
+        gpu.check, disk.open_data, reports.serve = gpu_check, open_data, serve
+        container.gpu_device_nodes = lambda dev="/dev": []
+        container.prepare_rootfs, container.write_bundle, container.run_forever = prepare_rootfs, write_bundle, run_forever
+        try:
+            write(first)
+            with self.assertRaises(Ended):
+                main.main()
+            write(second)
+            with self.assertRaises(Ended):
+                main.main()
+        finally:
+            main.IMAGE_JSON, main.STATE, main.SYSTEM_PARTITION = kept["IMAGE_JSON"], kept["STATE"], kept["SYSTEM_PARTITION"]
+            main.is_test_start, main.log, main.mount_image, main.os.path.ismount = kept["is_test_start"], kept["log"], kept["mount_image"], kept["ismount"]
+            netconf.bring_up, gpu.check, disk.open_data, reports.serve = kept["bring_up"], kept["check"], kept["open_data"], kept["serve"]
+            container.gpu_device_nodes, container.prepare_rootfs, container.write_bundle, container.run_forever = kept["nodes"], kept["prepare"], kept["bundle"], kept["forever"]
+        self.assertEqual(owners, [first, first], "the second run gave the machine to another owner")
+        self.assertEqual([d["owner"] for d in docs], [first, first])
+        self.assertEqual(docs[0]["boot"], docs[1]["boot"])
+        self.assertEqual(counts, {"gpu": 1, "data": 1, "layer": 1})
+
+    def test_a_settings_line_or_a_config_file_made_to_break_the_starter_does_not(self):
+        # Nested deeper than this language reads: no settings, said as such
+        # (the starter tries again; it never ends on it).
+        deep = base64.urlsafe_b64encode(b"[" * 6000 + b"]" * 6000).rstrip(b"=")
+        with self.assertRaises(settings.SettingsError):
+            settings.parse(deep)
+        # A small gzip file that opens to a quarter of a gigabyte: only the
+        # first MAX_FILE bytes are ever held.
+        bomb = gzip.compress(b"\0" * (256 * 1024 * 1024), compresslevel=9)
+        self.assertLess(len(bomb), 1024 * 1024)
+        self.assertEqual(len(settings._gunzip(bomb)), settings.MAX_FILE)
+        self.assertEqual(settings._lines_in(bomb), set())
+        self.assertEqual(settings._gunzip(b"\x1f\x8bnot gzip at all"), b"")
+        # A settings line inside a gzip file is still found.
+        script = b"#!/bin/sh\n# " + line_for({"v": 1, "owner": OWNER}) + b"\n"
+        self.assertEqual(len(settings._lines_in(gzip.compress(script))), 1)
 
 
 if __name__ == "__main__":

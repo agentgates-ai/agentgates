@@ -58,14 +58,20 @@ def sha256(path: Path) -> str:
 
 
 def measure(firmware: Path, kernel: Path, initrd: Path, cmdline: str, vcpus: int, cpu: tuple[int, int, int]) -> str:
-    out = subprocess.run(
+    # Neither the command nor what the tool prints is ever shown: the command
+    # holds the machines' kernel command line, which this repository keeps
+    # private, and a failed run would print it whole.
+    res = subprocess.run(
         ["sev-snp-measure", "--mode", "snp", "--vmm-type", "QEMU", "--guest-features", "0x1",
          "--vcpus", str(vcpus), "--vcpu-family", str(cpu[0]), "--vcpu-model", str(cpu[1]), "--vcpu-stepping", str(cpu[2]),
          "--ovmf", str(firmware), "--kernel", str(kernel), "--initrd", str(initrd), "--append", cmdline, "--output-format", "hex"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip().lower()
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"the measuring tool failed (it ended with {res.returncode}) for a machine of {vcpus} processors")
+    out = res.stdout.strip().lower()
     if len(out) != 96 or any(c not in "0123456789abcdef" for c in out):
-        raise SystemExit(f"the measuring tool answered something that is no measurement: {out[:120]}")
+        raise SystemExit(f"the measuring tool answered something that is no measurement ({len(out)} characters)")
     return out
 
 

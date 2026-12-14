@@ -35,16 +35,36 @@ for m in $(cat /etc/agentgates/system-modules 2>/dev/null); do
   modprobe -q "$m" 2>/dev/null || true
 done
 
+stop() {
+  say "$1: the machine stops"
+  sync
+  sleep 3
+  poweroff -f
+  while :; do sleep 3600; done
+}
+
 # Nothing reaches this machine from outside but the door's own port, and
-# what the machine itself asked for.
-if command -v nft >/dev/null 2>&1 && [ -r /etc/agentgates/firewall.nft ]; then
-  nft -f /etc/agentgates/firewall.nft || say "the firewall's rules did not load"
-fi
+# what the machine itself asked for. A machine whose firewall did not load
+# does not start: the rules are loaded, read back, and the machine stops
+# unless what is loaded drops everything else that comes in.
+nft -f /etc/agentgates/firewall.nft 2>/dev/null || stop "the firewall's rules did not load"
+loaded="$(nft list chain inet agentgates input 2>/dev/null)" || stop "the firewall's rules cannot be read back"
+case "$loaded" in
+  *"policy drop"*"tcp dport 8443 accept"*) say "firewall: loaded, everything from outside is dropped but the door's port" ;;
+  *) stop "the firewall that is loaded is not the one this system holds" ;;
+esac
+
+# No program on this machine makes a user namespace: none needs one, and it
+# is the usual first step of a way out of a container.
+echo 0 > /proc/sys/user/max_user_namespaces 2>/dev/null || stop "user namespaces could not be turned off"
+[ "$(cat /proc/sys/user/max_user_namespaces 2>/dev/null)" = "0" ] || stop "user namespaces could not be turned off"
 
 say "version $(cat /etc/agentgates/system-version 2>/dev/null || echo unknown)"
 
 # The starter, kept running. A starter that ends is started again: each of
-# its steps finds what an earlier run already did.
+# its steps finds what an earlier run already did, and whose machine this is
+# was decided by the first run alone (the settings it read are kept, and the
+# config disk is never read again in this start).
 while :; do
   python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/agentgates"); from starter.__main__ import main; main()' </dev/null
   say "the starter ended ($?): again in 5 seconds"
