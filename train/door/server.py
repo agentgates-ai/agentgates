@@ -222,10 +222,14 @@ RENT_WORDS = ("this machine serves your model to renters through Agentgates, so 
               "train on a training machine of your own, then list what it trained here")
 
 
+# A machine's own name, as its seller made it (compute-<up to 40 letters and digits>).
+MACHINE_NAME = re.compile(r"compute-[a-z0-9]{1,40}")
+
+
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
                  watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
-                 plain: bool = False, data_cap_gb: int | None = None):
+                 plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -268,6 +272,15 @@ class Door:
         self.plain = bool(plain)
         if self.plain and self.gpu_must_be_confidential:
             raise SystemExit("a plain machine's GPU is not in confidential mode, and nothing is refused for it")
+        # This machine's own name, as its seller made it (AGENTGATES_MACHINE_NAME):
+        # every call the AI door signs for it names it (`for=` under the
+        # signature), and one named for another machine is refused, so a call
+        # this machine's host saw is answered nowhere else. None: not checked.
+        self.machine_name = None
+        if machine_name is not None:
+            if not MACHINE_NAME.fullmatch(machine_name):
+                raise SystemExit("AGENTGATES_MACHINE_NAME is the machine's own name, compute- and up to 40 letters and digits")
+            self.machine_name = machine_name
         self.root = data_root
         self.version = version
         self.api = api.rstrip("/")
@@ -555,6 +568,14 @@ class Handler(BaseHTTPRequestHandler):
         if not agauth.signature_holds(claims, self.command, self.path):
             self.refuse(401, "the signature does not hold for this call", "bad_signature")
             return None
+        # A call of the AI door names the machine it is for, under its
+        # signature: one named for another machine is refused before its nonce
+        # is taken, so its host cannot spend it here.
+        if self.door.machine_name is not None and self.door.rent is not None and who == self.door.rent:
+            named_for = (parse_qs(urlsplit(self.path).query).get("for") or [None])[0]
+            if named_for != self.door.machine_name:
+                self.refuse(403, "this call is signed for another machine", "wrong_machine")
+                return None
         # The https key the caller says it sees, under its signature: another
         # key than this door's means something stands in between.
         named = (parse_qs(urlsplit(self.path).query).get("tls") or [None])[0]

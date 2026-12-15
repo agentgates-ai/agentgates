@@ -985,6 +985,42 @@ class PlainDoorTests(DoorCase):
             server.shutdown()
             server.server_close()
 
+    def test_a_call_of_the_ai_door_answers_only_on_the_machine_it_names(self):
+        (self.root / "named").mkdir()
+        catalog, files = fake_catalog(self.root / "named")
+        rent_key = int("78" * 32, 16)
+        door = Door(owner=OWNER, data_root=self.root / "data-named", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                    downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), tls_pin=self.PIN,
+                    rent_door=agauth.evm_address_of(rent_key), gpu_mode={"cc": "off", "why": "test"}, plain=True, data_cap_gb=1,
+                    machine_name="compute-abc123")
+        with self.assertRaises(SystemExit):
+            Door(owner=OWNER, data_root=self.root / "data-bad-name", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                 downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), tls_pin=self.PIN, plain=True, data_cap_gb=1,
+                 machine_name="other machine")
+        server = serve(door, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+
+        def call(method, path, key):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request(method, path, headers={"X-Wallet-Auth": agauth.header_for(key, method, path, int(time.time()))})
+            res = conn.getresponse()
+            raw = res.read()
+            conn.close()
+            return res.status, (json.loads(raw) if raw else {})
+        try:
+            # Named for this machine, under the signature: answered.
+            self.assertEqual(call("GET", "/serve?for=compute-abc123", rent_key)[0], 200)
+            # Named for another, or for none: refused, its nonce not spent.
+            for path in ("/serve?for=compute-other", "/serve"):
+                status, body = call("GET", path, rent_key)
+                self.assertEqual((status, body["code"]), (403, "wrong_machine"), path)
+            # The owner's own calls name nothing, as before.
+            self.assertEqual(call("GET", "/status", OWNER_KEY)[0], 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_a_plain_machine_takes_no_confidential_line_and_needs_its_cap(self):
         (self.root / "two").mkdir()
         catalog, files = fake_catalog(self.root / "two")

@@ -44,7 +44,10 @@ from pathlib import Path
 PIN_PREFIX = "t1"
 HANDSHAKE_S = 20
 MAX_CONNECTIONS = 64
-MAX_PER_ADDRESS = 16
+# The AI door asks from a few addresses: as many connections from one
+# address as the model's line holds (serving.py QUEUE_MAX), and a few more
+# for its reads of the line.
+MAX_PER_ADDRESS = 40
 
 
 class TlsError(Exception):

@@ -60,6 +60,8 @@ def main() -> None:
         gpu_must_be_confidential=own_https and not plain,
         plain=plain,
         data_cap_gb=int(cap_gb) if plain else None,
+        # Its own name, as its seller made it: the AI door's calls name it.
+        machine_name=os.environ.get("AGENTGATES_MACHINE_NAME") or None,
         # What the starter found before it started this image: its own check
         # of the GPUs (it hands the container no GPU that did not pass).
         starter=attest.starter_info() if on_starter else None,
