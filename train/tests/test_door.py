@@ -867,6 +867,8 @@ class PlainDoorTests(DoorCase):
         status, body = self.call("GET", "/status")
         self.assertTrue(body["plain"])
         self.assertEqual(body["data"]["capGb"], 1.0)
+        # An opened model goes to the machine's disk there, never its shared memory.
+        self.assertEqual(self.door.sealed.opened_files, self.root / "data" / "opened-files")
 
     def test_its_key_says_there_is_no_proof_and_names_its_https_key(self):
         status, body = self.call("GET", "/key")

@@ -12,6 +12,7 @@ alone:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -654,6 +655,11 @@ class OwnHttpsKeyTests(unittest.TestCase):
         # of the door makes a new certificate for the same key, same pin.
         self.assertEqual(made.pin, "t1" + hashlib.sha256(spki).hexdigest())
         self.assertEqual(tlsdoor.make_door_key(handed=pem).pin, made.pin)
+        # Handed as one line (PKCS#8, base64url with no padding), as a plain
+        # machine's settings carry it: the same key, the same pin.
+        der = handed.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        one_line = base64.urlsafe_b64encode(der).rstrip(b"=")
+        self.assertEqual(tlsdoor.make_door_key(handed=one_line).pin, made.pin)
         # A key that does not read, or one on another curve, stops the door.
         with self.assertRaises(tlsdoor.TlsError):
             tlsdoor.make_door_key(handed=b"-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n")

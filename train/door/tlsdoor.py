@@ -122,10 +122,11 @@ def make_door_key(name: str = "agentgates-door", handed: bytes | None = None) ->
     image's own, the one the seal uses.
 
     `handed`: on a plain machine, the key its seller made when it sold the
-    machine (an ECDSA P-256 private key, PEM), whose fingerprint Agentgates
-    wrote down before the machine was asked for. With no proof on such a
-    machine, that record is what callers hold the door's key against. Any
-    other key, or a key that does not parse, stops the door."""
+    machine (an ECDSA P-256 private key: PKCS#8 as base64url on one line, or
+    PEM), whose fingerprint Agentgates recorded before the machine was asked
+    for. With no proof on such a machine, that record is what callers hold
+    the door's key against. Any other key, or a key that does not parse,
+    stops the door."""
     try:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
@@ -135,7 +136,12 @@ def make_door_key(name: str = "agentgates-door", handed: bytes | None = None) ->
         raise TlsError(f"this machine's image has no certificate library ({err})")
     if handed is not None:
         try:
-            key = serialization.load_pem_private_key(handed, password=None)
+            text = handed.strip()
+            if text.startswith(b"-----BEGIN"):
+                key = serialization.load_pem_private_key(text, password=None)
+            else:
+                import base64
+                key = serialization.load_der_private_key(base64.urlsafe_b64decode(text + b"=" * (-len(text) % 4)), password=None)
         except (ValueError, TypeError) as err:
             raise TlsError(f"the https key this machine was handed does not read ({type(err).__name__})")
         if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):

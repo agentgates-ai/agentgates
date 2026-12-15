@@ -289,6 +289,11 @@ class Door:
             self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json")
             self.models.meter = self.meter
         self.files = Files(data_root / "files")
+        # On a plain machine an opened model goes to its disk: its memory is
+        # no more private than its disk there, and a container's shared memory
+        # may be too small to hold a model.
+        if self.plain and opened_dir is None:
+            opened_dir = data_root / "opened-files"
         self.sealed = Sealed(data_root, self.owner, machine_key, opened_dir)
         # A machine trains or serves, one at a time: both look at the other
         # under this lock before they start.
