@@ -333,3 +333,42 @@ class ReportProof:
         if self.failure is not None:
             return {"quote": False, "why": self.failure[:200]}
         return {"quote": None, "why": "asking the machine's starter"}
+
+
+# ── a plain machine: no proof at all ─────────────────────────────────────────
+
+# What a plain machine says of itself wherever a proof would stand.
+PLAIN_WORDS = ("a plain machine: its GPU is not in confidential mode and nothing proves what runs here, "
+               "so whoever runs the machine can read what is on it")
+
+
+class PlainProof:
+    """A plain machine (one with no confidential mode, sold as such): nothing
+    proves what runs on it, and whoever runs the machine can read it. GET /key
+    says so beside the two keys the door holds (this machine's seal key, and
+    the https key its seller handed it when the machine was made), and gives
+    no proof. The owner's computer reaches the door over that https key alone,
+    as Agentgates recorded it when it made the machine; it sends an encrypted
+    model here only when its owner says so for this machine."""
+
+    NAME = "none"
+
+    def __init__(self, machine_key_raw: bytes, tls_pin: str):
+        self.nonces = [key_nonce(machine_key_raw), tls_pin]
+
+    def proof(self) -> dict:
+        return {"plain": True, "nonces": list(self.nonces)}
+
+    def answer(self, base: dict) -> dict:
+        return {**base, "plain": True, "tls": self.nonces[1], "why": PLAIN_WORDS}
+
+    def health(self) -> dict:
+        return {"quote": None, "plain": True, "why": PLAIN_WORDS}
+
+
+def confidential_system_present() -> bool:
+    """Whether anything here makes this a confidential machine: the machine
+    system's starter, the container system's launcher, or a quote service.
+    A plain machine has none of them."""
+    dstack = os.environ.get("AGENTGATES_DSTACK_SOCKET", "/var/run/dstack.sock")
+    return starter_present() or launcher_present() or os.path.exists(dstack)

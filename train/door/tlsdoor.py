@@ -117,9 +117,15 @@ class DoorKey:
         return ctx
 
 
-def make_door_key(name: str = "agentgates-door") -> DoorKey:
+def make_door_key(name: str = "agentgates-door", handed: bytes | None = None) -> DoorKey:
     """A new key and its certificate. The package (pyca/cryptography) is the
-    image's own, the one the seal uses."""
+    image's own, the one the seal uses.
+
+    `handed`: on a plain machine, the key its seller made when it sold the
+    machine (an ECDSA P-256 private key, PEM), whose fingerprint Agentgates
+    wrote down before the machine was asked for. With no proof on such a
+    machine, that record is what callers hold the door's key against. Any
+    other key, or a key that does not parse, stops the door."""
     try:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
@@ -127,7 +133,15 @@ def make_door_key(name: str = "agentgates-door") -> DoorKey:
         from cryptography.x509.oid import NameOID
     except ImportError as err:  # pragma: no cover - the image carries it
         raise TlsError(f"this machine's image has no certificate library ({err})")
-    key = ec.generate_private_key(ec.SECP256R1())
+    if handed is not None:
+        try:
+            key = serialization.load_pem_private_key(handed, password=None)
+        except (ValueError, TypeError) as err:
+            raise TlsError(f"the https key this machine was handed does not read ({type(err).__name__})")
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+            raise TlsError("the https key this machine was handed is not an ECDSA P-256 key")
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (

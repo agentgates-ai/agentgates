@@ -1,5 +1,5 @@
 {
- "version": "2026-12-13",
+ "version": "2026-12-14",
  "weights_url": "https://huggingface.co/{repo}/resolve/{revision}/{name}",
  "licenses": "Apache-2.0 or MIT, each read from the model's own license file at its revision",
  "models": [
@@ -30,7 +30,11 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xa100",
+    "1xrtx4090",
+    "1xrtx5090",
+    "1xb200"
    ],
    "full_fits": [
     "1xh100",
@@ -43,7 +47,9 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xa100",
+    "1xb200"
    ],
    "about": "Small and fast: a first run takes minutes, and every weight can be trained.",
    "moe": false,
@@ -137,7 +143,9 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xa100",
+    "1xb200"
    ],
    "full_fits": [],
    "about": "A mixture of experts with 3 billion active parameters: strong for its speed.",
@@ -301,7 +309,8 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xb200"
    ],
    "full_fits": [],
    "about": "Dense 32 billion parameters, thinks before it answers.",
@@ -466,7 +475,9 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xa100",
+    "1xb200"
    ],
    "full_fits": [],
    "about": "Dense 27 billion parameters, from August 2026.",
@@ -655,7 +666,8 @@
     "1xb300",
     "2xb300",
     "4xb300",
-    "8xb300"
+    "8xb300",
+    "1xb200"
    ],
    "full_fits": [],
    "about": "A mixture of experts with 3 billion active parameters, from 2026.",

@@ -638,6 +638,68 @@ class OwnHttpsKeyTests(unittest.TestCase):
         self.assertIn("token service", published["why"])
         self.assertEqual(key.health()["quote"], False)
 
+    def test_a_plain_machine_serves_https_with_the_key_it_was_handed_and_says_it_has_no_proof(self):
+        import http.client
+        import ssl
+        import threading
+        from door import attest, tlsdoor
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        handed = ec.generate_private_key(ec.SECP256R1())
+        pem = handed.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        spki = handed.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        made = tlsdoor.make_door_key(handed=pem)
+        # Its pin is the handed key's, the one its seller recorded; a restart
+        # of the door makes a new certificate for the same key, same pin.
+        self.assertEqual(made.pin, "t1" + hashlib.sha256(spki).hexdigest())
+        self.assertEqual(tlsdoor.make_door_key(handed=pem).pin, made.pin)
+        # A key that does not read, or one on another curve, stops the door.
+        with self.assertRaises(tlsdoor.TlsError):
+            tlsdoor.make_door_key(handed=b"-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n")
+        other = ec.generate_private_key(ec.SECP384R1()).private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        with self.assertRaises(tlsdoor.TlsError):
+            tlsdoor.make_door_key(handed=other)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            catalog, files = fake_catalog(root)
+            door = Door(owner=OWNER, data_root=root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                        downloader=Downloader(files), tls_pin=made.pin, gpu_mode={"cc": "off"}, plain=True, data_cap_gb=40)
+            key = door.sealed.machine_key()
+            key.token_proof = attest.PlainProof(key.public.raw(), made.pin)
+            server = serve(door, 0, "127.0.0.1", tls=made)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.load_verify_locations(cadata=made.cert_pem.decode())
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                path = f"/key?tls={made.pin}"
+                conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
+                res = conn.getresponse()
+                body = json.loads(res.read())
+                served = conn.sock.getpeercert(True)
+                conn.close()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(x509.load_der_x509_certificate(served).public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo), spki)
+                published = body["key"]
+                self.assertEqual(published["proof"], "none")
+                self.assertTrue(published["plain"])
+                self.assertEqual(published["tls"], made.pin)
+                self.assertEqual(published["publicKey"], key.public.text())
+                for field in ("quote", "token", "report"):
+                    self.assertNotIn(field, published)
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+                conn.request("GET", "/health")
+                health = json.loads(conn.getresponse().read())
+                conn.close()
+                self.assertTrue(health["plain"])
+                self.assertTrue(health["seal"]["plain"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

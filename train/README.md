@@ -61,17 +61,28 @@ What is left out of the encrypted copy is said in the job's status: hidden files
 
 What the encryption does not cover: while a model trains, it is plain inside the machine's confidential memory and in the job's output on its disk, which the machine's key service encrypts, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
 
+## A plain machine
+
+A plain GPU machine has no confidential mode: nothing proves what runs on it, and whoever runs the machine can read what is on it. It is sold as such, for less, beside the confidential ones, and its owner picks it. The same image runs there with one setting (`AGENTGATES_PLAIN=1`):
+
+- The door serves its own https on port 8443 with the key the machine's seller handed it when it made the machine (`AGENTGATES_DOOR_KEY`, removed from the door's settings once read). Agentgates recorded that key's fingerprint before the machine was asked for, and the owner's computer talks to that key alone, so nobody between them and the machine can stand in for it. The machine's host can.
+- `GET /key` says `"proof": "none"` beside the machine's two keys; `/health` says `"plain": true`. The GPU's mode is said, and nothing is refused for it.
+- An encrypted model goes there only when its owner says so for that machine (`agentgates train load --plain`), after the CLI says the host can read it.
+- It never serves renters, and runs no code of its owner's (`"goal": "code"`): on such a machine every byte in and out is billed by its host.
+- It moves at most the data its price covers through the door (`AGENTGATES_DATA_CAP_GB`: base models fetched, files sent to it and from it), then refuses and says why.
+- A machine with anything confidential on it never starts as a plain one.
+
 ## The base models
 
 Listed in [`models.json`](models.json): each one at a fixed revision, every file with its size and sha256, and its license read from the model's own license file. Only Apache-2.0 and MIT models are listed: you may train them and sell what you train. A model is fetched onto the machine's disk the first time a job uses it, and every file is checked against its hash before training starts.
 
 | id | Model | License | Trains on |
 | --- | --- | --- | --- |
-| `qwen3-4b` | Qwen3 4B Instruct 2507 | Apache-2.0 | every GPU machine; every weight, or adapters |
-| `qwen3-30b-a3b` | Qwen3 30B-A3B Instruct 2507 | Apache-2.0 | H200 and B300 machines |
-| `qwen3-32b` | Qwen3 32B | Apache-2.0 | H200 and B300 machines |
-| `qwen3.8-27b` | Qwen3.8 27B | Apache-2.0 | H200 and B300 machines |
-| `qwen3.6-35b-a3b` | Qwen3.6 35B-A3B | Apache-2.0 | H200 and B300 machines |
+| `qwen3-4b` | Qwen3 4B Instruct 2507 | Apache-2.0 | every GPU machine, the RTX 4090 and 5090 with adapters; every weight on 80 GB or more |
+| `qwen3-30b-a3b` | Qwen3 30B-A3B Instruct 2507 | Apache-2.0 | a GPU of 80 GB or more |
+| `qwen3-32b` | Qwen3 32B | Apache-2.0 | a GPU of 96 GB or more |
+| `qwen3.8-27b` | Qwen3.8 27B | Apache-2.0 | a GPU of 80 GB or more |
+| `qwen3.6-35b-a3b` | Qwen3.6 35B-A3B | Apache-2.0 | a GPU of 96 GB or more |
 
 ## The goals
 

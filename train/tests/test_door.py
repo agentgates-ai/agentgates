@@ -803,6 +803,147 @@ class OwnHttpsDoorTests(unittest.TestCase):
         self.assertEqual(door.gpu_mode()["cc"], "off")
 
 
+class PlainMachineKey:
+    """A plain machine's seal key: its public half and its /key answer, by
+    the door's own PlainProof, with no seal library."""
+
+    RAW = bytes(range(32))
+
+    def __init__(self, pin: str):
+        from door import attest
+        self.proof = attest.PlainProof(self.RAW, pin)
+
+    def published(self):
+        return self.proof.answer({"v": 2, "proof": self.proof.NAME, "publicKey": "k2.test", "keyId": "test"})
+
+    def health(self):
+        return self.proof.health()
+
+    def warm(self):
+        return None
+
+
+class PlainDoorTests(DoorCase):
+    """A plain machine (Train your AI session 15): its https key is the one
+    it was handed, it has no proof and says so, its GPU's mode is said and
+    nothing is refused for it, it runs no code of its owner's, never serves
+    renters, and moves at most the data its price covers."""
+
+    PIN = "t1" + "cd" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        catalog, files = fake_catalog(self.root)
+        self.files = files
+        self.downloader = Downloader(files)
+        trainer_py = self.root / "fake_trainer.py"
+        trainer_py.write_text(FAKE_TRAINER)
+        self.door = Door(owner=OWNER, data_root=self.root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test",
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=[sys.executable, str(trainer_py)], downloader=self.downloader,
+                         machine_key=PlainMachineKey(self.PIN), tls_pin=self.PIN, gpu_mode={"cc": "off", "why": "test"}, plain=True, data_cap_gb=1)
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def open_health(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/health")
+        health = json.loads(conn.getresponse().read())
+        conn.close()
+        return health
+
+    def test_it_says_it_is_plain_and_refuses_nothing_for_its_gpu(self):
+        health = self.open_health()
+        self.assertTrue(health["plain"])
+        self.assertEqual(health["gpuMode"], "off")
+        self.assertTrue(health["seal"]["plain"])
+        self.assertIsNone(self.door.gpu_refusal())
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual(status, 201, body)
+        job = self.wait_state(body["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        status, body = self.call("GET", "/status")
+        self.assertTrue(body["plain"])
+        self.assertEqual(body["data"]["capGb"], 1.0)
+
+    def test_its_key_says_there_is_no_proof_and_names_its_https_key(self):
+        status, body = self.call("GET", "/key")
+        self.assertEqual((status, body["code"]), (400, "tls_key_required"))
+        status, body = self.call("GET", f"/key?tls={self.PIN}")
+        self.assertEqual(status, 200)
+        key = body["key"]
+        self.assertEqual(key["proof"], "none")
+        self.assertTrue(key["plain"])
+        self.assertEqual(key["tls"], self.PIN)
+        self.assertIn("can read", key["why"])
+        for field in ("quote", "token", "report"):
+            self.assertNotIn(field, key)
+        status, body = self.call("GET", "/key?tls=t1" + "00" * 32)
+        self.assertEqual((status, body["code"]), (421, "wrong_tls_key"))
+
+    def test_it_runs_no_code_of_its_owners(self):
+        self.put_file("code.py", b"print(1)\n")
+        for path in ("/jobs/check", "/jobs"):
+            status, body = self.post_json(path, {"goal": "code", "base": "toy-1b", "code": {"file": "code.py", "run": "python3 code.py"}})
+            self.assertEqual((status, body["code"]), (409, "plain_no_code"), path)
+            self.assertIn("confidential GPU machine", body["error"])
+
+    def test_it_moves_at_most_the_data_its_price_covers(self):
+        from door.models import DataMeter
+        # A cap of 1,500 bytes: the toy model is about 1,020 bytes.
+        self.door.meter = DataMeter(1500, self.root / "data" / "door" / "meter-test.json")
+        self.door.models.meter = self.door.meter
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        used = self.door.meter.used
+        status, body = self.call("POST", "/models/toy-1b/fetch")
+        self.assertEqual(status, 202, body)
+        self.assertGreater(self.door.meter.used, used)
+        # More than is left: refused in words, nothing counted.
+        before = self.door.meter.used
+        status, body = self.put_file("big.jsonl", b"x" * 600)
+        self.assertEqual((status, body["code"]), (409, "data_cap"))
+        self.assertIn("start a new machine", body["error"])
+        self.assertEqual(self.door.meter.used, before)
+        # The count is kept on the disk across a restart of the door.
+        again = DataMeter(1500, self.root / "data" / "door" / "meter-test.json")
+        self.assertEqual(again.used, before)
+
+    def test_a_plain_machine_never_serves_renters(self):
+        (self.root / "two").mkdir()
+        catalog, files = fake_catalog(self.root / "two")
+        with self.assertRaises(SystemExit):
+            Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                 downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), rent_door=agauth.evm_address_of(OTHER_KEY),
+                 plain=True, data_cap_gb=1)
+        with self.assertRaises(SystemExit):
+            Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                 downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), gpu_must_be_confidential=True, plain=True, data_cap_gb=1)
+        with self.assertRaises(SystemExit):
+            Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                 downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), plain=True)
+
+    def test_the_door_starts_plain_only_on_a_machine_with_nothing_confidential(self):
+        from unittest import mock
+        from door import __main__ as start
+        base = {"AGENTGATES_OWNER": OWNER, "AGENTGATES_PLAIN": "1", "AGENTGATES_DOOR_KEY": "-----BEGIN PRIVATE KEY-----", "AGENTGATES_DATA_CAP_GB": "40"}
+        cases = [
+            ("a confidential system is there", base, True),
+            ("no key was handed", {k: v for k, v in base.items() if k != "AGENTGATES_DOOR_KEY"}, False),
+            ("no data cap", {k: v for k, v in base.items() if k != "AGENTGATES_DATA_CAP_GB"}, False),
+            ("a cap that is no whole number", {**base, "AGENTGATES_DATA_CAP_GB": "4.5"}, False),
+        ]
+        for why, env, confidential in cases:
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(start.attest, "confidential_system_present", return_value=confidential), \
+                 mock.patch.object(start, "serve", side_effect=AssertionError("served")):
+                with self.assertRaises(SystemExit, msg=why):
+                    start.main()
+                # The handed key never stays in the door's settings.
+                self.assertNotIn("AGENTGATES_DOOR_KEY", os.environ, why)
+
+
 class GpuModeTests(unittest.TestCase):
     def test_a_machine_with_no_gpu_has_none(self):
         from door.server import read_gpu_mode
@@ -1066,9 +1207,23 @@ class GpuShapeTests(unittest.TestCase):
         self.assertEqual(self.shape([{"name": "NVIDIA RTX 6000 Ada Generation"}]), "")
         self.assertEqual(self.shape([]), "")
 
+    def test_the_plain_machines_gpus(self):
+        self.assertEqual(self.shape([{"name": "NVIDIA GeForce RTX 4090", "memoryGb": 24}]), "1xrtx4090")
+        self.assertEqual(self.shape([{"name": "NVIDIA GeForce RTX 5090", "memoryGb": 32}]), "1xrtx5090")
+        self.assertEqual(self.shape([{"name": "NVIDIA A100-SXM4-80GB", "memoryGb": 80}]), "1xa100")
+        self.assertEqual(self.shape([{"name": "NVIDIA A100 80GB PCIe", "memoryGb": 80}]), "1xa100")
+        self.assertEqual(self.shape([{"name": "NVIDIA H100 NVL", "memoryGb": 94}]), "1xh100")
+        self.assertEqual(self.shape([{"name": "NVIDIA H200 NVL", "memoryGb": 141}]), "1xh200")
+        self.assertEqual(self.shape([{"name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "memoryGb": 96}]), "1xrtxpro6000")
+        self.assertEqual(self.shape([{"name": "NVIDIA B200", "memoryGb": 180}]), "1xb200")
+        # An A100 with less memory, and an RTX A1000, are no shape of ours.
+        self.assertEqual(self.shape([{"name": "NVIDIA A100-SXM4-40GB", "memoryGb": 40}]), "")
+        self.assertEqual(self.shape([{"name": "NVIDIA RTX A1000", "memoryGb": 8}]), "")
+
     def test_the_list_of_models_names_only_shapes_the_door_can_say(self):
         real = json.loads((HERE.parent / "models.json").read_text())
-        said = {"1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300"}
+        said = {"1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300",
+                "1xa100", "1xrtx4090", "1xrtx5090", "1xb200"}
         for m in real["models"]:
             self.assertTrue(set(m["fits"]) <= said, m["id"])
             self.assertTrue(set(m["full_fits"]) <= set(m["fits"]), m["id"])

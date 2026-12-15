@@ -63,6 +63,15 @@ code of the owner's (files, the data grant and jobs are refused), so nobody
 else's code ever runs beside the renters' chats. Every other call stays the
 owner's.
 
+A plain machine (AGENTGATES_PLAIN=1, __main__.py) has no proof: its GPU is
+not in confidential mode, and whoever runs the machine can read it. GET /key
+says so beside the machine's two keys (attest.PlainProof), and /health says
+"plain". Its https key is the one its seller handed it, whose fingerprint
+Agentgates recorded when it made the machine; callers hold the door to that.
+It never serves renters, runs no code of the owner's (a job's "code" goal),
+and moves at most the data its price covers through the door (base models
+fetched, files sent to it and from it), then refuses with the reason.
+
 A chat whose caller closes its connection before its answer is not answered
 (Train your AI session 14): it leaves the line, or the model stops answering
 it at its next word, and nothing is sent back. The AI door closes its
@@ -91,7 +100,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import agauth
 from .files import FileError, Files
 from .jobs import JobError, Jobs
-from .models import ModelError, Models
+from .models import DataCapError, DataMeter, ModelError, Models
 from . import seal as S
 from .seal import SealError
 from .sealed import Sealed
@@ -214,7 +223,8 @@ RENT_WORDS = ("this machine serves your model to renters through Agentgates, so 
 
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
-                 watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None):
+                 watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
+                 plain: bool = False, data_cap_gb: int | None = None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -250,6 +260,13 @@ class Door:
             if door_key == key:
                 raise SystemExit("AGENTGATES_RENT_DOOR is the AI door's address, never the owner's")
             self.rent = door_key
+        # A plain machine (no confidential mode, sold as such): no proof, no
+        # renters, no code of the owner's, and the data it moves capped.
+        self.plain = bool(plain)
+        if self.plain and self.rent is not None:
+            raise SystemExit("a plain machine never serves renters: its host could read their chats")
+        if self.plain and self.gpu_must_be_confidential:
+            raise SystemExit("a plain machine's GPU is not in confidential mode, and nothing is refused for it")
         self.root = data_root
         self.version = version
         self.api = api.rstrip("/")
@@ -265,6 +282,12 @@ class Door:
         self.grant_path = data_root / "door" / "grant.json"
         kwargs = {"downloader": downloader} if downloader else {}
         self.models = Models(catalog, data_root / "models", **kwargs)
+        self.meter = None
+        if self.plain:
+            if not isinstance(data_cap_gb, int) or data_cap_gb < 1:
+                raise SystemExit("a plain machine moves at most the data its price covers: give it a cap in whole GB")
+            self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json")
+            self.models.meter = self.meter
         self.files = Files(data_root / "files")
         self.sealed = Sealed(data_root, self.owner, machine_key, opened_dir)
         # A machine trains or serves, one at a time: both look at the other
@@ -273,6 +296,7 @@ class Door:
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None)
         self.jobs.serving = self.serving.busy
+        self.jobs.plain = self.plain
 
     # ── the grant ───────────────────────────────────────────────────────────
 
@@ -378,6 +402,7 @@ class Door:
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
             "rent": {"door": self.rent} if self.rent else None,
             "gpuMode": self.gpu_mode(),
+            **({"plain": True, "data": self.meter.state()} if self.meter is not None else {}),
             **({"gpuCheck": self.gpu_check()} if self.gpu_check() is not None else {}),
         }
 
@@ -409,6 +434,8 @@ class Handler(BaseHTTPRequestHandler):
         """A file of the owner's, streamed, with its sha256 in a header the
         CLI checks (computed once and kept beside it)."""
         size = path.stat().st_size
+        if self.door.meter is not None:
+            self.door.meter.take(size)
         mark = path.with_name("." + path.name + ".sha256")
         if mark.exists() and mark.stat().st_mtime >= path.stat().st_mtime:
             digest = mark.read_text().strip()
@@ -562,6 +589,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "name": "Agentgates training machine", "version": self.door.version, "rent": self.door.rent is not None,
                                  "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health(),
                                  "gpuMode": self.door.gpu_mode().get("cc"),
+                                 **({"plain": True} if self.door.plain else {}),
                                  **({"gpuCheck": self.door.gpu_check()} if self.door.gpu_check() is not None else {})})
             return
         seg = [s for s in path.split("/") if s]
@@ -638,6 +666,8 @@ class Handler(BaseHTTPRequestHandler):
             self.log_message('"%s" %s %s', self.requestline, "left", "-")
         except (JobError, FileError, SealError, ServeError) as err:
             self.refuse(err.status, str(err), err.code)
+        except DataCapError as err:
+            self.refuse(err.status, str(err), err.code)
         except ModelError as err:
             self.refuse(404, str(err), "unknown_base")
         except ValueError:
@@ -672,6 +702,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding"):
                 return self.refuse(411, "send the file with a Content-Length", "length_required")
             length = int(self.headers.get("Content-Length") or 0)
+            if d.meter is not None:
+                d.meter.take(length)
             kept = d.files.put(name, self.rfile, length, self.body_hash() or "")
             self.body_read = True
             return self.send_json(201, {"file": kept})
@@ -703,6 +735,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Transfer-Encoding"):
                 return self.refuse(411, "send the file with a Content-Length", "length_required")
             length = int(self.headers.get("Content-Length") or 0)
+            if d.meter is not None:
+                d.meter.take(length)
             kept = d.sealed.put(seg[1], seg[2], self.rfile, length, self.body_hash() or "")
             self.body_read = True
             return self.send_json(201, {"sealed": kept})

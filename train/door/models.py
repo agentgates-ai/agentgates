@@ -32,6 +32,55 @@ class ModelError(Exception):
     pass
 
 
+class DataCapError(ModelError):
+    """A plain machine has moved all the data its price covers."""
+
+    status = 409
+    code = "data_cap"
+
+
+class DataMeter:
+    """What a plain machine moves through its door: base models fetched,
+    files and encrypted models sent to it, files sent back to its owner.
+
+    On a plain machine every byte in and out is billed by the byte, at a rate
+    its host sets, so the door moves no more than the machine's price covers
+    (AGENTGATES_DATA_CAP_GB, set when the machine is sold), then refuses and
+    says why. The count is kept on the machine's disk, so a restart of the
+    door keeps it. A machine with a gateway in front of it, or a confidential
+    one, has no meter."""
+
+    def __init__(self, cap_bytes: int, path: Path):
+        if cap_bytes < 1:
+            raise ValueError("a data cap is a positive number of bytes")
+        self.cap = int(cap_bytes)
+        self.path = path
+        self.lock = threading.Lock()
+        kept = read_json(path, {}) or {}
+        used = kept.get("used")
+        self.used = int(used) if isinstance(used, int) and used >= 0 else 0
+
+    def take(self, n: int) -> None:
+        """Counts `n` more bytes, or refuses them all when they would pass the
+        cap (nothing is counted then)."""
+        n = max(0, int(n))
+        if n == 0:
+            return
+        with self.lock:
+            if self.used + n > self.cap:
+                raise DataCapError(
+                    f"this plain machine has moved {self.used / 1e9:.1f} GB of the {self.cap / 1e9:.0f} GB its price covers "
+                    f"(base models fetched, files sent to it and from it), and this needs {n / 1e9:.1f} GB more: "
+                    "start a new machine to move more"
+                )
+            self.used += n
+            write_json(self.path, {"used": self.used, "cap": self.cap, "at": time.time()})
+
+    def state(self) -> dict:
+        with self.lock:
+            return {"usedGb": round(self.used / 1e9, 2), "capGb": round(self.cap / 1e9, 2)}
+
+
 def git_blob_sha1(path: Path) -> str:
     h = hashlib.sha1()
     h.update(f"blob {path.stat().st_size}\0".encode("ascii"))
@@ -93,6 +142,9 @@ class Models:
         self.lock = threading.Lock()
         self.threads: dict[str, threading.Thread] = {}
         self.progress: dict[str, int] = {}
+        # A plain machine's data meter (DataMeter), set by the door; None
+        # everywhere else.
+        self.meter: DataMeter | None = None
 
     # ── the catalog ─────────────────────────────────────────────────────────
 
@@ -151,11 +203,28 @@ class Models:
             kept = read_json(self.dir_of(model_id) / ".state.json", {}) or {}
             if kept.get("state") == "ready":
                 return {"state": "ready", "bytes": m["bytes"]}
+            if self.meter is not None:
+                # On a plain machine: what this fetch will bring in, counted
+                # before it starts (a fetch cut off and started again counts
+                # only what is still missing).
+                self.meter.take(self._missing(m))
             t = threading.Thread(target=self._fetch, args=(m,), name=f"fetch-{model_id}", daemon=True)
             self.threads[model_id] = t
             self.progress[model_id] = 0
             t.start()
         return {"state": "fetching", "bytes": m["bytes"], "fetched": 0}
+
+    def _missing(self, m: dict) -> int:
+        """The bytes a fetch of this model still has to bring in."""
+        folder = self.dir_of(m["id"])
+        need = 0
+        for f in m["files"]:
+            dest = folder / f["name"]
+            if dest.is_file() and dest.stat().st_size == f["size"]:
+                continue
+            part = dest.with_name(dest.name + ".part")
+            need += f["size"] - (part.stat().st_size if part.exists() else 0)
+        return max(0, need)
 
     def state_unlocked(self, model_id: str) -> dict:
         m = self.entry(model_id)

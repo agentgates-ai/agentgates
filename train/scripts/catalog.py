@@ -25,8 +25,11 @@ HUB = "https://huggingface.co"
 # GPU memory a machine's one GPU holds, in GB, and how many GPUs each plan has.
 # A B300 is listed at 288 GB by one of its sellers and at 268 GB by another:
 # the smaller number decides what fits.
-GPU_GB = {"h100": 80, "rtxpro6000": 96, "h200": 141, "b200": 180, "b300": 268}
-SHAPES = ["1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300"]
+GPU_GB = {"h100": 80, "rtxpro6000": 96, "h200": 141, "b200": 180, "b300": 268, "a100": 80, "rtx4090": 24, "rtx5090": 32}
+# The last four are plain GPU machines (Train your AI session 15): an A100 is
+# sold in its 80 GB model only.
+SHAPES = ["1xh100", "1xrtxpro6000", "1xh200", "8xh200", "2xb200", "4xb200", "8xb200", "1xb300", "2xb300", "4xb300", "8xb300",
+          "1xa100", "1xrtx4090", "1xrtx5090", "1xb200"]
 # Training with adapters holds the weights and about a quarter more on each
 # GPU; every weight trained (Adam, bf16) about eight times the weights.
 LORA_ROOM = 1.25

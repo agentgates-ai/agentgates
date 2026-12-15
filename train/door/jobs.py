@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -35,6 +36,12 @@ from . import seal as S
 from .files import FileError, Files
 from .models import ModelError, Models
 from .store import read_json, write_json
+
+# What a plain machine says to a job that would run the owner's own code: on
+# such a machine its seller bills every byte in and out, and code of the
+# owner's could move data with no end, so it runs on a confidential machine.
+PLAIN_CODE_WORDS = ("this is a plain machine, where every byte in and out is billed by its host, so it runs no code of yours "
+                    "(\"goal\": \"code\"): run your own code on a confidential GPU machine, or train here with imitate, prefer or reward")
 
 STOP_GRACE_S = 30
 LOG_PAGE_MAX = 1 << 20
@@ -110,6 +117,8 @@ class Jobs:
         # at the other before they start, and `serving` says what is served.
         self.gate = gate or threading.Lock()
         self.serving = None  # () -> the model served or being made ready, or None
+        # A plain machine (the door sets it): no code of the owner's runs here.
+        self.plain = False
         self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
         self.owner = owner
         self.root.mkdir(parents=True, exist_ok=True)
@@ -269,6 +278,8 @@ class Jobs:
                 except (rows.RowError, ValueError) as err:
                     raise JobError(f"{err}", code="bad_rows")
         code = spec.get("code")
+        if goal == "code" and self.plain:
+            raise JobError(PLAIN_CODE_WORDS, 409, "plain_no_code")
         if goal == "code":
             if not isinstance(code, dict) or not isinstance(code.get("run"), str) or not code["run"].strip():
                 raise JobError('"code" is {"file": "<a .tar.gz, .tgz, .tar or .py you sent>", "run": "<the command>"}', code="code_required")
@@ -341,11 +352,17 @@ class Jobs:
         if not self.gpus:
             return ""
         # The driver's own name for the GPU, without its spaces ("NVIDIA RTX
-        # PRO 6000 Blackwell Server Edition" names an RTX PRO 6000).
+        # PRO 6000 Blackwell Server Edition" names an RTX PRO 6000; "NVIDIA
+        # H100 NVL" an H100; "NVIDIA GeForce RTX 4090" an RTX 4090).
         model = self.gpus[0]["name"].upper().replace(" ", "")
-        for key in ("B300", "B200", "H200", "H100", "RTXPRO6000"):
+        for key in ("B300", "B200", "H200", "H100", "RTXPRO6000", "RTX5090", "RTX4090"):
             if key in model:
                 return f"{len(self.gpus)}x{key.lower()}"
+        # An A100, never an RTX A1000: only its 80 GB model is sold, and one
+        # with less memory is no machine of a known shape.
+        if re.search(r"A100(?!0)", model):
+            memory = self.gpus[0].get("memoryGb")
+            return f"{len(self.gpus)}xa100" if not isinstance(memory, (int, float)) or memory >= 79 else ""
         return ""
 
     def start(self, spec) -> dict:
