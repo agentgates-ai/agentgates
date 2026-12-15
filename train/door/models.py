@@ -39,46 +39,92 @@ class DataCapError(ModelError):
     code = "data_cap"
 
 
+def net_bytes(path: Path = Path("/proc/net/dev")) -> int | None:
+    """Every byte in and out of this machine's network so far, every
+    interface but its own loopback, from the kernel's own counters (in a
+    container: its own network, which starts at zero). None where they
+    cannot be read."""
+    try:
+        lines = path.read_text().splitlines()[2:]
+    except OSError:
+        return None
+    total = 0
+    for line in lines:
+        name, sep, rest = line.partition(":")
+        fields = rest.split()
+        if not sep or name.strip() == "lo" or len(fields) < 9:
+            continue
+        try:
+            total += int(fields[0]) + int(fields[8])
+        except ValueError:
+            return None
+    return total
+
+
 class DataMeter:
-    """What a plain machine moves through its door: base models fetched,
-    files and encrypted models sent to it, files sent back to its owner.
+    """What a plain machine moves over its network: every byte in and out
+    (base models fetched, files sent to it and from it, answers, market data
+    a job reads), read from the kernel's own counters of its network.
 
     On a plain machine every byte in and out is billed by the byte, at a rate
-    its host sets, so the door moves no more than the machine's price covers
-    (AGENTGATES_DATA_CAP_GB, set when the machine is sold), then refuses and
-    says why. The count is kept on the machine's disk, so a restart of the
-    door keeps it. A machine with a gateway in front of it, or a confidential
-    one, has no meter."""
+    its host sets, so the machine moves no more than its price covers
+    (AGENTGATES_DATA_CAP_GB, set when the machine is sold). A transfer the
+    door knows the size of is refused before it starts when it would pass
+    the cap; once the cap is reached the door refuses every call that moves
+    data, and says why. The count is kept on the machine's disk, so a restart
+    of the door or of its container keeps it. A machine with a gateway in
+    front of it, or a confidential one, has no meter."""
 
-    def __init__(self, cap_bytes: int, path: Path):
+    def __init__(self, cap_bytes: int, path: Path, counters=None):
         if cap_bytes < 1:
             raise ValueError("a data cap is a positive number of bytes")
         self.cap = int(cap_bytes)
         self.path = path
+        self.counters = counters or net_bytes
         self.lock = threading.Lock()
         kept = read_json(path, {}) or {}
-        used = kept.get("used")
+        used, last = kept.get("used"), kept.get("last")
         self.used = int(used) if isinstance(used, int) and used >= 0 else 0
+        self.last = int(last) if isinstance(last, int) and last >= 0 else None
+        self.sync()
 
-    def take(self, n: int) -> None:
-        """Counts `n` more bytes, or refuses them all when they would pass the
-        cap (nothing is counted then)."""
-        n = max(0, int(n))
-        if n == 0:
-            return
+    def sync(self) -> int:
+        """Counts what the network moved since the last reading, and keeps
+        it. The first reading ever is where counting starts: nothing of the
+        door's moved before it ran, and its image came in outside its
+        network. A reading lower than the last one is a new network (the
+        container started again), so all of it is new. Unreadable counters
+        change nothing."""
         with self.lock:
-            if self.used + n > self.cap:
-                raise DataCapError(
-                    f"this plain machine has moved {self.used / 1e9:.1f} GB of the {self.cap / 1e9:.0f} GB its price covers "
-                    f"(base models fetched, files sent to it and from it), and this needs {n / 1e9:.1f} GB more: "
-                    "start a new machine to move more"
-                )
-            self.used += n
-            write_json(self.path, {"used": self.used, "cap": self.cap, "at": time.time()})
+            now = self.counters()
+            if now is None:
+                return self.used
+            moved = 0 if self.last is None else (now - self.last if now >= self.last else now)
+            if moved or self.last is None:
+                self.used += moved
+                self.last = now
+                write_json(self.path, {"used": self.used, "last": self.last, "cap": self.cap, "at": time.time()})
+            return self.used
+
+    def fits(self, n: int) -> None:
+        """Refuses a transfer of `n` bytes the door is about to make when it
+        would pass the cap. It counts nothing itself: the network's counters
+        count it as it moves."""
+        n = max(0, int(n))
+        if self.sync() + n > self.cap:
+            raise DataCapError(self.words(n))
+
+    def over(self) -> bool:
+        return self.sync() >= self.cap
+
+    def words(self, n: int = 0) -> str:
+        need = f", and this needs {n / 1e9:.1f} GB more" if n else ""
+        return (f"this plain machine has moved {self.used / 1e9:.1f} GB of the {self.cap / 1e9:.0f} GB its price covers "
+                f"(everything in and out of it: base models, files, answers, market data){need}: start a new machine to move more")
 
     def state(self) -> dict:
-        with self.lock:
-            return {"usedGb": round(self.used / 1e9, 2), "capGb": round(self.cap / 1e9, 2)}
+        used = self.sync()
+        return {"usedGb": round(used / 1e9, 2), "capGb": round(self.cap / 1e9, 2)}
 
 
 def git_blob_sha1(path: Path) -> str:
@@ -204,10 +250,9 @@ class Models:
             if kept.get("state") == "ready":
                 return {"state": "ready", "bytes": m["bytes"]}
             if self.meter is not None:
-                # On a plain machine: what this fetch will bring in, counted
-                # before it starts (a fetch cut off and started again counts
-                # only what is still missing).
-                self.meter.take(self._missing(m))
+                # On a plain machine: refused before it starts when what it
+                # still has to bring in would pass the machine's data cap.
+                self.meter.fits(self._missing(m))
             t = threading.Thread(target=self._fetch, args=(m,), name=f"fetch-{model_id}", daemon=True)
             self.threads[model_id] = t
             self.progress[model_id] = 0

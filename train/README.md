@@ -69,7 +69,7 @@ A plain GPU machine has no confidential mode: nothing proves what runs on it, an
 - `GET /key` says `"proof": "none"` beside the machine's two keys; `/health` says `"plain": true`. The GPU's mode is said, and nothing is refused for it.
 - An encrypted model goes there only when its owner says so for that machine (`agentgates train load --plain`), after the CLI says the host can read it.
 - It never serves renters, and runs no code of its owner's (`"goal": "code"`): on such a machine every byte in and out is billed by its host.
-- It moves at most the data its price covers through the door (`AGENTGATES_DATA_CAP_GB`: base models fetched, files sent to it and from it), then refuses and says why.
+- It moves at most the data its price covers (`AGENTGATES_DATA_CAP_GB`), counted by its own network's counters: everything in and out, base models, files, answers and the market data a job reads. A transfer that would pass it is refused before it starts; once it is reached the door answers only its state, its lists, a job's log, a stop and a delete, and says why.
 - A machine with anything confidential on it never starts as a plain one.
 
 ## The base models

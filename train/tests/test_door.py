@@ -894,23 +894,56 @@ class PlainDoorTests(DoorCase):
 
     def test_it_moves_at_most_the_data_its_price_covers(self):
         from door.models import DataMeter
-        # A cap of 1,500 bytes: the toy model is about 1,020 bytes.
-        self.door.meter = DataMeter(1500, self.root / "data" / "door" / "meter-test.json")
+        # The machine's network counters, moved by the test: a cap of 1,500 bytes.
+        net = [7_000]
+        meter_file = self.root / "data" / "door" / "meter-test.json"
+        self.door.meter = DataMeter(1500, meter_file, counters=lambda: net[0])
         self.door.models.meter = self.door.meter
-        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
-        used = self.door.meter.used
+        self.assertEqual(self.door.meter.used, 0, "counting starts at the first reading")
         status, body = self.call("POST", "/models/toy-1b/fetch")
         self.assertEqual(status, 202, body)
-        self.assertGreater(self.door.meter.used, used)
-        # More than is left: refused in words, nothing counted.
-        before = self.door.meter.used
+        net[0] += 1_020  # the fetch's bytes, as the network counts them
+        status, body = self.call("GET", "/status")
+        self.assertEqual(body["data"]["usedGb"], 0.0)
+        self.assertEqual(self.door.meter.used, 1_020)
+        # A file that would pass the cap: refused before it moves, nothing counted.
         status, body = self.put_file("big.jsonl", b"x" * 600)
         self.assertEqual((status, body["code"]), (409, "data_cap"))
         self.assertIn("start a new machine", body["error"])
-        self.assertEqual(self.door.meter.used, before)
-        # The count is kept on the disk across a restart of the door.
-        again = DataMeter(1500, self.root / "data" / "door" / "meter-test.json")
-        self.assertEqual(again.used, before)
+        self.assertEqual(self.door.meter.used, 1_020)
+        # One that fits goes in.
+        status, body = self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        self.assertEqual(status, 201, body)
+        # What a job reads on its own (market data) counts too: past the cap,
+        # only state, lists, logs, stops and deletes answer.
+        net[0] += 500
+        self.assertTrue(self.door.meter.over())
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "data_cap"))
+        self.assertIn("everything in and out of it", body["error"])
+        status, body = self.call("POST", "/v1/chat/completions")
+        self.assertEqual((status, body["code"]), (409, "data_cap"))
+        for path in ("/status", "/jobs", "/files", "/models"):
+            self.assertEqual(self.call("GET", path)[0], 200, path)
+        self.assertEqual(self.call("DELETE", "/files/train.jsonl")[0], 200)
+        # Kept on the disk across a restart of the door, and a new network
+        # (the container started again) adds all it reads.
+        again = DataMeter(1500, meter_file, counters=lambda: net[0])
+        self.assertEqual(again.used, 1_520)
+        net[0] = 40
+        self.assertEqual(again.sync(), 1_560)
+
+    def test_its_network_counters_are_every_interface_but_loopback(self):
+        from door.models import net_bytes
+        dev = self.root / "net-dev"
+        dev.write_text(
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo: 9999999 10 0 0 0 0 0 0 9999999 10 0 0 0 0 0 0\n"
+            "  eth0: 1000 5 0 0 0 0 0 0 250 3 0 0 0 0 0 0\n"
+            "  eth1:300 2 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n")
+        self.assertEqual(net_bytes(dev), 1_600)
+        self.assertIsNone(net_bytes(self.root / "no-such-file"))
 
     def test_a_plain_machine_never_serves_renters(self):
         (self.root / "two").mkdir()

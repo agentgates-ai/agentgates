@@ -288,6 +288,9 @@ class Door:
                 raise SystemExit("a plain machine moves at most the data its price covers: give it a cap in whole GB")
             self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json")
             self.models.meter = self.meter
+            # Read every half minute too, so what a job moves on its own is
+            # kept on the disk before a restart of the container could lose it.
+            threading.Thread(target=self._keep_meter, name="data-meter", daemon=True).start()
         self.files = Files(data_root / "files")
         # On a plain machine an opened model goes to its disk: its memory is
         # no more private than its disk there, and a container's shared memory
@@ -393,6 +396,17 @@ class Door:
 
     # ── status ──────────────────────────────────────────────────────────────
 
+    def _keep_meter(self) -> None:
+        while True:
+            time.sleep(30)
+            meter = self.meter
+            if meter is None:
+                return
+            try:
+                meter.sync()
+            except Exception as err:  # a failed read or write is tried again next time
+                print(f"data meter: {err}", flush=True)
+
     def status(self) -> dict:
         usage = shutil.disk_usage(self.root)
         g = self.grant()
@@ -440,7 +454,7 @@ class Handler(BaseHTTPRequestHandler):
         CLI checks (computed once and kept beside it)."""
         size = path.stat().st_size
         if self.door.meter is not None:
-            self.door.meter.take(size)
+            self.door.meter.fits(size)
         mark = path.with_name("." + path.name + ".sha256")
         if mark.exists() and mark.stat().st_mtime >= path.stat().st_mtime:
             digest = mark.read_text().strip()
@@ -617,6 +631,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(409, d.gpu_refusal(), "gpu_not_confidential")
         if d.rent is not None and self.rent_refused(method, seg):
             return self.refuse(409, RENT_WORDS, "rent_machine")
+        # A plain machine past the data its price covers: only its state, its
+        # lists, a job's log, a stop and a delete still answer.
+        if d.meter is not None and not self.small_call(method, seg) and d.meter.over():
+            return self.refuse(409, d.meter.words(), "data_cap")
         try:
             if method == "GET" and seg == ["status"]:
                 return self.send_json(200, d.status())
@@ -679,6 +697,24 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(400, "a number in the query does not parse", "bad_query")
 
     @staticmethod
+    def small_call(method: str, seg: list[str]) -> bool:
+        """A call that moves next to nothing: a read of a state or a list,
+        a job's log, a job's stop, a delete. A file sent back, a file or
+        model taken in, a fetch, a job started, a model served or a chat
+        answered moves data."""
+        if method == "DELETE":
+            return True
+        if method == "POST":
+            return len(seg) == 3 and seg[0] == "jobs" and seg[2] == "stop"
+        if method != "GET":
+            return False
+        if seg[:1] == ["jobs"] and len(seg) >= 4 and seg[2] == "outputs":
+            return False
+        if seg[:1] == ["sealed"] and len(seg) == 3:
+            return False
+        return True
+
+    @staticmethod
     def rent_refused(method: str, seg: list[str]) -> bool:
         """What a machine that serves renters never does: take a file (rows or
         code), a data grant, or a job of any kind. Reading stays open."""
@@ -708,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refuse(411, "send the file with a Content-Length", "length_required")
             length = int(self.headers.get("Content-Length") or 0)
             if d.meter is not None:
-                d.meter.take(length)
+                d.meter.fits(length)
             kept = d.files.put(name, self.rfile, length, self.body_hash() or "")
             self.body_read = True
             return self.send_json(201, {"file": kept})
@@ -741,7 +777,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refuse(411, "send the file with a Content-Length", "length_required")
             length = int(self.headers.get("Content-Length") or 0)
             if d.meter is not None:
-                d.meter.take(length)
+                d.meter.fits(length)
             kept = d.sealed.put(seg[1], seg[2], self.rfile, length, self.body_hash() or "")
             self.body_read = True
             return self.send_json(201, {"sealed": kept})
