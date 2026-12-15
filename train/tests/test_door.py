@@ -826,7 +826,7 @@ class PlainMachineKey:
 class PlainDoorTests(DoorCase):
     """A plain machine (Train your AI session 15): its https key is the one
     it was handed, it has no proof and says so, its GPU's mode is said and
-    nothing is refused for it, it runs no code of its owner's, never serves
+    nothing is refused for it, it runs no code of its owner's, may serve
     renters, and moves at most the data its price covers."""
 
     PIN = "t1" + "cd" * 32
@@ -945,13 +945,49 @@ class PlainDoorTests(DoorCase):
         self.assertEqual(net_bytes(dev), 1_600)
         self.assertIsNone(net_bytes(self.root / "no-such-file"))
 
-    def test_a_plain_machine_never_serves_renters(self):
+    def test_a_plain_machine_may_serve_renters_and_still_runs_no_code(self):
+        (self.root / "rent").mkdir()
+        catalog, files = fake_catalog(self.root / "rent")
+        rent_key = int("77" * 32, 16)
+        door = Door(owner=OWNER, data_root=self.root / "data-rent", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                    downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), tls_pin=self.PIN,
+                    rent_door=agauth.evm_address_of(rent_key), gpu_mode={"cc": "off", "why": "test"}, plain=True, data_cap_gb=1)
+        self.assertEqual(door.rent, agauth.evm_address_of(rent_key).lower())
+        self.assertIsNotNone(door.meter, "the data it moves is capped there too")
+        server = serve(door, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+
+        def call(method, path, key, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"X-Wallet-Auth": agauth.header_for(key, method, path, int(time.time()))}
+            conn.request(method, path, body=body, headers=headers)
+            res = conn.getresponse()
+            raw = res.read()
+            conn.close()
+            return res.status, (json.loads(raw) if raw else {})
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/health")
+            health = json.loads(conn.getresponse().read())
+            conn.close()
+            self.assertEqual((health["plain"], health["rent"]), (True, True))
+            # The AI door reads what is served and the proof, which says plain.
+            self.assertEqual(call("GET", "/serve", rent_key)[0], 200)
+            status, body = call("GET", f"/key?tls={self.PIN}", rent_key)
+            self.assertEqual((status, body["key"]["proof"], body["key"]["plain"]), (200, "none", True))
+            # Nobody's code runs beside the renters' chats: no files, no jobs.
+            status, body = call("PUT", "/files/rows.jsonl?sha256=" + hashlib.sha256(b"x").hexdigest(), OWNER_KEY, b"x")
+            self.assertEqual((status, body["code"]), (409, "rent_machine"))
+            status, body = call("POST", "/jobs?sha256=" + hashlib.sha256(b"{}").hexdigest(), OWNER_KEY, b"{}")
+            self.assertEqual((status, body["code"]), (409, "rent_machine"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_plain_machine_takes_no_confidential_line_and_needs_its_cap(self):
         (self.root / "two").mkdir()
         catalog, files = fake_catalog(self.root / "two")
-        with self.assertRaises(SystemExit):
-            Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
-                 downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), rent_door=agauth.evm_address_of(OTHER_KEY),
-                 plain=True, data_cap_gb=1)
         with self.assertRaises(SystemExit):
             Door(owner=OWNER, data_root=self.root / "data2", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
                  downloader=Downloader(files), machine_key=PlainMachineKey(self.PIN), gpu_must_be_confidential=True, plain=True, data_cap_gb=1)

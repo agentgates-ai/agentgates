@@ -68,9 +68,10 @@ not in confidential mode, and whoever runs the machine can read it. GET /key
 says so beside the machine's two keys (attest.PlainProof), and /health says
 "plain". Its https key is the one its seller handed it, whose fingerprint
 Agentgates recorded when it made the machine; callers hold the door to that.
-It never serves renters, runs no code of the owner's (a job's "code" goal),
-and moves at most the data its price covers through the door (base models
-fetched, files sent to it and from it), then refuses with the reason.
+It may serve renters, who are told its host can read their questions and
+pick it themselves; it runs no code of the owner's (a job's "code" goal),
+and moves at most the data its price covers (everything in and out of it,
+counted by its own network), then refuses with the reason.
 
 A chat whose caller closes its connection before its answer is not answered
 (Train your AI session 14): it leaves the line, or the model stops answering
@@ -261,10 +262,10 @@ class Door:
                 raise SystemExit("AGENTGATES_RENT_DOOR is the AI door's address, never the owner's")
             self.rent = door_key
         # A plain machine (no confidential mode, sold as such): no proof, no
-        # renters, no code of the owner's, and the data it moves capped.
+        # code of the owner's, and the data it moves capped. It may serve
+        # renters: they are told its host can read their questions, and pick
+        # it themselves.
         self.plain = bool(plain)
-        if self.plain and self.rent is not None:
-            raise SystemExit("a plain machine never serves renters: its host could read their chats")
         if self.plain and self.gpu_must_be_confidential:
             raise SystemExit("a plain machine's GPU is not in confidential mode, and nothing is refused for it")
         self.root = data_root

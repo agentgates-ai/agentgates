@@ -81,7 +81,7 @@ def main() -> None:
     except Exception as err:  # noqa: BLE001 - the door serves without it, and says why
         print(f"[door] no machine key: {err}", flush=True)
     gpus = ", ".join(g["name"] for g in door.gpus) or "none"
-    kind = f"serving renters through Agentgates ({door.rent})" if door.rent else ("training, plain (no confidential mode)" if plain else "training")
+    kind = (f"serving renters through Agentgates ({door.rent})" if door.rent else "training") + (", plain (no confidential mode)" if plain else "")
     print(f"[door] Agentgates training machine {door.version}, {kind}: owner {door.owner}, GPUs {gpus} (confidential mode: {door.gpu_mode().get('cc')}), port {port}{' (its own https)' if tls is not None else ''}", flush=True)
     server.serve_forever()
 

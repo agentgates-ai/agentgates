@@ -68,7 +68,8 @@ A plain GPU machine has no confidential mode: nothing proves what runs on it, an
 - The door serves its own https on port 8443 with the key the machine's seller handed it when it made the machine (`AGENTGATES_DOOR_KEY`, removed from the door's settings once read). Agentgates recorded that key's fingerprint before the machine was asked for, and the owner's computer talks to that key alone, so nobody between them and the machine can stand in for it. The machine's host can.
 - `GET /key` says `"proof": "none"` beside the machine's two keys; `/health` says `"plain": true`. The GPU's mode is said, and nothing is refused for it.
 - An encrypted model goes there only when its owner says so for that machine (`agentgates train load --plain`), after the CLI says the host can read it.
-- It never serves renters, and runs no code of its owner's (`"goal": "code"`): on such a machine every byte in and out is billed by its host.
+- It may serve renters (`AGENTGATES_RENT_DOOR`, as on any machine that serves renters). They are told its host can read their questions, and they pick it themselves.
+- It runs no code of its owner's (`"goal": "code"`): on such a machine every byte in and out is billed by its host.
 - It moves at most the data its price covers (`AGENTGATES_DATA_CAP_GB`), counted by its own network's counters: everything in and out, base models, files, answers and the market data a job reads. A transfer that would pass it is refused before it starts; once it is reached the door answers only its state, its lists, a job's log, a stop and a delete, and says why.
 - A machine with anything confidential on it never starts as a plain one.
 
