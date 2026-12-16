@@ -58,10 +58,11 @@ A machine whose setup names Agentgates' AI door (AGENTGATES_RENT_DOOR, an
 address) serves its owner's model to renters: other people's swarms ask it
 through that door, which counts their tokens, charges them and pays the
 owner. Such a machine answers POST /v1/chat/completions and GET /serve to the
-door's signature as well as the owner's, and it trains nothing and runs no
-code of the owner's (files, the data grant and jobs are refused), so nobody
-else's code ever runs beside the renters' chats. Every other call stays the
-owner's.
+door's signature as well as the owner's. It trains with the presets and
+serves its owner like any machine, one at a time (Carlos 2026-12-16: "users
+should be able to use it for whatever they want"), and runs no code of the
+owner's (a job's "code" goal is refused), so nobody else's code ever runs
+beside the renters' chats. Every other call stays the owner's.
 
 A plain machine (AGENTGATES_PLAIN=1, __main__.py) has no proof: its GPU is
 not in confidential mode, and whoever runs the machine can read it. GET /key
@@ -218,8 +219,6 @@ GPU_CHECK_WORDS = ("this machine's GPU did not pass its check when the machine s
 GPU_WAIT_WORDS = ("this machine's GPU has not said yet that it is in confidential mode, so nothing of yours is loaded onto it: "
                   "ask again in a minute, and tell us (Talk to us on agentgates.ai) if it stays so")
 
-RENT_WORDS = ("this machine serves your model to renters through Agentgates, so it trains nothing and runs no code of yours: "
-              "train on a training machine of your own, then list what it trained here")
 
 
 # A machine's own name, as its seller made it (compute-<up to 40 letters and digits>).
@@ -319,6 +318,7 @@ class Door:
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None)
         self.jobs.serving = self.serving.busy
         self.jobs.plain = self.plain
+        self.jobs.rent = self.rent is not None
 
     # ── the grant ───────────────────────────────────────────────────────────
 
@@ -651,8 +651,6 @@ class Handler(BaseHTTPRequestHandler):
         loads = (method == "POST" and (seg == ["jobs"] or seg == ["serve"] or (len(seg) == 3 and seg[0] == "sealed" and seg[2] == "open")))
         if loads and d.gpu_refusal() is not None:
             return self.refuse(409, d.gpu_refusal(), "gpu_not_confidential")
-        if d.rent is not None and self.rent_refused(method, seg):
-            return self.refuse(409, RENT_WORDS, "rent_machine")
         # A plain machine past the data its price covers: only its state, its
         # lists, a job's log, a stop and a delete still answer.
         if d.meter is not None and not self.small_call(method, seg) and d.meter.over():
@@ -735,18 +733,6 @@ class Handler(BaseHTTPRequestHandler):
         if seg[:1] == ["sealed"] and len(seg) == 3:
             return False
         return True
-
-    @staticmethod
-    def rent_refused(method: str, seg: list[str]) -> bool:
-        """What a machine that serves renters never does: take a file (rows or
-        code), a data grant, or a job of any kind. Reading stays open."""
-        if seg[:1] == ["files"] and method in ("PUT", "DELETE"):
-            return True
-        if seg == ["grant"]:
-            return True
-        if seg[:1] == ["jobs"] and method in ("POST", "DELETE"):
-            return True
-        return False
 
     def json_of(self, body: bytes):
         try:

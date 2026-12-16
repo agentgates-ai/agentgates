@@ -43,6 +43,14 @@ from .store import read_json, write_json
 PLAIN_CODE_WORDS = ("this is a plain machine, where every byte in and out is billed by its host, so it runs no code of yours "
                     "(\"goal\": \"code\"): run your own code on a confidential GPU machine, or train here with imitate, prefer or reward")
 
+# What a machine that serves renters says to a job that would run the owner's
+# own code: nobody's code runs beside the renters' questions. It trains with
+# the presets and serves like any machine, one at a time (Carlos 2026-12-16,
+# on a machine bought for one or the other: "users should be able to use it
+# for whatever they want").
+RENT_CODE_WORDS = ("this machine also serves your model to renters through Agentgates, so it runs no code of yours "
+                   "(\"goal\": \"code\"), which would run beside the renters' questions: train here with imitate, prefer or reward")
+
 STOP_GRACE_S = 30
 LOG_PAGE_MAX = 1 << 20
 END_STATES = ("done", "failed", "stopped")
@@ -119,6 +127,9 @@ class Jobs:
         self.serving = None  # () -> the model served or being made ready, or None
         # A plain machine (the door sets it): no code of the owner's runs here.
         self.plain = False
+        # A machine that serves renters (the door sets it): no code of the
+        # owner's runs here either.
+        self.rent = False
         self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
         self.owner = owner
         self.root.mkdir(parents=True, exist_ok=True)
@@ -278,6 +289,8 @@ class Jobs:
                 except (rows.RowError, ValueError) as err:
                     raise JobError(f"{err}", code="bad_rows")
         code = spec.get("code")
+        if goal == "code" and self.rent:
+            raise JobError(RENT_CODE_WORDS, 409, "rent_machine")
         if goal == "code" and self.plain:
             raise JobError(PLAIN_CODE_WORDS, 409, "plain_no_code")
         if goal == "code":

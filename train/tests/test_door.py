@@ -999,10 +999,12 @@ class PlainDoorTests(DoorCase):
             self.assertEqual(call("GET", "/serve", rent_key)[0], 200)
             status, body = call("GET", f"/key?tls={self.PIN}", rent_key)
             self.assertEqual((status, body["key"]["proof"], body["key"]["plain"]), (200, "none", True))
-            # Nobody's code runs beside the renters' chats: no files, no jobs.
+            # It takes its owner's rows like any machine, and nobody's code
+            # runs beside the renters' chats: a code job is refused.
             status, body = call("PUT", "/files/rows.jsonl?sha256=" + hashlib.sha256(b"x").hexdigest(), OWNER_KEY, b"x")
-            self.assertEqual((status, body["code"]), (409, "rent_machine"))
-            status, body = call("POST", "/jobs?sha256=" + hashlib.sha256(b"{}").hexdigest(), OWNER_KEY, b"{}")
+            self.assertEqual(status, 201, body)
+            code_job = json.dumps({"goal": "code", "base": "toy-1b", "code": {"file": "rows.jsonl", "run": "python x.py"}}).encode()
+            status, body = call("POST", "/jobs?sha256=" + hashlib.sha256(code_job).hexdigest(), OWNER_KEY, code_job)
             self.assertEqual((status, body["code"]), (409, "rent_machine"))
         finally:
             server.shutdown()

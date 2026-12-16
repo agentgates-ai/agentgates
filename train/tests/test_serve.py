@@ -527,8 +527,10 @@ class RentCase(ServeCase):
         super().setUp()
         self.server.shutdown()
         self.server.server_close()
+        # It trains too (Carlos 2026-12-16), with the same stand-in trainer.
         self.door = Door(owner=OWNER, data_root=self.root / "data2", catalog=self.catalog, api="http://127.0.0.1:9", version="test",
-                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], downloader=Downloader(self.files), server=self.server_cmd, rent_door=DOOR)
+                         gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=[sys.executable, str(self.root / "fake_trainer.py")],
+                         downloader=Downloader(self.files), server=self.server_cmd, rent_door=DOOR)
         self.server = serve(self.door, 0, "127.0.0.1")
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -565,23 +567,28 @@ class RentTests(RentCase):
         self.assertEqual((status, body["code"]), (403, "not_owner"))
         self.assertEqual(self.serving()["state"], "ready")
 
-    def test_a_machine_that_serves_renters_trains_nothing_and_takes_no_code(self):
+    def test_a_machine_that_serves_renters_also_trains_and_takes_no_code(self):
+        # Carlos 2026-12-16, on a machine bought for one or the other: "users
+        # should be able to use it for whatever they want". It takes rows, a
+        # data grant and a preset's job; the owner's own code never runs
+        # beside the renters' chats.
         status, body = self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
+        self.assertEqual(status, 201, body)
+        status, body = self.post("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "train.jsonl", "run": "python x.py"}})
         self.assertEqual((status, body["code"]), (409, "rent_machine"))
         self.assertIn("runs no code of yours", body["error"])
-        for path, obj in (("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}),
-                          ("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "x.py", "run": "python x.py"}}),
-                          ("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})):
-            status, body = self.post(path, obj)
-            self.assertEqual((status, body["code"]), (409, "rent_machine"), path)
-        grant = b"e30="
-        status, body = self.call("PUT", f"/grant?sha256={hashlib.sha256(grant).hexdigest()}", grant)
-        self.assertEqual((status, body["code"]), (409, "rent_machine"))
-        self.assertEqual(self.call("DELETE", "/files/train.jsonl")[1]["code"], "rent_machine")
-        # Reading stays open to the owner.
-        self.assertEqual(self.call("GET", "/files")[0], 200)
-        self.assertEqual(self.call("GET", "/jobs")[1]["jobs"], [])
-        self.assertEqual(list((self.root / "data2" / "files").glob("*")), [])
+        self.assertEqual(self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})[0], 200)
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual(status, 201, body)
+        end = time.time() + 20
+        while time.time() < end and self.call("GET", f"/jobs/{body['job']['id']}")[1]["job"]["state"] not in ("done", "failed", "stopped"):
+            time.sleep(0.1)
+        self.assertEqual(self.call("GET", f"/jobs/{body['job']['id']}")[1]["job"]["state"], "done")
+        # Then it serves, one at a time: a job waits while a model is served.
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "serving"))
 
     def test_a_training_machine_never_answers_the_ai_door(self):
         # The base class's machine names no AI door.
