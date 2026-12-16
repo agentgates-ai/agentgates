@@ -131,6 +131,9 @@ class Jobs:
         # owner's runs here either.
         self.rent = False
         self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
+        # (job_id, model, base) once a job's model is sealed: the door sends it
+        # to Agentgates' storage when its owner gave it a store grant.
+        self.after_seal = None
         self.owner = owner
         self.root.mkdir(parents=True, exist_ok=True)
         self.models = models
@@ -544,6 +547,12 @@ class Jobs:
                       "sealedBytes": sum(f["sealedBytes"] for f in m["files"]), "seconds": round(time.time() - started, 1),
                       **({"leftOut": m["leftOut"]} if m.get("leftOut") else {})}
             self._log(job_id, f"encrypted to the owner's key {m['to'][:12]}…: model {m['model']}, {len(m['files'])} files, {m['bytes'] / 1e6:.1f} MB")
+            if self.after_seal is not None:
+                try:
+                    base = (self.get(job_id).get("base") or None)
+                    self.after_seal(job_id, m["model"], base if isinstance(base, str) else None)
+                except Exception as hook_err:  # noqa: BLE001 - storing is said in its own state, never the job's
+                    self._log(job_id, f"not sent to storage: {hook_err}")
         except Exception as err:  # noqa: BLE001 - every failure is said in words
             code = getattr(err, "code", "seal_failed")
             sealed = {"state": "failed", "error": str(err)[:300], "code": code}

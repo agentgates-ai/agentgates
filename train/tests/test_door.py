@@ -1595,5 +1595,243 @@ class OwnHttpsServerTests(unittest.TestCase):
                 server.server_close()
 
 
+
+# ── Agentgates' storage (keep.py; Train your AI session 18) ──────────────────
+
+from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS  # noqa: E402
+from door import seal as _S  # noqa: E402
+
+
+class StandInStore:
+    """Our API's three store calls and a bucket, on one local server: links
+    point back at it, as presigned links point at the bucket."""
+
+    def __init__(self, grant: str, parts_for: str | None = None):
+        self.grant = grant
+        self.parts_for = parts_for
+        self.objects: dict[str, bytes] = {}
+        self.parts: dict[str, dict[int, bytes]] = {}
+        self.records: dict[str, dict] = {}
+        self.puts: list[str] = []
+        store = self
+
+        class H(_BH):
+            def log_message(self, *a):
+                pass
+
+            def send(self, status, obj=None, raw=None, headers=None):
+                body = raw if raw is not None else json.dumps(obj or {}).encode()
+                self.send_response(status)
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.headers.get("X-Store-Grant") != store.grant:
+                    return self.send(401, {"error": "no grant", "code": "grant_required"})
+                base = f"http://127.0.0.1:{self.server.server_address[1]}"
+                model = body.get("model")
+                if self.path == "/api/train/store":
+                    links = {}
+                    for f in body["files"]:
+                        key = f"models/{OWNER}/{model}/{f['name']}"
+                        if f["name"] == store.parts_for:
+                            half = f["bytes"] // 2
+                            links[f["name"]] = {"method": "PARTS", "parts": [
+                                {"partNumber": 1, "from": 0, "to": half, "url": f"{base}/bucket/{key}?part=1"},
+                                {"partNumber": 2, "from": half, "to": f["bytes"], "url": f"{base}/bucket/{key}?part=2"},
+                            ]}
+                        else:
+                            links[f["name"]] = {"method": "PUT", "url": f"{base}/bucket/{key}"}
+                    store.records[model] = {"files": body["files"], "state": "storing", "job": body.get("job"), "base": body.get("base")}
+                    return self.send(200, {"model": model, "links": links})
+                if self.path == "/api/train/store/done":
+                    rec = store.records[model]
+                    for name, parts in (body.get("parts") or {}).items():
+                        key = f"models/{OWNER}/{model}/{name}"
+                        store.objects[key] = b"".join(store.parts[key][p["partNumber"]] for p in parts)
+                    for f in rec["files"]:
+                        got = store.objects.get(f"models/{OWNER}/{model}/{f['name']}")
+                        if got is None or len(got) != f["bytes"] or hashlib.sha256(got).hexdigest() != f["sha256"]:
+                            return self.send(409, {"error": f"{f['name']} is not in storage as sent", "code": "file_missing"})
+                    rec["state"] = "stored"
+                    return self.send(200, {"stored": {"model": model, "state": "stored", "keptUntil": "2027-01-15T00:00:00Z", "storedAt": "2026-12-16T00:00:00Z"}})
+                if self.path == "/api/train/store/fetch":
+                    rec = store.records.get(model)
+                    if not rec or rec["state"] != "stored":
+                        return self.send(404, {"error": "no such model", "code": "unknown_model"})
+                    files = sorted(rec["files"], key=lambda f: (f["name"] != _S.MANIFEST, f["name"]))
+                    return self.send(200, {"model": model, "files": [{**f, "url": f"{base}/bucket/models/{OWNER}/{model}/{f['name']}"} for f in files]})
+                return self.send(404, {"error": "no route"})
+
+            def do_PUT(self):
+                data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                path, _, query = self.path.partition("?")
+                key = path[len("/bucket/"):]
+                store.puts.append(key.rsplit("/", 1)[-1] + (f"#{query}" if query else ""))
+                if query.startswith("part="):
+                    store.parts.setdefault(key, {})[int(query[5:])] = data
+                else:
+                    store.objects[key] = data
+                return self.send(200, {}, headers={"ETag": f'"{hashlib.md5(data).hexdigest()}"'})
+
+            def do_GET(self):
+                key = self.path[len("/bucket/"):]
+                data = store.objects.get(key)
+                if data is None:
+                    return self.send(404, {"error": "no object"})
+                return self.send(200, raw=data, headers={"Content-Type": "application/octet-stream"})
+
+        self.server = _TS(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def sealed_model_on(root: Path, owner: str, sizes=(3000, 9000)) -> tuple[str, dict]:
+    """A sealed model's folder in the manifest's shape, with stand-in bytes
+    (the store moves sealed files as they are; nothing here opens them)."""
+    model = "m_" + hashlib.sha256(os.urandom(8)).hexdigest()[:20]
+    chunk = 4096
+    folder = root / "sealed" / model
+    folder.mkdir(parents=True)
+    files = []
+    for i, size in enumerate(sizes):
+        sealed = os.urandom(_S.sealed_size(size, chunk))
+        (folder / f"{i:04d}.sealed").write_bytes(sealed)
+        files.append({"name": f"file{i}.bin", "bytes": size, "sealed": f"{i:04d}.sealed", "sealedBytes": len(sealed), "sha256": hashlib.sha256(sealed).hexdigest()})
+    m = {"v": _S.FORMAT_VERSION, "kind": _S.KIND, "model": model, "owner": owner, "to": "k2.stand-in", "wrap": "v2.stand-in", "chunk": chunk,
+         "files": files, "filesHash": _S.list_hash(chunk, files), "bytes": sum(sizes), "sealedAt": "2026-12-16T00:00:00Z"}
+    (folder / _S.MANIFEST).write_text(json.dumps(m))
+    return model, m
+
+
+class KeepTests(DoorCase):
+    """A model trained here goes to Agentgates' storage with its owner's store
+    grant, and comes back onto another machine of the same owner."""
+
+    def setUp(self):
+        super().setUp()
+        claims = {"address": OWNER, "machine": "cmtrain0000000000000000001", "until": int(time.time()) + 3600, "signature": "0x" + "ab" * 65}
+        self.grant = base64.b64encode(json.dumps(claims).encode()).decode()
+        self.store = StandInStore(self.grant, parts_for="0001.sealed")
+        self.door.api = self.store.url
+
+    def tearDown(self):
+        self.store.close()
+        super().tearDown()
+
+    def give_grant(self, call=None) -> None:
+        body = self.grant.encode()
+        status, out = (call or self.call)("PUT", f"/store-grant?sha256={hashlib.sha256(body).hexdigest()}", body)
+        self.assertEqual(status, 200, out)
+
+    def wait_keep(self, model: str, states=("stored", "fetched", "failed"), call=None) -> dict:
+        end = time.time() + 15
+        while time.time() < end:
+            status, out = (call or self.call)("GET", f"/keep/{model}")
+            if status == 200 and out["keep"]["state"] in states:
+                return out["keep"]
+            time.sleep(0.05)
+        self.fail(f"{model} never reached {states}")
+
+    def test_a_model_goes_to_storage_and_comes_back_onto_another_machine(self):
+        model, m = sealed_model_on(self.root / "data", OWNER)
+        # No grant: nothing goes, in words.
+        status, out = self.call("POST", f"/sealed/{model}/store")
+        self.assertEqual((status, out["code"]), (409, "no_store_grant"))
+        self.give_grant()
+        self.assertEqual(self.call("GET", "/status")[1]["storeGrant"]["machine"], "cmtrain0000000000000000001")
+        status, out = self.call("POST", f"/sealed/{model}/store")
+        self.assertEqual(status, 202, out)
+        kept = self.wait_keep(model)
+        self.assertEqual(kept["state"], "stored", kept)
+        self.assertEqual(kept["keptUntil"], "2027-01-15T00:00:00Z")
+        # Every file went, the large one in its two parts, the manifest last.
+        self.assertEqual(self.store.puts[-1], _S.MANIFEST)
+        self.assertIn("0001.sealed#part=1", self.store.puts)
+        self.assertIn("0001.sealed#part=2", self.store.puts)
+        folder = self.root / "data" / "sealed" / model
+        for name in [_S.MANIFEST, "0000.sealed", "0001.sealed"]:
+            self.assertEqual(self.store.objects[f"models/{OWNER}/{model}/{name}"], (folder / name).read_bytes(), name)
+        # A second machine of the same owner takes it back, every file checked.
+        other = Door(owner=OWNER, data_root=self.root / "data2", catalog=fake_catalog(self.root)[0],
+                     api=self.store.url, version="test", gpus=[{"name": "NVIDIA H200", "memoryGb": 141}], trainer=[sys.executable, "-c", "pass"], downloader=self.downloader)
+        server = serve(other, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            port = server.server_address[1]
+
+            def call2(method, path, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                headers = {"X-Wallet-Auth": agauth.header_for(OWNER_KEY, method, path, int(time.time()))}
+                if body is not None:
+                    headers["Content-Length"] = str(len(body))
+                conn.request(method, path, body=body, headers=headers)
+                res = conn.getresponse()
+                data = res.read()
+                conn.close()
+                return res.status, json.loads(data) if data else None
+
+            status, out = call2("POST", f"/sealed/{model}/fetch")
+            self.assertEqual((status, out["code"]), (409, "no_store_grant"))
+            self.give_grant(call2)
+            status, out = call2("POST", f"/sealed/{model}/fetch")
+            self.assertEqual(status, 202, out)
+            kept = self.wait_keep(model, call=call2)
+            self.assertEqual(kept["state"], "fetched", kept)
+            status, out = call2("GET", f"/sealed/{model}")
+            self.assertTrue(out["sealed"]["complete"], out)
+            # The manifest is kept as the door writes one (the same fields);
+            # every sealed file byte for byte.
+            self.assertEqual(json.loads((self.root / "data2" / "sealed" / model / _S.MANIFEST).read_text()), m)
+            for name in ["0000.sealed", "0001.sealed"]:
+                self.assertEqual((self.root / "data2" / "sealed" / model / name).read_bytes(), (folder / name).read_bytes(), name)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_a_job_s_model_goes_to_storage_by_itself_once_it_is_sealed(self):
+        self.give_grant()
+        model, m = sealed_model_on(self.root / "data", OWNER)
+        # The jobs' hook, as a sealed job calls it.
+        self.door.jobs.after_seal("j_00000000aa", model, "qwen3-4b")
+        kept = self.wait_keep(model)
+        self.assertEqual(kept["state"], "stored", kept)
+        self.assertEqual(self.store.records[model]["job"], "j_00000000aa")
+        self.assertEqual(self.store.records[model]["base"], "qwen3-4b")
+
+    def test_a_store_the_api_refuses_is_said_in_its_state_and_a_foreign_manifest_is_never_kept(self):
+        self.give_grant()
+        model, m = sealed_model_on(self.root / "data", OWNER)
+        self.store.grant = "another grant"
+        self.call("POST", f"/sealed/{model}/store")
+        kept = self.wait_keep(model)
+        self.assertEqual((kept["state"], kept["code"]), ("failed", "grant_required"))
+        # A stored manifest of another owner is refused before any file is kept.
+        self.store.grant = self.grant
+        theirs, tm = sealed_model_on(self.root / "elsewhere", "0x" + "44" * 20)
+        self.store.records[theirs] = {"files": [{"name": _S.MANIFEST, "bytes": len((self.root / "elsewhere" / "sealed" / theirs / _S.MANIFEST).read_bytes()), "sha256": hashlib.sha256((self.root / "elsewhere" / "sealed" / theirs / _S.MANIFEST).read_bytes()).hexdigest()}], "state": "stored"}
+        self.store.objects[f"models/{OWNER}/{theirs}/{_S.MANIFEST}"] = (self.root / "elsewhere" / "sealed" / theirs / _S.MANIFEST).read_bytes()
+        self.call("POST", f"/sealed/{theirs}/fetch")
+        kept = self.wait_keep(theirs)
+        self.assertEqual((kept["state"], kept["code"]), ("failed", "not_owner"))
+        self.assertFalse((self.root / "data" / "sealed" / theirs / _S.MANIFEST).exists())
+
+    def test_the_model_served_is_never_replaced_deleted_or_opened_anew(self):
+        model, m = sealed_model_on(self.root / "data", OWNER)
+        self.door.serving.busy = lambda: model
+        for method, path in (("DELETE", f"/sealed/{model}"), ("POST", f"/sealed/{model}/open?sha256={hashlib.sha256(b'{}').hexdigest()}"), ("PUT", f"/sealed/{model}/0000.sealed?sha256={'0' * 64}")):
+            status, out = self.call(method, path, b"{}" if method != "DELETE" else None)
+            self.assertEqual((status, out["code"]), (409, "serving"), (method, path, out))
+        self.assertTrue((self.root / "data" / "sealed" / model / "0000.sealed").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

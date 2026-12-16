@@ -26,6 +26,10 @@ machine's owner.
   PUT    /sealed/<model>/<file>?sha256=  send a sealed model back: its manifest first, then each file
   DELETE /sealed/<model>            delete one
   POST   /sealed/<model>/open?sha256=    open it with the owner's grant (the CLI makes it)
+  POST   /sealed/<model>/store       send it to Agentgates' storage now (a job's model goes by itself)
+  POST   /sealed/<model>/fetch       take a stored model from Agentgates' storage onto this machine
+  GET    /keep                       what this machine sends to storage or takes from it; GET /keep/<model> one
+  PUT    /store-grant?sha256=<hex>   the store grant: this machine keeps its owner's models in Agentgates' storage
   GET    /opened                    the models opened here; GET /opened/<model> one
   DELETE /opened/<model>            delete an opened model's files
   POST   /serve?sha256=<hex>        serve a model to its owner: one opened here (m_…), a done job's (j_…), or a base model
@@ -102,6 +106,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import agauth
 from .files import FileError, Files
 from .jobs import JobError, Jobs
+from . import keep as K
 from .models import DataCapError, DataMeter, ModelError, Models
 from . import seal as S
 from .seal import SealError
@@ -293,6 +298,9 @@ class Door:
             self._gpu_mode = read_gpu_mode(self.gpus)
         self.nonces = Nonces(data_root / "door" / "nonces.log")
         self.grant_path = data_root / "door" / "grant.json"
+        self.store_grant_path = data_root / "door" / "store-grant.json"
+        self.keep_path = data_root / "door" / "keep.json"
+        self.keep_lock = threading.Lock()
         kwargs = {"downloader": downloader} if downloader else {}
         self.models = Models(catalog, data_root / "models", **kwargs)
         self.meter = None
@@ -317,6 +325,7 @@ class Door:
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None)
         self.jobs.serving = self.serving.busy
+        self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
         self.jobs.plain = self.plain
         self.jobs.rent = self.rent is not None
 
@@ -347,6 +356,108 @@ class Door:
             raise JobError("the data grant is over: the CLI makes a new one", code="bad_grant")
         write_json(self.grant_path, {"header": text, "until": until, "machine": claims.get("machine")})
         return {"until": until, "machine": claims.get("machine")}
+
+    # ── Agentgates' storage (keep.py) ───────────────────────────────────────
+
+    def store_grant(self) -> dict | None:
+        g = read_json(self.store_grant_path)
+        if not g or g.get("until", 0) <= time.time():
+            return None
+        return g
+
+    def put_store_grant(self, body: bytes) -> dict:
+        text = body.decode("ascii", "replace").strip()
+        if len(text) > GRANT_MAX:
+            raise JobError("a store grant is a short signed text", code="bad_grant")
+        try:
+            claims = json.loads(base64.b64decode(text, validate=True).decode("utf-8"))
+        except Exception:
+            raise JobError("the store grant does not parse: the CLI makes it (agentgates train start)", code="bad_grant")
+        if not isinstance(claims, dict) or agauth.owner_key(str(claims.get("address", ""))) != self.owner:
+            raise JobError("the store grant is not the owner's", code="bad_grant")
+        until = claims.get("until")
+        if not isinstance(until, int) or until <= time.time():
+            raise JobError("the store grant is over: the CLI makes a new one", code="bad_grant")
+        write_json(self.store_grant_path, {"header": text, "until": until, "machine": claims.get("machine")})
+        return {"until": until, "machine": claims.get("machine")}
+
+    def keep_states(self) -> dict:
+        return read_json(self.keep_path, {}) or {}
+
+    def keep_state(self, model: str) -> dict | None:
+        return self.keep_states().get(model)
+
+    def _set_keep(self, model: str, **fields) -> dict:
+        with self.keep_lock:
+            states = self.keep_states()
+            cur = {**(states.get(model) or {}), **fields, "model": model, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            states[model] = cur
+            write_json(self.keep_path, states)
+            return cur
+
+    def _keep_running(self, model: str) -> bool:
+        s = self.keep_state(model)
+        return bool(s) and s.get("state") in ("storing", "fetching") and s.get("pid") == os.getpid() and s.get("thread") in {t.name for t in threading.enumerate()}
+
+    def store_model(self, model: str, *, job: str | None = None, base: str | None = None, quiet: bool = False) -> dict:
+        """Sends a sealed model held whole here to Agentgates' storage, in
+        the background. Its state is GET /keep/<model>."""
+        g = self.store_grant()
+        if g is None:
+            if quiet:
+                return {}
+            raise JobError("this machine holds no store grant: the CLI gives it one (agentgates train start, agentgates train store)", 409, "no_store_grant")
+        folder = self.sealed.folder(model)
+        manifest = S.read_manifest(folder)
+        summary = self.sealed.summary(manifest, folder)
+        if not summary.get("complete"):
+            raise JobError(f"model {model} is not whole on this machine: it lacks {len(summary.get('missing') or [])} files", 409, "not_whole")
+        if self._keep_running(model):
+            return self.keep_state(model)
+        name = f"store-{model}"
+        state = self._set_keep(model, state="storing", sent=0, total=summary.get("sealedBytes"), pid=os.getpid(), thread=name, error=None, code=None)
+
+        def run() -> None:
+            try:
+                stored = K.store(self.api, g["header"], folder, manifest, job=job, base=base, progress=lambda sent, total: self._set_keep(model, sent=sent, total=total))
+                self._set_keep(model, state="stored", keptUntil=stored.get("keptUntil"), storedAt=stored.get("storedAt"), error=None, code=None)
+            except Exception as err:  # noqa: BLE001 - said in its state
+                self._set_keep(model, state="failed", error=str(err)[:300], code=getattr(err, "code", "store_failed"))
+
+        threading.Thread(target=run, name=name, daemon=True).start()
+        return state
+
+    def fetch_model(self, model: str) -> dict:
+        """Takes a stored model from Agentgates' storage onto this machine, in
+        the background: its manifest first, each file checked as it lands.
+        Its state is GET /keep/<model>; once it is fetched, the owner's
+        computer grants it as any model here."""
+        g = self.store_grant()
+        if g is None:
+            raise JobError("this machine holds no store grant: the CLI gives it one", 409, "no_store_grant")
+        if not S.MODEL_ID.fullmatch(model or ""):
+            raise JobError(f'"{str(model)[:40]}" is not an encrypted model id (m_ and 20 hex)', 404, "unknown_model")
+        if self.serving.busy() == model:
+            raise JobError(f"{model} is served: it is here already", 409, "serving")
+        if self._keep_running(model):
+            return self.keep_state(model)
+        name = f"fetch-{model}"
+        state = self._set_keep(model, state="fetching", got=0, total=None, pid=os.getpid(), thread=name, error=None, code=None)
+
+        def keep_file(m: str, file: str, stream, length: int, sha256: str) -> None:
+            if self.meter is not None:
+                self.meter.fits(length)
+            self.sealed.put(m, file, stream, length, sha256)
+
+        def run() -> None:
+            try:
+                got = K.fetch(self.api, g["header"], model, keep_file, progress=lambda got, total: self._set_keep(model, got=got, total=total))
+                self._set_keep(model, state="fetched", files=got["files"], total=got["bytes"], error=None, code=None)
+            except Exception as err:  # noqa: BLE001 - said in its state
+                self._set_keep(model, state="failed", error=str(err)[:300], code=getattr(err, "code", "fetch_failed"))
+
+        threading.Thread(target=run, name=name, daemon=True).start()
+        return state
 
     def seal_health(self) -> dict:
         """Whether this machine can prove its seal key: the quote service
@@ -424,6 +535,7 @@ class Door:
     def status(self) -> dict:
         usage = shutil.disk_usage(self.root)
         g = self.grant()
+        sg = self.store_grant()
         current = self.jobs.current()
         return {
             "version": self.version,
@@ -433,6 +545,7 @@ class Door:
             "job": current,
             "serving": self.serving.state(),
             "grant": {"until": g["until"], "machine": g.get("machine")} if g else None,
+            "storeGrant": {"until": sg["until"], "machine": sg.get("machine")} if sg else None,
             "rent": {"door": self.rent} if self.rent else None,
             "gpuMode": self.gpu_mode(),
             **({"plain": True, "data": self.meter.state()} if self.meter is not None else {}),
@@ -666,6 +779,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.files_route(method, seg)
             if method == "PUT" and seg == ["grant"]:
                 return self.send_json(200, d.put_grant(self.read_json_body()))
+            if method == "PUT" and seg == ["store-grant"]:
+                return self.send_json(200, {"storeGrant": d.put_store_grant(self.read_json_body())})
+            if method == "GET" and seg == ["keep"]:
+                return self.send_json(200, {"keep": list(d.keep_states().values())})
+            if method == "GET" and len(seg) == 2 and seg[0] == "keep":
+                kept = d.keep_state(seg[1])
+                if kept is None:
+                    return self.refuse(404, f"nothing of {seg[1][:40]} was sent to storage or taken from it here", "unknown_model")
+                return self.send_json(200, {"keep": kept})
             if method == "POST" and seg == ["jobs"]:
                 return self.send_json(201, {"job": d.jobs.start(self.json_of(self.read_json_body()))})
             if method == "POST" and seg == ["jobs", "check"]:
@@ -774,10 +896,20 @@ class Handler(BaseHTTPRequestHandler):
         if len(seg) == 2 and method == "GET":
             folder = d.sealed.folder(seg[1])
             return self.send_json(200, {"sealed": d.sealed.summary(S.read_manifest(folder), folder)})
+        # The model served (or being made ready) is never replaced, deleted or
+        # opened anew under its name: its listing's fingerprint is taken when
+        # serving starts, and an adapter's files are read minutes later (a
+        # second model's review of session 18, finding 4).
+        if len(seg) >= 2 and method in ("DELETE", "PUT", "POST") and d.serving.busy() == seg[1] and seg[2:] not in (["store"],):
+            return self.refuse(409, f"{seg[1]} is served: stop serving it first (DELETE /serve)", "serving")
         if len(seg) == 2 and method == "DELETE":
             return self.send_json(200, {"deleted": d.sealed.delete(seg[1])})
         if len(seg) == 3 and method == "POST" and seg[2] == "open":
             return self.send_json(202, {"opened": d.sealed.open(seg[1], self.json_of(self.read_json_body()))})
+        if len(seg) == 3 and method == "POST" and seg[2] == "store":
+            return self.send_json(202, {"keep": d.store_model(seg[1])})
+        if len(seg) == 3 and method == "POST" and seg[2] == "fetch":
+            return self.send_json(202, {"keep": d.fetch_model(seg[1])})
         if len(seg) == 3 and method == "GET":
             return self.send_file(d.sealed.file_path(seg[1], seg[2]))
         if len(seg) == 3 and method == "PUT":
@@ -789,7 +921,7 @@ class Handler(BaseHTTPRequestHandler):
             kept = d.sealed.put(seg[1], seg[2], self.rfile, length, self.body_hash() or "")
             self.body_read = True
             return self.send_json(201, {"sealed": kept})
-        return self.refuse(404, "sealed models: GET /sealed, GET|PUT /sealed/<model>/<file>, POST /sealed/<model>/open, DELETE /sealed/<model>", "not_found")
+        return self.refuse(404, "sealed models: GET /sealed, GET|PUT /sealed/<model>/<file>, POST /sealed/<model>/open|store|fetch, DELETE /sealed/<model>", "not_found")
 
     def opened_route(self, method: str, seg: list[str]) -> None:
         d = self.door
