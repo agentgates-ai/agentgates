@@ -501,8 +501,12 @@ class DoorTests(DoorCase):
         here = HERE.parent
         self.assertIn('"use_kernels": False', (here / "trainer" / "run.py").read_text())
         self.assertIn("use_kernels=False", (here / "server" / "serve.py").read_text())
-        dockerfile = (here / "Dockerfile").read_text()
-        self.assertIn("USE_HUB_KERNELS=0", dockerfile)
+        dockerfile = here / "Dockerfile"
+        if dockerfile.exists():
+            self.assertIn("USE_HUB_KERNELS=0", dockerfile.read_text())
+        else:
+            # Inside the image, which holds no Dockerfile: its own environment says it.
+            self.assertEqual(os.environ.get("USE_HUB_KERNELS"), "0")
 
     def test_one_job_at_a_time_and_a_stop_ends_it(self):
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
