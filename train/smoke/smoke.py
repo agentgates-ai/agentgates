@@ -448,9 +448,14 @@ def rented(rent: "Client", files: dict, m_id: str, m: dict, owner_seal, model: s
         state = rent.call("GET", f"/opened/{m_id}")[1]["opened"]["state"]
     if state != "opened":
         return False, f"not opened: {state}"
-    status, body = rent.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS})
+    # It trains too (Carlos 2026-12-16): a preset's job is never refused for
+    # serving renters; the owner's own code is.
+    status, body = rent.post("/jobs", {"goal": "code", "code": {"run": "python3 -c 0"}})
     if status != 409 or body.get("code") != "rent_machine":
-        return False, f"a job was not refused: {status} {body}"
+        return False, f"the owner's own code was not refused: {status} {body}"
+    status, body = rent.post("/jobs", {"goal": "imitate", "base": model, "data": ["imitate.jsonl"], "settings": SETTINGS})
+    if body.get("code") == "rent_machine":
+        return False, f"a preset's job was refused for serving renters: {status} {body}"
     status, body = rent.post("/serve", {"model": m_id})
     if status != 202:
         return False, f"serve refused {status} {body}"
