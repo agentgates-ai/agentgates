@@ -318,7 +318,9 @@ def main(job_path: str) -> None:
         gradient_checkpointing=bool(s.get("gradient_checkpointing", cuda)),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
-        model_init_kwargs={"dtype": dtype},
+        # No kernels from Hugging Face: offline they fail to download and the
+        # model never loads on a GPU (the Dockerfile says why).
+        model_init_kwargs={"dtype": dtype, "use_kernels": False},
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 

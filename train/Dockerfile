@@ -12,12 +12,18 @@ ARG BASE=pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime@sha256:924707fa828f821c9
 FROM ${BASE}
 
 ARG VERSION=dev
+# USE_HUB_KERNELS=0: transformers 5 swaps some of a model's layers for kernels
+# it downloads from Hugging Face whenever the model loads on a GPU. Training
+# and serving run offline, so that download fails and no model loads on any
+# GPU (the first GPU machine, 2026-12-16; a CPU never asks for them, so the
+# build's tests could not see it). PyTorch's own layers are used instead.
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
     HF_HOME=/data/hf \
+    USE_HUB_KERNELS=0 \
     AGENTGATES_TRAIN_DATA=/data \
     AGENTGATES_TRAIN_VERSION=${VERSION}
 # Where a container system hands the GPU's driver to its one container as two

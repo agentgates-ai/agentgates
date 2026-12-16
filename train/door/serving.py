@@ -419,7 +419,9 @@ class Serving:
                 cur.update(state="loading", phase="loading the model into the GPUs' memory", identity=identity)
                 write_json(self.state_path, cur)
             env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}
-            env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"})
+            # USE_HUB_KERNELS: offline, transformers' download of GPU kernels
+            # fails and the model never loads on a GPU (the Dockerfile says why).
+            env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "USE_HUB_KERNELS": "0", "TOKENIZERS_PARALLELISM": "false"})
             with self.log_path.open("ab") as log:
                 proc = subprocess.Popen([*self.worker, str(self.spec_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                         cwd=str(self.dir), env=env, start_new_session=True)

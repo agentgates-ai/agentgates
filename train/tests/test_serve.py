@@ -43,6 +43,10 @@ if mode == "fail":
     print("[serve] not loaded: RuntimeError: a stand-in failure in " + spec["path"], file=sys.stderr, flush=True)
     print(json.dumps({"failed": "RuntimeError: a stand-in failure in " + spec["path"]}), flush=True)
     sys.exit(1)
+if mode == "env":
+    seen = "HF_HUB_OFFLINE=" + os.environ.get("HF_HUB_OFFLINE", "") + " USE_HUB_KERNELS=" + os.environ.get("USE_HUB_KERNELS", "")
+    print(json.dumps({"failed": "env " + seen}), flush=True)
+    sys.exit(1)
 if mode == "slow_load":
     time.sleep(3)
 print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096}), flush=True)
@@ -353,6 +357,15 @@ class ServeTests(ServeCase):
         # A failed serving takes no chat, and does not hold the machine.
         self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]})[1]["code"], "not_serving")
         self.assertIsNone(self.door.serving.busy())
+
+    def test_a_model_is_served_offline_with_no_kernels_from_hugging_face(self):
+        # The serving process loads its model with transformers' GPU kernels
+        # off: offline their download fails and no model loads (2026-12-16).
+        os.environ["FAKE_SERVE"] = "env"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual(s["state"], "failed")
+        self.assertIn("env HF_HUB_OFFLINE=1 USE_HUB_KERNELS=0", s["why"])
 
     def test_the_serving_process_ending_is_said(self):
         os.environ["FAKE_SERVE"] = "die"

@@ -37,6 +37,7 @@ FAKE_TRAINER = r'''
 import json, sys, time, os
 job = json.load(open(sys.argv[1]))
 mode = job["settings"].get("max_steps", 1)
+print("env HF_HUB_OFFLINE=" + os.environ.get("HF_HUB_OFFLINE", "") + " USE_HUB_KERNELS=" + os.environ.get("USE_HUB_KERNELS", ""), flush=True)
 for step in range(1, 3):
     with open(job["progress"], "w") as f:
         json.dump({"step": step, "steps": 2, "epoch": step / 2, "loss": 1.0 / step}, f)
@@ -484,6 +485,24 @@ class DoorTests(DoorCase):
         self.assertEqual(outputs, [{"name": "adapter_model.safetensors", "bytes": 7}])
         part = self.call("GET", f"/jobs/{job['id']}/logs?from=-20&max=10")[1]
         self.assertEqual(len(part["text"]), 10)
+
+    def test_a_job_runs_offline_with_no_kernels_from_hugging_face(self):
+        # On a GPU, transformers downloads kernels from Hugging Face when a
+        # model loads; offline that fails and no model loads (the first GPU
+        # machine, 2026-12-16). A job runs with them off.
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        job = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})[1]["job"]
+        job = self.wait_state(job["id"])
+        self.assertEqual(job["state"], "done", job)
+        logs = self.call("GET", f"/jobs/{job['id']}/logs")[1]["text"]
+        self.assertIn("env HF_HUB_OFFLINE=1 USE_HUB_KERNELS=0", logs)
+
+    def test_the_trainer_and_the_server_load_models_with_no_kernels_from_hugging_face(self):
+        here = HERE.parent
+        self.assertIn('"use_kernels": False', (here / "trainer" / "run.py").read_text())
+        self.assertIn("use_kernels=False", (here / "server" / "serve.py").read_text())
+        dockerfile = (here / "Dockerfile").read_text()
+        self.assertIn("USE_HUB_KERNELS=0", dockerfile)
 
     def test_one_job_at_a_time_and_a_stop_ends_it(self):
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')

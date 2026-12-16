@@ -134,7 +134,10 @@ class Served:
         # (one GPU answers faster than a model split across them), spilling to
         # the next only for a model that does not fit.
         model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
-                                    device_map="sequential" if cuda else None, trust_remote_code=False, **safe)
+                                    device_map="sequential" if cuda else None, trust_remote_code=False,
+                                    # No kernels from Hugging Face: offline they fail to
+                                    # download and no model loads on a GPU (the Dockerfile says why).
+                                    use_kernels=False, **safe)
         if self.method == "lora":
             from peft import PeftModel
 

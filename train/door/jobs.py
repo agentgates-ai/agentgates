@@ -610,6 +610,9 @@ class Jobs:
             "FILES_DIR": str(self.files.root),
             "DATA_DIR": str(data_dir),
             "HF_HUB_OFFLINE": "1" if job["goal"] != "code" else env.get("HF_HUB_OFFLINE", "0"),
+            # Offline, transformers' download of GPU kernels fails and the
+            # model never loads on a GPU (the Dockerfile says why).
+            "USE_HUB_KERNELS": "0" if job["goal"] != "code" else env.get("USE_HUB_KERNELS", "0"),
         })
         if base_dir is not None:
             env["BASE_MODEL_DIR"] = str(base_dir)
