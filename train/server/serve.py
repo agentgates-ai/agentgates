@@ -135,11 +135,21 @@ class Served:
         # Every listed model fits one GPU: "sequential" keeps it on the first
         # (one GPU answers faster than a model split across them), spilling to
         # the next only for a model that does not fit.
+        # The owner's ask: the weights read at 4 bits (NF4, the compute in
+        # bf16), as an adapter trained at 4 bits read them.
+        four = {}
+        if spec.get("quantize") == "4bit":
+            if not cuda:
+                raise RuntimeError("weights read at 4 bits are served on a GPU alone")
+            from transformers import BitsAndBytesConfig
+
+            four = {"quantization_config": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                                                              bnb_4bit_compute_dtype=torch.bfloat16)}
         model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
                                     device_map="sequential" if cuda else None, trust_remote_code=False,
                                     # No kernels from Hugging Face: offline they fail to
                                     # download and no model loads on a GPU (the Dockerfile says why).
-                                    use_kernels=False, **safe)
+                                    use_kernels=False, **safe, **four)
         if self.method == "lora":
             from peft import PeftModel
 

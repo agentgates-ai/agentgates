@@ -135,9 +135,13 @@ class HubTests(unittest.TestCase):
             n = int(billions * 1e9)
             return {"params": n if params else None, "weights_bytes": n * (1 if quantized else 2), "quantized": quantized, "layers": layers, "spreads": spreads}
         self.assertEqual(hub.plan_for(entry(27), [96])["parallel"], "one")
-        self.assertIsNone(hub.plan_for(entry(27), [24, 24]))
+        self.assertIsNone(hub.plan_for(entry(27), [24, 24], bits=16))
+        # Where nothing at full width fits, an adapter on the weights read at
+        # 4 bits, on one GPU (Train your AI session 21).
+        self.assertEqual(hub.plan_for(entry(27), [24, 24]), {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2})
         self.assertEqual(hub.plan_for(entry(8), [24, 24])["parallel"], "replica")
-        self.assertIsNone(hub.plan_for(entry(70, 80), [80, 80]))
+        self.assertIsNone(hub.plan_for(entry(70, 80), [80, 80], bits=16))
+        self.assertEqual(hub.plan_for(entry(70, 80), [80, 80])["bits"], 4)
         self.assertEqual(hub.plan_for(entry(70, 80), [80] * 4)["parallel"], "shard")
         glm_flash = entry(320, 92)
         self.assertEqual(hub.plan_for(glm_flash, [141] * 8)["parallel"], "shard")
@@ -151,9 +155,18 @@ class HubTests(unittest.TestCase):
         # Spread across GPUs: adapters alone, and only an architecture named
         # for it (every weight spread, or one with no layers named, never ran).
         self.assertIsNone(hub.plan_for(entry(27), [80] * 8, "full"))
-        self.assertIsNone(hub.plan_for(entry(70, 80, spreads=False), [80] * 4))
+        self.assertIsNone(hub.plan_for(entry(70, 80, spreads=False), [80] * 4, bits=16))
         self.assertEqual(hub.plan_for({"params": 14_768_307_200, "architecture": "Qwen3ForCausalLM", "layers": 40}, [22, 22])["parallel"], "shard")
-        self.assertIsNone(hub.plan_for({"params": 14_768_307_200, "architecture": "LlavaForConditionalGeneration", "layers": 40}, [22, 22]))
+        self.assertIsNone(hub.plan_for({"params": 14_768_307_200, "architecture": "LlavaForConditionalGeneration", "layers": 40}, [22, 22], bits=16))
+        # 4 bits: asked even where full width fits; never for every weight, a
+        # mixture of experts, or a checkpoint kept at 8 bits; one GPU's room.
+        self.assertEqual(hub.plan_for(entry(8), [80], bits=4), {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 6.0})
+        self.assertIsNone(hub.plan_for(entry(8), [80], "full", bits=4))
+        self.assertIsNone(hub.plan_for({**entry(27), "moe": True}, [24]))
+        self.assertIn("experts", hub.four_bit_problem({**entry(27), "moe": True}))
+        self.assertIsNone(hub.plan_for(entry(27, quantized="fp8"), [24]))
+        self.assertIsNone(hub.plan_for(entry(40), [24]))
+        self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)
 
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):

@@ -50,6 +50,13 @@ FULL_ROOM = 8.0
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2
+# An adapter on weights read at 4 bits (NF4 with its scales, the embeddings
+# and the output layer kept at 16 bits): about 0.6 bytes a parameter, with
+# the same room as at full width. Dense models alone: a mixture of experts
+# keeps its experts' weights at full width there. Train your AI session 21;
+# the first run of each size on its card is what proves it.
+FOUR_BIT_BYTES = 0.6
+BITS = (4, 16)
 # Checkpoints kept at fewer bits that the trainer opens at full width (TRL
 # dequantizes them): any other quantized checkpoint needs a library the image
 # does not hold.
@@ -252,7 +259,36 @@ def train_bytes(entry: dict) -> int:
     return weights * 2 if entry.get("quantized") else weights
 
 
-def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora") -> dict | None:
+def four_bit_problem(entry: dict) -> str | None:
+    """Why an adapter on this model cannot train on its weights read at 4
+    bits, or None."""
+    if entry.get("moe"):
+        return "a mixture of experts keeps its experts' weights at full width at 4 bits"
+    if entry.get("quantized"):
+        return f"its weights are kept as {entry['quantized']}, which is read at full width, not at 4 bits"
+    return None
+
+
+def four_bit_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
+    """An adapter on the weights read at 4 bits, on one GPU (the first of a
+    machine's), or None when it does not fit or the model is not dense."""
+    if not gpus_gb or four_bit_problem(entry):
+        return None
+    need = four_bit_bytes(entry) * LORA_ROOM
+    if need > gpus_gb[0] * 1e9:
+        return None
+    return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1)}
+
+
+def four_bit_bytes(entry: dict) -> int:
+    """The weights' size read at 4 bits (FOUR_BIT_BYTES a parameter)."""
+    params = entry.get("params")
+    if not (isinstance(params, int) and params > 0):
+        params = train_bytes(entry) // 2
+    return int(params * FOUR_BIT_BYTES)
+
+
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None) -> dict | None:
     """How a model trains on a machine with these GPUs (each one's memory in
     GB), or None when it does not fit:
 
@@ -260,11 +296,24 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora") -> dict | 
       replica  each of the machine's GPUs holds a copy, and each trains a share
                of every step;
       shard    the weights are spread across every GPU (FSDP2), each holding
-               its share and the layers being worked on.
+               its share and the layers being worked on;
+      bits 4   an adapter on the weights read at 4 bits, on one GPU, where
+               none of the above fits (or where the settings ask it).
 
     An estimate (scripts/catalog.py's room for one GPU; for a spread model
     each GPU's share of the weights with the same room, plus two layers in
-    full); the first run of each size on its machine is what proves it."""
+    full); the first run of each size on its machine is what proves it.
+    `bits` 16 never reads the weights at 4 bits, 4 always does, None does
+    when nothing at full width fits."""
+    if bits == 4:
+        return four_bit_plan(entry, gpus_gb) if method != "full" else None
+    plan = _plan_full_width(entry, gpus_gb, method)
+    if plan is None and bits is None and method != "full":
+        return four_bit_plan(entry, gpus_gb)
+    return plan
+
+
+def _plan_full_width(entry: dict, gpus_gb: list[float], method: str) -> dict | None:
     if not gpus_gb:
         return None
     n = len(gpus_gb)

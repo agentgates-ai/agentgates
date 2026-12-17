@@ -819,6 +819,9 @@ class OwnHttpsLeaveTests(ServeCase):
         if body is not None:
             headers["Content-Length"] = str(len(body))
         if key is not None:
+            if key == OWNER_KEY and "for=" not in path:
+                # The owner's call names this machine by its https key's pin.
+                path = f"{path}{'&' if '?' in path else '?'}for={self.door.tls_pin}"
             headers["X-Wallet-Auth"] = agauth.header_for(key, method, path, int(time.time()))
         conn.request(method, path, body=body, headers=headers)
         res = conn.getresponse()

@@ -62,6 +62,9 @@ END_STATES = ("done", "failed", "stopped")
 # Each setting a preset takes: (kind, low, high). Anything else is refused.
 SETTINGS = {
     "method": ("choice", ("lora", "full")),
+    # The base weights read at 4 bits for an adapter (16: never; absent: when
+    # nothing at full width fits the machine). Dense models alone.
+    "bits": ("choice", (4, 16)),
     "epochs": ("float", 0.01, 100.0),
     "max_steps": ("int", 1, 10_000_000),
     "learning_rate": ("float", 1e-9, 1e-2),
@@ -105,8 +108,8 @@ def clean_settings(raw) -> dict:
             raise JobError(f'no setting "{key}": the settings are {", ".join(sorted(SETTINGS))}', code="bad_setting")
         kind = rule[0]
         if kind == "choice":
-            if value not in rule[1]:
-                raise JobError(f'"{key}" is one of {", ".join(rule[1])}', code="bad_setting")
+            if isinstance(value, bool) or value not in rule[1]:
+                raise JobError(f'"{key}" is one of {", ".join(str(c) for c in rule[1])}', code="bad_setting")
         elif kind == "bool":
             if not isinstance(value, bool):
                 raise JobError(f'"{key}" is true or false', code="bad_setting")
@@ -347,31 +350,43 @@ class Jobs:
         when it does not fit. A listed model keeps the machines its list
         names (measured or estimated when it was listed)."""
         method = settings.get("method", "lora")
+        bits = settings.get("bits")
         n = len(self.gpus)
         copies = {"parallel": "one" if n == 1 else "replica", "gpus": n}
+        if bits == 4:
+            if method == "full":
+                raise JobError('"bits": 4 trains an adapter on the weights read at 4 bits: leave out "method", or "lora"', code="bad_setting")
+            problem = hub.four_bit_problem(entry)
+            if problem:
+                raise JobError(f"{base} does not train at 4 bits: {problem}", code="bad_setting")
         shape = self._gpu_shape()
         # Each GPU's memory as its kind is sold (the owner's computer decided
         # the purchase on the same number), else as its driver says it.
         kind = shape.split("x", 1)[1] if shape else ""
         sizes = [float(hub.GPU_GB.get(kind) or g.get("memoryGb") or 0) for g in self.gpus]
         listed = self.models.listed(base) is not None
-        if listed and shape and shape in ((entry.get("full_fits") if method == "full" else entry.get("fits")) or []):
+        if bits != 4 and listed and shape and shape in ((entry.get("full_fits") if method == "full" else entry.get("fits")) or []):
             return copies
         if not all(sizes):
             # A GPU of no kind we know, whose memory its driver did not say:
             # a listed model is tried as before, any other is not guessed at.
-            if listed:
+            if listed and bits != 4:
                 return copies
             raise JobError(f"this machine's GPUs did not say their memory, so whether {base} fits is unknown", 409, "gpu_unknown")
-        plan = hub.plan_for(entry, sizes, method)
+        plan = hub.plan_for(entry, sizes, method, bits)
         if plan is not None:
             return plan
         need = hub.train_bytes(entry) * (hub.FULL_ROOM if method == "full" else hub.LORA_ROOM) / 1e9
+        need4 = hub.four_bit_bytes(entry) * hub.LORA_ROOM / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
+        if bits == 4:
+            raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter, more than this machine's GPU holds ({sizes[0]:.0f} GB): "
+                           "a machine with a larger GPU trains it", code="does_not_fit")
         if method == "full":
             raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
-        raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters, more than this machine holds ({have}): "
+        four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits ("bits": 4)'
+        raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "
                        "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
 
     def _check_from(self, model, goal: str, base) -> dict | None:
@@ -515,6 +530,8 @@ class Jobs:
                 plan = job.get("parallel") or {}
                 if plan.get("parallel") == "shard":
                     self._log(job_id, f"it is spread across the machine's {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)")
+                if plan.get("bits") == 4:
+                    self._log(job_id, f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:
@@ -552,6 +569,7 @@ class Jobs:
                 "metrics": str(folder / "metrics.jsonl"),
                 "gpus": len(self.gpus),
                 "parallel": (job.get("parallel") or {}).get("parallel"),
+                "bits": (job.get("parallel") or {}).get("bits") or 16,
                 "image": self.version,
                 "from": job.get("from"),
             }
@@ -732,6 +750,11 @@ class Jobs:
         if self.trainer:
             return [*self.trainer, job_json], str(folder), env
         runner = str(Path(__file__).resolve().parent.parent / "trainer" / "run.py")
+        if (job.get("parallel") or {}).get("bits") == 4:
+            # Read at 4 bits, one GPU holds it: one process, on the first.
+            if len(self.gpus) > 1:
+                env["CUDA_VISIBLE_DEVICES"] = "0"
+            return [sys.executable, runner, job_json], str(folder), env
         if len(self.gpus) > 1:
             launch = ["accelerate", "launch", "--num_processes", str(len(self.gpus)), "--num_machines", "1", "--mixed_precision", "bf16", "--dynamo_backend", "no"]
             if (job.get("parallel") or {}).get("parallel") == "shard":

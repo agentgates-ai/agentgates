@@ -152,7 +152,7 @@ jobs:
         run: docker run --rm -v "$PWD/train/tests:/opt/train/tests:ro" train:check sh -c 'python3 -I /opt/train/tests/check_architectures.py trainer && /opt/engine/bin/python3 -I /opt/train/tests/check_architectures.py engine'
       - name: The inference engine's own Python, inside the image (no GPU, nothing loaded)
         run: |
-          docker run --rm train:check sh -c '/opt/engine/bin/python3 -I /opt/train/server/engine.py --check && python3 -c "import torch, transformers; print(\"trainer:\", torch.__version__, torch.version.cuda, transformers.__version__)" && gcc --version | head -1'
+          docker run --rm train:check sh -c '/opt/engine/bin/python3 -I /opt/train/server/engine.py --check && python3 -c "import torch, transformers; print(\"trainer:\", torch.__version__, torch.version.cuda, transformers.__version__)" && python3 -I -c "import bitsandbytes; print(\"trainer bitsandbytes:\", bitsandbytes.__version__)" && /opt/engine/bin/python3 -I -c "import bitsandbytes; print(\"engine bitsandbytes:\", bitsandbytes.__version__)" && gcc --version | head -1'
           docker image inspect train:check --format "image size: {{.Size}} bytes"
       - name: Every preset on a tiny model of each architecture, on CPU, inside the image
         run: docker run --rm --shm-size=4g -e AGENTGATES_DOOR_QUIET=1 -v "$PWD/train/smoke:/opt/train/smoke:ro" train:check python3 /opt/train/smoke/smoke.py

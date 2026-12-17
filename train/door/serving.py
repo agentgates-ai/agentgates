@@ -449,10 +449,11 @@ class Serving:
         if context is not None and (not isinstance(context, int) or isinstance(context, bool) or not CONTEXT_MIN <= context <= CONTEXT_MAX):
             raise ServeError(f'"context" is how many tokens the engine reads in one chat, prompt and answer together: a whole number from {CONTEXT_MIN} to {CONTEXT_MAX}', code="bad_engine")
         quantize = spec.get("quantize")
-        if quantize not in (None, "fp8"):
-            raise ServeError('"quantize" is "fp8": the engine reads the weights at 8 bits, faster on GPUs that have 8-bit units (RTX PRO 6000, RTX 5090, RTX 4090, H100, H200, B200, B300), its answers close to the full weights\' and not the same', code="bad_engine")
-        if quantize and engine == "transformers":
-            raise ServeError('"quantize" is the engine\'s: transformers reads the weights whole', code="bad_engine")
+        if quantize not in (None, "fp8", "4bit"):
+            raise ServeError('"quantize" is "fp8": the engine reads the weights at 8 bits, faster on GPUs that have 8-bit units (RTX PRO 6000, RTX 5090, RTX 4090, H100, H200, B200, B300), its answers close to the full weights\' and not the same; '
+                             'or "4bit": the weights read at 4 bits, for a model its GPU cannot hold at 8 (the engine reads them so, and transformers too), its answers further from the full weights\'', code="bad_engine")
+        if quantize == "fp8" and engine == "transformers":
+            raise ServeError('"quantize": "fp8" is the engine\'s: transformers reads the weights whole, or at 4 bits ("4bit")', code="bad_engine")
         out = {"engine": engine, "eager": eager, "context": context}
         if quantize:
             out["quantize"] = quantize

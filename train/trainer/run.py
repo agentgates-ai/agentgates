@@ -13,9 +13,12 @@ tools, exactly as it reads it when served, and learns to write the answer, its
 calls in the form its template writes them.
 
 The base model is trained with LoRA adapters by default ("method": "full"
-trains every weight). The result is written to the job's output folder with
-model.json beside it: the base model, its revision and license, the data's
-hashes, the settings and the image that trained it.
+trains every weight). An adapter may train on the base weights read at 4 bits
+(NF4, as QLoRA does: the job's "bits", set by the door when only that fits
+the machine or when the settings ask it), on one GPU. The result is written to
+the job's output folder with model.json beside it: the base model, its
+revision and license, the data's hashes, the settings, the bits the weights
+were read at and the image that trained it.
 
 A job may go on from a model opened on the machine ("from", its folder): an
 adapter goes on with its own shape (rank, alpha, the modules it covers) and
@@ -72,13 +75,22 @@ def planned_steps(goal: str, rows: int, s: dict, devices: int = 1) -> int:
 def memory_line(when: str) -> None:
     """This process's memory, from the kernel: its own (a private copy of
     weights shows here), files mapped (shared between processes), and its
-    peak. On a machine with several GPUs each process says it, so a run
-    shows whether every process held its own copy of the weights."""
+    peak; and its GPU's peak, as PyTorch counts what it held and reserved.
+    On a machine with several GPUs each process says it, so a run shows
+    whether every process held its own copy of the weights."""
     try:
         status = {k: v for k, _, v in (l.partition(":") for l in Path("/proc/self/status").read_text().splitlines())}
         gb = lambda key: int(status.get(key, "0 kB").split()[0]) / 1e6
         say(f"process {os.environ.get('RANK', '0')} {when}: {gb('RssAnon'):.1f} GB of its own, {gb('RssFile'):.1f} GB of files mapped, peak {gb('VmHWM'):.1f} GB")
     except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            say(f"process {os.environ.get('RANK', '0')} {when}: its GPU's peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB held, "
+                f"{torch.cuda.max_memory_reserved() / 1e9:.1f} GB reserved, of {torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 1e9:.1f} GB")
+    except Exception:  # noqa: BLE001 - a line of the log, never the job
         pass
 
 
@@ -255,12 +267,25 @@ def main(job_path: str) -> None:
     if "learning_rate" not in job.get("settings", {}) and method == "full":
         s["learning_rate"] = s["full_learning_rate"]
     start_from = job.get("from") or None
+    # The base weights read at 4 bits (NF4 with its own scales, the compute in
+    # bf16), for an adapter on one GPU: set by the door's plan.
+    bits = int(job.get("bits") or 16)
+    quantization = None
+    if bits == 4:
+        if method != "lora":
+            raise SystemExit("at 4 bits an adapter trains: every weight trains at full width")
+        if not cuda:
+            raise SystemExit("weights read at 4 bits train on a GPU alone")
+        from transformers import BitsAndBytesConfig
+
+        quantization = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                                          bnb_4bit_compute_dtype=torch.bfloat16)
     # "shard": the model spread across every GPU (FSDP2, set by the door's
     # launch), which also works out activations again on the way back, so
     # the trainer's own gradient checkpointing stays off.
     shard = job.get("parallel") == "shard"
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
-    say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}, "
+    say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{', its weights read at 4 bits' if bits == 4 else ''}, "
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
 
@@ -355,12 +380,14 @@ def main(job_path: str) -> None:
         from trl import SFTConfig, SFTTrainer
 
         args = SFTConfig(max_length=int(s["max_length"]), **common)
-        trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+        trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+                             **({"quantization_config": quantization} if quantization is not None else {}))
     elif goal == "prefer":
         from trl import DPOConfig, DPOTrainer
 
         args = DPOConfig(max_length=int(s["max_length"]), beta=float(s["beta"]), **common)
-        trainer = DPOTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+        trainer = DPOTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+                             **({"quantization_config": quantization} if quantization is not None else {}))
     else:
         from trl import GRPOConfig, GRPOTrainer
 
@@ -384,7 +411,8 @@ def main(job_path: str) -> None:
             chat_template_kwargs={"enable_thinking": False},
             **common,
         )
-        trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks)
+        trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+                              **({"quantization_config": quantization} if quantization is not None else {}))
 
     if go_on_adapter:
         from peft import set_peft_model_state_dict
@@ -411,6 +439,7 @@ def main(job_path: str) -> None:
             "image": job.get("image"),
             "goal": goal,
             "method": method,
+            "bits": bits,
             "base": job["base"],
             "from": start_from["model"] if start_from else None,
             "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],

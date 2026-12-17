@@ -42,7 +42,11 @@ machine's owner.
 Every call but /health carries X-Wallet-Auth signed by the owner over its
 method, its path with the query, a nonce used once, and a time within five
 minutes. A call with a body names the body's sha256 in its query, so the
-signature covers the body too.
+signature covers the body too. An owner's call names the machine it is for
+in its query, under the same signature: for=<the pin of the door's https
+key> where the door serves its own https, for=<the machine's app id> behind
+a provider's gateway. A call named for another machine, or for none, is
+refused, so a call one machine's host saw is answered on no other.
 
 Where the door serves its own https (a machine with no gateway in front of
 it, tlsdoor.py), a call may name the https key it sees in its query
@@ -235,13 +239,15 @@ GPU_WAIT_WORDS = ("this machine's GPU has not said yet that it is in confidentia
 
 # A machine's own name, as its seller made it (compute-<up to 40 letters and digits>).
 MACHINE_NAME = re.compile(r"compute-[a-z0-9]{1,40}")
+# A machine's app id, as its quote service and its gateway address name it.
+APP_ID = re.compile(r"[0-9a-f]{40}")
 
 
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
                  watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
                  plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None, engine: list[str] | None | str = "image",
-                 hub_get=None):
+                 hub_get=None, app_id: str | None = None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -293,6 +299,24 @@ class Door:
             if not MACHINE_NAME.fullmatch(machine_name):
                 raise SystemExit("AGENTGATES_MACHINE_NAME is the machine's own name, compute- and up to 40 letters and digits")
             self.machine_name = machine_name
+        # What an owner's call is signed for (`for=` under its signature, Train
+        # your AI session 21): the pin of the door's own https key where it
+        # serves https itself, else the machine's app id where a quote service
+        # names it (a machine behind its provider's gateway). A call signed for
+        # another machine, or for none, is refused before its nonce is taken,
+        # so a call one machine's host saw is answered on no other machine of
+        # the same owner. A door that knows neither (one run by hand) checks
+        # nothing.
+        self._app_id = None
+        if app_id is not None:
+            app_id = app_id.strip().lower().removeprefix("0x")
+            if not APP_ID.fullmatch(app_id):
+                raise SystemExit("an app id is 40 hex digits")
+            self._app_id = app_id
+        self._dstack_socket = os.environ.get("AGENTGATES_DSTACK_SOCKET", S.DSTACK_SOCKET)
+        self._app_id_from_service = self._app_id is None and tls_pin is None and os.path.exists(self._dstack_socket)
+        self._app_id_lock = threading.Lock()
+        self._app_id_asked = 0.0
         self.root = data_root
         self.version = version
         self.api = api.rstrip("/")
@@ -488,6 +512,31 @@ class Door:
             return self.sealed.machine_key().health()
         except SealError as err:
             return {"quote": False, "why": str(err)[:200]}
+
+    def own_names(self) -> set[str] | None:
+        """What an owner's call may be signed for: this door's https key's pin
+        where it serves https itself, else its app id; an empty set where it
+        knows neither; None while the quote service has not said the app id
+        (asked again at most every five seconds)."""
+        if self.tls_pin is not None:
+            return {self.tls_pin}
+        if self._app_id is not None:
+            return {self._app_id}
+        if not self._app_id_from_service:
+            return set()
+        with self._app_id_lock:
+            if self._app_id is None and time.time() - self._app_id_asked >= 5:
+                self._app_id_asked = time.time()
+                try:
+                    info = S.dstack_call("/Info", {}, self._dstack_socket)
+                    app = str(info.get("app_id") or "").strip().lower().removeprefix("0x")
+                    if APP_ID.fullmatch(app):
+                        self._app_id = app
+                    else:
+                        print(f"[door] the quote service names no app id: {app[:60]!r}", flush=True)
+                except (OSError, ValueError, SealError) as err:
+                    print(f"[door] the quote service did not say this machine's app id: {err}", flush=True)
+            return {self._app_id} if self._app_id is not None else None
 
     def gpu_mode(self) -> dict:
         """The GPU's confidential mode as it was last read. While it is not
@@ -760,6 +809,24 @@ class Handler(BaseHTTPRequestHandler):
         if not agauth.signature_holds(claims, self.command, self.path):
             self.refuse(401, "the signature does not hold for this call", "bad_signature")
             return None
+        # An owner's call names the machine it is for, under its signature:
+        # one named for another machine, or for none, is refused before its
+        # nonce is taken, so a call another machine's host saw is spent there
+        # alone.
+        if signer == "owner":
+            names = self.door.own_names()
+            if names is None:
+                self.refuse(503, "this machine has not read its own name from its quote service yet: ask again in a minute", "machine_name_unknown")
+                return None
+            if names:
+                named_for = (parse_qs(urlsplit(self.path).query).get("for") or [None])[0]
+                if named_for is None:
+                    self.refuse(403, "this machine answers only calls signed for it, and this one names no machine: update the Agentgates CLI "
+                                "(agentgates update), then run it again", "machine_unnamed")
+                    return None
+                if named_for not in names:
+                    self.refuse(403, "this call is signed for another machine", "wrong_machine")
+                    return None
         # A call of the AI door names the machine it is for, under its
         # signature: one named for another machine is refused before its nonce
         # is taken, so its host cannot spend it here.

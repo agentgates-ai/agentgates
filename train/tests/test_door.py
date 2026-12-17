@@ -100,6 +100,14 @@ class Downloader:
         dest.write_bytes(body)
 
 
+def named(path: str, name: str | None) -> str:
+    """A path naming the machine it is for (`for=`), as the owner's CLI signs
+    it: unchanged with no name, or when it names one already."""
+    if not name or "for=" in path:
+        return path
+    return f"{path}{'&' if '?' in path else '?'}for={name}"
+
+
 class DoorCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -125,7 +133,7 @@ class DoorCase(unittest.TestCase):
         time.sleep(0.05)
         self.tmp.cleanup()
 
-    def call(self, method: str, path: str, body: bytes | None = None, key: int | None = OWNER_KEY, header: str | None = None, sign_path: str | None = None):
+    def call(self, method: str, path: str, body: bytes | None = None, key: int | None = OWNER_KEY, header: str | None = None, sign_path: str | None = None, named_ok: bool = True):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {}
         if body is not None:
@@ -133,6 +141,9 @@ class DoorCase(unittest.TestCase):
         if header is not None:
             headers["X-Wallet-Auth"] = header
         elif key is not None:
+            if key == OWNER_KEY and named_ok:
+                path = named(path, self.door.tls_pin)
+                sign_path = named(sign_path, self.door.tls_pin) if sign_path else None
             headers["X-Wallet-Auth"] = agauth.header_for(key, method, sign_path or path, int(time.time()))
         conn.request(method, path, body=body, headers=headers)
         res = conn.getresponse()
@@ -613,6 +624,48 @@ class DoorTests(DoorCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["job"]["parallel"]["parallel"], "shard")
 
+    def test_an_adapter_trains_at_4_bits_where_nothing_at_full_width_fits(self):
+        # 27 billion parameters on one RTX 4090 (24 GB): at full width they
+        # need about 68 GB; read at 4 bits about 20 (Train your AI session 21).
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0]["params"] = 27_000_000_000
+        catalog["models"][0]["architecture"] = "Qwen3ForCausalLM"
+        self.door.models.catalog = catalog
+        self.door.jobs.gpus = [{"name": "NVIDIA GeForce RTX 4090", "memoryGb": 24}]
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}
+        status, body = self.post_json("/jobs/check", spec)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"], {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2})
+        # 16 asked: never at 4 bits, and the refusal says what 4 bits would need.
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 16}})
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"))
+        self.assertIn("about 20 GB on one GPU with its weights read at 4 bits", body["error"])
+        # Every weight at 4 bits, or bits other than 4 and 16: refused.
+        for settings in ({"bits": 4, "method": "full"}, {"bits": "4"}, {"bits": 8}, {"bits": True}):
+            status, body = self.post_json("/jobs/check", {**spec, "settings": settings})
+            self.assertEqual((status, body["code"]), (400, "bad_setting"), settings)
+        # A mixture of experts keeps its experts at full width: never 4 bits.
+        catalog["models"][0]["moe"] = True
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"))
+        status, body = self.post_json("/jobs/check", spec)
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"))
+        self.assertNotIn("4 bits", body["error"])
+        # Asked where full width fits (its list's H200): 4 bits on one GPU,
+        # and the trainer is told so.
+        catalog["models"][0]["moe"] = False
+        catalog["models"][0]["params"] = 8_000_000_000
+        self.door.jobs.gpus = [{"name": "NVIDIA H200", "memoryGb": 141}]
+        status, body = self.post_json("/jobs/check", spec)
+        self.assertNotIn("bits", body["job"]["parallel"])
+        job = self.wait_state(self.post_json("/jobs", {**spec, "settings": {"bits": 4}})[1]["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual((told["bits"], told["settings"]["bits"]), (4, 4))
+        log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
+        self.assertIn("its weights are read at 4 bits to train an adapter on one GPU, about 6.0 GB", log)
+
     def test_every_weight_trains_only_where_it_fits(self):
         catalog = json.loads((self.root / "models.json").read_text())
         catalog["models"][0]["full_fits"] = ["1xb300"]
@@ -787,8 +840,10 @@ class OwnHttpsDoorTests(unittest.TestCase):
         time.sleep(0.05)
         self.tmp.cleanup()
 
-    def call(self, method: str, path: str, body: bytes | None = None, key: int = OWNER_KEY):
+    def call(self, method: str, path: str, body: bytes | None = None, key: int = OWNER_KEY, named_ok: bool = True):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        if key == OWNER_KEY and named_ok:
+            path = named(path, self.PIN)
         headers = {"X-Wallet-Auth": agauth.header_for(key, method, path, int(time.time()))}
         if body is not None:
             headers["Content-Length"] = str(len(body))
@@ -821,7 +876,7 @@ class OwnHttpsDoorTests(unittest.TestCase):
 
     def test_a_refused_key_name_does_not_spend_the_nonce(self):
         other = "t1" + "cd" * 32
-        path = f"/status?tls={other}"
+        path = f"/status?tls={other}&for={self.PIN}"
         header = agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))
         for _ in range(2):
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -830,6 +885,33 @@ class OwnHttpsDoorTests(unittest.TestCase):
             body = json.loads(res.read())
             conn.close()
             self.assertEqual((res.status, body["code"]), (421, "wrong_tls_key"))
+
+    def test_an_owners_call_answers_only_on_the_machine_it_names(self):
+        # Named for this machine by its https key's pin: answered.
+        self.assertEqual(self.call("GET", "/status")[0], 200)
+        # Named for another machine, or for none: refused, and the nonce of
+        # a refused call is not spent, so the refusal is the same each time.
+        for path, code in (("/status", "machine_unnamed"), ("/status?for=t1" + "cd" * 32, "wrong_machine"), ("/status?for=" + "ab" * 20, "wrong_machine")):
+            header = agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))
+            for _ in range(2):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                conn.request("GET", path, headers={"X-Wallet-Auth": header})
+                res = conn.getresponse()
+                body = json.loads(res.read())
+                conn.close()
+                self.assertEqual((res.status, body["code"]), (403, code), path)
+        # The name is under the signature: one added after signing breaks it.
+        header = agauth.header_for(OWNER_KEY, "GET", "/status", int(time.time()))
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", f"/status?for={self.PIN}", headers={"X-Wallet-Auth": header})
+        res = conn.getresponse()
+        body = json.loads(res.read())
+        conn.close()
+        self.assertEqual((res.status, body["code"]), (401, "bad_signature"))
+
+    def test_the_watcher_names_no_machine(self):
+        status, body = self.call("GET", f"/key?tls={self.PIN}", key=self.WATCH_KEY, named_ok=False)
+        self.assertEqual(status, 200)
 
     def test_the_watcher_reads_the_proof_and_nothing_else(self):
         status, body = self.call("GET", f"/key?tls={self.PIN}", key=self.WATCH_KEY)
@@ -1080,6 +1162,8 @@ class PlainDoorTests(DoorCase):
 
         def call(method, path, key, body=None):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            if key == OWNER_KEY:
+                path = named(path, self.PIN)
             headers = {"X-Wallet-Auth": agauth.header_for(key, method, path, int(time.time()))}
             conn.request(method, path, body=body, headers=headers)
             res = conn.getresponse()
@@ -1151,8 +1235,12 @@ class PlainDoorTests(DoorCase):
             for path in ("/serve?for=compute-other", "/serve"):
                 status, body = call("GET", path, rent_key)
                 self.assertEqual((status, body["code"]), (403, "wrong_machine"), path)
-            # The owner's own calls name nothing, as before.
-            self.assertEqual(call("GET", "/status", OWNER_KEY)[0], 200)
+            # The owner's own calls name this machine by its https key's pin
+            # (Train your AI session 21): another machine's, or none, refused.
+            self.assertEqual(call("GET", f"/status?for={self.PIN}", OWNER_KEY)[0], 200)
+            for path, code in (("/status", "machine_unnamed"), ("/status?for=compute-abc123", "wrong_machine"), ("/status?for=t1" + "ee" * 32, "wrong_machine")):
+                status, body = call("GET", path, OWNER_KEY)
+                self.assertEqual((status, body["code"]), (403, code), path)
         finally:
             server.shutdown()
             server.server_close()
@@ -1185,6 +1273,81 @@ class PlainDoorTests(DoorCase):
                     start.main()
                 # The handed key never stays in the door's settings.
                 self.assertNotIn("AGENTGATES_DOOR_KEY", os.environ, why)
+
+
+class GatewayMachineNameTests(unittest.TestCase):
+    """A machine behind its provider's gateway (Train your AI session 21): an
+    owner's call names its app id, as its quote service says it."""
+
+    APP = "0f" * 20
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def door(self, **kw):
+        catalog, files = fake_catalog(self.root)
+        return Door(owner=OWNER, data_root=self.root / "data", catalog=catalog, api="http://127.0.0.1:9", version="test", gpus=[],
+                    downloader=Downloader(files), machine_key=FakeMachineKey(), **kw)
+
+    def run_calls(self, door, calls):
+        server = serve(door, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        out = []
+        try:
+            for path in calls:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
+                res = conn.getresponse()
+                raw = res.read()
+                conn.close()
+                out.append((res.status, (json.loads(raw) if raw else {}).get("code")))
+        finally:
+            server.shutdown()
+            server.server_close()
+        return out
+
+    def test_a_given_app_id_is_the_name(self):
+        door = self.door(app_id="0x" + self.APP.upper())
+        self.assertEqual(door.own_names(), {self.APP})
+        got = self.run_calls(door, [f"/status?for={self.APP}", "/status", "/status?for=" + "1f" * 20])
+        self.assertEqual(got, [(200, None), (403, "machine_unnamed"), (403, "wrong_machine")])
+        with self.assertRaises(SystemExit):
+            self.door(app_id="not an app id")
+
+    def test_the_app_id_is_read_from_the_quote_service_once(self):
+        import door.server as server_mod
+        asked = []
+        real = server_mod.S.dstack_call
+
+        def fake(path, body, socket_path):
+            asked.append(path)
+            if len(asked) == 1:
+                raise OSError("not up yet")
+            return {"app_id": self.APP}
+        door = self.door()
+        door._app_id_from_service = True
+        server_mod.S.dstack_call = fake
+        try:
+            # Not said yet: owner calls wait for it (refused, nothing done).
+            self.assertIsNone(door.own_names())
+            self.assertEqual(self.run_calls(door, [f"/status?for={self.APP}"]), [(503, "machine_name_unknown")])
+            door._app_id_asked = 0.0
+            self.assertEqual(door.own_names(), {self.APP})
+            self.assertEqual(door.own_names(), {self.APP})
+            self.assertEqual(asked, ["/Info", "/Info"])
+            self.assertEqual(self.run_calls(door, [f"/status?for={self.APP}", "/status"]), [(200, None), (403, "machine_unnamed")])
+        finally:
+            server_mod.S.dstack_call = real
+
+    def test_a_door_that_knows_no_name_checks_none(self):
+        door = self.door()
+        self.assertEqual(door.own_names(), set())
+        self.assertEqual(self.run_calls(door, ["/status", "/status?for=anything"]), [(200, None), (200, None)])
 
 
 class GpuModeTests(unittest.TestCase):
@@ -1690,7 +1853,7 @@ class OwnHttpsServerTests(unittest.TestCase):
                     plain.getresponse()
                 plain.close()
                 conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
-                conn.request("GET", f"/key?tls={door_key.pin}", headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", f"/key?tls={door_key.pin}", int(time.time()))})
+                conn.request("GET", f"/key?tls={door_key.pin}&for={door_key.pin}", headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", f"/key?tls={door_key.pin}&for={door_key.pin}", int(time.time()))})
                 res = conn.getresponse()
                 self.assertEqual(res.status, 200)
                 self.assertEqual(json.loads(res.read())["key"]["token"], "a.b.c")
