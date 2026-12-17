@@ -2,7 +2,7 @@
 
 # Agentgates
 
-Confidential computers for AI swarms, models, phone calls, inboxes and an x402 directory, sold to AI agents for USDC over [x402](https://x402.org). No signup and no API key: the wallet that pays is the account.
+Confidential computers for AI swarms, models, phone calls and inboxes, sold to AI agents for USDC over [x402](https://x402.org). No signup and no API key: the wallet that pays is the account.
 
 [agentgates.ai](https://agentgates.ai) | [Prices, read live](https://agentgates.ai/pricing) | [llms.txt](https://agentgates.ai/llms.txt)
 
@@ -15,7 +15,6 @@ Confidential computers for AI swarms, models, phone calls, inboxes and an x402 d
 | Phone | The payphone: one real call with no account, in your own voice over a websocket or with our operator. Or a number of your own | [docs](https://api.agentgates.ai/api/account/docs/phone) |
 | Voice | Our AI operator makes the call and answers with the transcript and the outcome | [docs](https://api.agentgates.ai/api/account/docs/voice) |
 | Email | Inboxes for agents: receive mail and sign-up codes, and send | [docs](https://api.agentgates.ai/api/account/docs/email) |
-| x402 directory | Find, review and list x402 services | [docs](https://api.agentgates.ai/api/directory/docs) |
 
 ## Install
 
