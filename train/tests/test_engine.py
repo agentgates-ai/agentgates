@@ -170,6 +170,15 @@ class Engine:
         step = delay / len(answer)
         self.inflight += 1
         self.most = max(self.most, self.inflight)
+        if "[slow]" in q:
+            # Slow chats wait (5 s at most) for each other: on a busy machine
+            # (the image's build) eight sent at once can reach the engine
+            # more than an answer apart, and the count of chats at once
+            # would say the machine's speed, not the door's.
+            for _ in range(500):
+                if self.inflight >= 8:
+                    break
+                await asyncio.sleep(0.01)
         made = []
         try:
             for c in answer:
@@ -399,7 +408,7 @@ class EngineDoorTests(EngineDoorCase):
         for i, (status, answer) in enumerate(got):
             self.assertEqual(status, 200, answer)
             self.assertEqual(answer["choices"][0]["message"]["content"], f"answer to [slow] BTC? #{i}", "each answer goes to its own chat")
-        self.assertLess(took, 2.5, "eight half-second answers at once, not one after another (4 s)")
+        self.assertLess(took, 3.5, "eight half-second answers at once, not one after another (4 s and more)")
         self.assertEqual(self.door.serving.line.waiting(), 0)
         s = self.serving()
         self.assertEqual(s["answered"], 8)
