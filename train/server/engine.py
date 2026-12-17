@@ -124,6 +124,12 @@ def engine_env(cache: Path) -> None:
         "XDG_CACHE_HOME": str(cache / "xdg"),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "VLLM_USE_FLASHINFER_SAMPLER": "0",
+        # Across several GPUs vLLM sums each layer's parts with FlashInfer's
+        # all-reduce, which it turns on without the check FlashInfer's other
+        # kernels have and which compiles itself at the first start: on 4
+        # H200s it stopped the engine ("Could not find nvcc", Train your AI
+        # session 22, proof 1a). vLLM's own all-reduce instead.
+        "VLLM_ALLREDUCE_USE_FLASHINFER": "0",
     }
     for k, v in env.items():
         os.environ[k] = v

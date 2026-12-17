@@ -179,9 +179,10 @@ class HubTests(unittest.TestCase):
         # Spread across GPUs, a mixture whose experts stay whole on their GPU
         # (its model type keeps them so, its experts divide by the GPUs)
         # holds its share and two layers; one whose experts are gathered
-        # (its adapter trains them) holds eight layers' worth beside its
+        # (its adapter trains them) holds twelve layers' worth beside its
         # share (Train your AI session 22, proof 1a: GLM-4.5 Air on four 80
-        # GB GPUs ran out of memory where two were counted).
+        # GB GPUs ran out of memory where two were counted; on four H200s it
+        # reserved about eleven layers' worth).
         glm53 = {"params": 321_323_031_390, "layers": 45, "moe": True, "experts": 288, "model_type": "glm5_next",
                  "architecture": "Glm5NextForConditionalGeneration"}
         air = {"params": 110_468_824_832, "layers": 46, "moe": True, "experts": 128, "model_type": "glm4_moe",
@@ -197,11 +198,12 @@ class HubTests(unittest.TestCase):
         # GLM-5.3 Flash on 8 H200s: its experts whole, about 129 GB a GPU.
         self.assertEqual(hub.plan_for(glm53, [141] * 8), {"parallel": "shard", "gpus": 8, "perGpuGb": 129.0})
         self.assertIsNone(hub.plan_for({**glm53, "experts": 100}, [141] * 8))
-        # GLM-4.5 Air, its experts gathered: not on four 80 GB GPUs (proof
-        # 1a's first run), on eight, and on four of 141 GB.
+        # GLM-4.5 Air, its experts gathered: not on four or eight 80 GB GPUs
+        # (proof 1a's first run ran out of memory on four; eight hold a
+        # smaller share and the same gathered layers), on four of 141 GB.
         self.assertIsNone(hub.plan_for(air, [80] * 4, bits=16))
-        self.assertEqual(hub.plan_for(air, [80] * 8)["parallel"], "shard")
-        self.assertEqual(hub.plan_for(air, [141] * 4)["parallel"], "shard")
+        self.assertIsNone(hub.plan_for(air, [80] * 8, bits=16))
+        self.assertEqual(hub.plan_for(air, [141] * 4), {"parallel": "shard", "gpus": 4, "perGpuGb": 126.7})
         # Qwen3.6 35B-A3B on two 80 GB GPUs: its experts whole.
         self.assertEqual(hub.plan_for(qwen36, [80] * 2)["parallel"], "shard")
         self.assertTrue(hub.experts_whole(qwen36, 2))

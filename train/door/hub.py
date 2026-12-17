@@ -52,10 +52,11 @@ FULL_ROOM = 8.0
 LAYERS_HELD = 2
 # A mixture of experts whose experts are gathered with their layer (its
 # adapter trains them, or its code keeps none whole): each GPU holds that
-# many layers' worth beside its share. GLM-4.5 Air on four 80 GB GPUs needed
-# more than five (25 GB beside its 55 GB share, 4.7 GB a layer) and ran out
-# of memory where two were counted (Train your AI session 22, proof 1a).
-LAYERS_HELD_GATHERED = 8
+# many layers' worth beside its share. GLM-4.5 Air on four 80 GB GPUs ran
+# out of memory where two were counted; on four H200s it held 98.2 GB and
+# reserved 109.5 GB at most beside a 55.2 GB share (4.8 GB a layer), about
+# eleven layers' worth (Train your AI session 22, proof 1a).
+LAYERS_HELD_GATHERED = 12
 # An adapter on weights read at 4 bits (NF4 with its scales, the embeddings
 # and the output layer kept at 16 bits): about 0.6 bytes a parameter, with
 # the same room as at full width. Dense models alone: a mixture of experts
