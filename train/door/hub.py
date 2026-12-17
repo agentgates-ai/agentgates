@@ -181,8 +181,8 @@ def experts_of(config: dict) -> int | None:
     t = text_config(config)
     for key in EXPERT_KEYS:
         value = t.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
-            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and float(value).is_integer() and value > 1:
+            return int(value)
     return None
 
 
