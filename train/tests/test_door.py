@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import http.client
 import io
@@ -1655,6 +1656,12 @@ class StandInStore:
         self.parts: dict[str, dict[int, bytes]] = {}
         self.records: dict[str, dict] = {}
         self.puts: list[str] = []
+        self.asks: list[dict] = []
+        self.fetches = 0
+        self.gets: list[str] = []
+        self.links_until: str | None = None
+        self.refuse_put: set[str] = set()
+        self.unpaid = False
         store = self
 
         class H(_BH):
@@ -1677,19 +1684,38 @@ class StandInStore:
                 base = f"http://127.0.0.1:{self.server.server_address[1]}"
                 model = body.get("model")
                 if self.path == "/api/train/store":
+                    store.asks.append(body)
+                    if store.unpaid:
+                        return self.send(402, {"error": f"{model} is not sent to storage yet: it is 150.0 GB, and a model over 100 GB is stored once its first months are paid (agentgates train store {model} --months 1)", "code": "keep_first"})
+                    # Files put in parts since the last ask: joined now.
+                    for name, parts in (body.get("finished") or {}).items():
+                        key = f"models/{OWNER}/{model}/{name}"
+                        store.objects[key] = b"".join(store.parts[key][p["partNumber"]] for p in parts)
+                    only = body.get("only")
                     links = {}
                     for f in body["files"]:
+                        if only is not None and f["name"] not in only:
+                            continue
                         key = f"models/{OWNER}/{model}/{f['name']}"
-                        if f["name"] == store.parts_for:
+                        if only is not None and len(store.objects.get(key, b"")) == f["bytes"]:
+                            links[f["name"]] = {"method": "HAVE", "bytes": f["bytes"]}
+                        elif f["name"] == store.parts_for:
                             half = f["bytes"] // 2
-                            links[f["name"]] = {"method": "PARTS", "parts": [
-                                {"partNumber": 1, "from": 0, "to": half, "url": f"{base}/bucket/{key}?part=1"},
-                                {"partNumber": 2, "from": half, "to": f["bytes"], "url": f"{base}/bucket/{key}?part=2"},
-                            ]}
+                            have = store.parts.get(key, {})
+                            parts = []
+                            for n, (a, b) in enumerate([(0, half), (half, f["bytes"])], 1):
+                                if only is not None and len(have.get(n, b"")) == b - a and n in have:
+                                    parts.append({"partNumber": n, "from": a, "to": b, "etag": f'"{hashlib.md5(have[n]).hexdigest()}"'})
+                                else:
+                                    parts.append({"partNumber": n, "from": a, "to": b, "url": f"{base}/bucket/{key}?part={n}"})
+                            links[f["name"]] = {"method": "PARTS", "parts": parts}
                         else:
                             links[f["name"]] = {"method": "PUT", "url": f"{base}/bucket/{key}"}
                     store.records[model] = {"files": body["files"], "state": "storing", "job": body.get("job"), "base": body.get("base")}
-                    return self.send(200, {"model": model, "links": links})
+                    out = {"model": model, "links": links}
+                    if store.links_until:
+                        out["linksUntil"] = store.links_until
+                    return self.send(200, out)
                 if self.path == "/api/train/store/done":
                     rec = store.records[model]
                     for name, parts in (body.get("parts") or {}).items():
@@ -1702,6 +1728,7 @@ class StandInStore:
                     rec["state"] = "stored"
                     return self.send(200, {"stored": {"model": model, "state": "stored", "keptUntil": "2027-01-15T00:00:00Z", "storedAt": "2026-12-16T00:00:00Z"}})
                 if self.path == "/api/train/store/fetch":
+                    store.fetches += 1
                     rec = store.records.get(model)
                     if not rec or rec["state"] != "stored":
                         return self.send(404, {"error": "no such model", "code": "unknown_model"})
@@ -1713,7 +1740,11 @@ class StandInStore:
                 data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 path, _, query = self.path.partition("?")
                 key = path[len("/bucket/"):]
-                store.puts.append(key.rsplit("/", 1)[-1] + (f"#{query}" if query else ""))
+                name = key.rsplit("/", 1)[-1]
+                if name in store.refuse_put:
+                    store.refuse_put.discard(name)
+                    return self.send(403, {"error": "the link has ended"})
+                store.puts.append(name + (f"#{query}" if query else ""))
                 if query.startswith("part="):
                     store.parts.setdefault(key, {})[int(query[5:])] = data
                 else:
@@ -1722,6 +1753,7 @@ class StandInStore:
 
             def do_GET(self):
                 key = self.path[len("/bucket/"):]
+                store.gets.append(key.rsplit("/", 1)[-1])
                 data = store.objects.get(key)
                 if data is None:
                     return self.send(404, {"error": "no object"})
@@ -1896,6 +1928,77 @@ class KeepTests(DoorCase):
         with self.assertRaises(K.KeepError):
             K.again(down, sleep=lambda s: None)
         self.assertEqual(len(calls), K.TRIES)
+
+    def test_a_long_upload_asks_for_links_as_it_goes_and_joins_each_file_it_sent_in_parts(self):
+        from door import keep as K
+        model, m = sealed_model_on(self.root / "data", OWNER, sizes=(3000, 9000, 2000))
+        folder = self.root / "data" / "sealed" / model
+        # Links that end ten minutes from the machine's own clock, which runs
+        # twenty minutes a file: each file asks for its own again.
+        self.store.links_until = "2026-12-17T10:10:00Z"
+        ticks = iter(range(10**6))
+        start = datetime.datetime(2026, 12, 17, 10, 0, tzinfo=datetime.timezone.utc).timestamp()
+        stored = K.store(self.store.url, self.grant, folder, m, clock=lambda: start + 1200 * next(ticks))
+        self.assertEqual(stored["state"], "stored")
+        asked = [a.get("only") for a in self.store.asks]
+        self.assertTrue(all(a for a in asked), asked)
+        self.assertGreater(len(asked), 2, asked)
+        # The file sent in parts is joined at the next ask, and named again at the last step.
+        joined = [a for a in self.store.asks if "0001.sealed" in (a.get("finished") or {})]
+        self.assertEqual(len(joined), 1, self.store.asks)
+        self.assertEqual(self.store.puts[-1], _S.MANIFEST)
+        for name in [_S.MANIFEST, "0000.sealed", "0001.sealed", "0002.sealed"]:
+            self.assertEqual(self.store.objects[f"models/{OWNER}/{model}/{name}"], (folder / name).read_bytes(), name)
+
+    def test_an_upload_that_stopped_goes_on_where_it_was(self):
+        from door import keep as K
+        model, m = sealed_model_on(self.root / "data", OWNER, sizes=(3000, 9000, 2000))
+        folder = self.root / "data" / "sealed" / model
+        # The third file's link is refused once: the upload stops there.
+        self.store.refuse_put = {"0002.sealed"}
+        with self.assertRaises(K.KeepError) as stopped:
+            K.store(self.store.url, self.grant, folder, m)
+        self.assertEqual(stopped.exception.code, "store_put_refused")
+        before = list(self.store.puts)
+        self.assertIn("0000.sealed", before)
+        self.assertIn("0001.sealed#part=2", before)
+        # Asked again: what the store holds is not sent again.
+        self.store.puts.clear()
+        stored = K.store(self.store.url, self.grant, folder, m)
+        self.assertEqual(stored["state"], "stored")
+        self.assertEqual(self.store.puts, ["0002.sealed", _S.MANIFEST])
+        for name in [_S.MANIFEST, "0000.sealed", "0001.sealed", "0002.sealed"]:
+            self.assertEqual(self.store.objects[f"models/{OWNER}/{model}/{name}"], (folder / name).read_bytes(), name)
+
+    def test_a_load_takes_only_the_files_this_machine_lacks(self):
+        self.give_grant()
+        model, m = sealed_model_on(self.root / "data", OWNER, sizes=(3000, 9000, 2000))
+        self.call("POST", f"/sealed/{model}/store")
+        self.assertEqual(self.wait_keep(model)["state"], "stored")
+        # The machine holds the manifest and the first file; it lacks the rest.
+        folder = self.root / "data" / "sealed" / model
+        for name in ["0001.sealed", "0002.sealed"]:
+            (folder / name).unlink()
+        self.store.gets.clear()
+        status, out = self.call("POST", f"/sealed/{model}/fetch")
+        self.assertEqual(status, 202, out)
+        self.assertEqual(self.wait_keep(model)["state"], "fetched")
+        self.assertEqual(self.store.gets, [_S.MANIFEST, "0001.sealed", "0002.sealed"])
+        self.assertTrue(self.call("GET", f"/sealed/{model}")[1]["sealed"]["complete"])
+
+    def test_a_model_whose_months_are_not_paid_waits_and_says_how_to_pay(self):
+        self.give_grant()
+        model, m = sealed_model_on(self.root / "data", OWNER)
+        self.store.unpaid = True
+        self.call("POST", f"/sealed/{model}/store")
+        kept = self.wait_keep(model)
+        self.assertEqual((kept["state"], kept["code"]), ("failed", "keep_first"))
+        self.assertIn(f"agentgates train store {model} --months 1", kept["error"])
+        self.assertEqual(self.store.puts, [])
+        # Paid: sent.
+        self.store.unpaid = False
+        self.call("POST", f"/sealed/{model}/store")
+        self.assertEqual(self.wait_keep(model)["state"], "stored")
 
     def test_the_model_served_is_never_replaced_deleted_or_opened_anew(self):
         model, m = sealed_model_on(self.root / "data", OWNER)

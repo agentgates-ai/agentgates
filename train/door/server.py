@@ -456,9 +456,19 @@ class Door:
                 self.meter.fits(length)
             self.sealed.put(m, file, stream, length, sha256)
 
+        def have(m: str, file: str, length: int, sha256: str) -> bool:
+            # A file kept here was checked against its manifest as it landed
+            # (sealed.py put writes it whole, then names it).
+            folder = self.sealed.folder(m)
+            try:
+                entry = next((x for x in S.read_manifest(folder)["files"] if x["sealed"] == file), None)
+                return entry is not None and entry["sha256"] == sha256 and entry["sealedBytes"] == length and (folder / file).stat().st_size == length
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+
         def run() -> None:
             try:
-                got = K.fetch(self.api, g["header"], model, keep_file, progress=lambda got, total: self._set_keep(model, got=got, total=total))
+                got = K.fetch(self.api, g["header"], model, keep_file, held=have, progress=lambda got, total: self._set_keep(model, got=got, total=total))
                 self._set_keep(model, state="fetched", files=got["files"], total=got["bytes"], error=None, code=None)
             except Exception as err:  # noqa: BLE001 - said in its state
                 self._set_keep(model, state="failed", error=str(err)[:300], code=getattr(err, "code", "fetch_failed"))

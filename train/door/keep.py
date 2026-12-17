@@ -4,15 +4,19 @@ The owner's CLI hands the machine a store grant: the owner's wallet signs
 that this machine may keep that owner's encrypted models in Agentgates'
 storage until a time. The machine sends it to the API as X-Store-Grant, and
 the API answers links that put (or get) one file of one model in that
-owner's folder, for an hour. The files are the sealed ones (sealed.py):
+owner's folder, for an hour: a model that takes longer to move asks for
+links as it goes. The files are the sealed ones (sealed.py):
 encrypted to the owner's key, so nobody at Agentgates or at the storage can
 open them, and only a machine the owner's computer grants a model to opens
 it.
 
-  store(...)  every file of a sealed model, its manifest last; the API reads
-              each back and keeps the model
+  store(...)  every file of a sealed model, its manifest last, a few files
+              at a time; what the store holds already is not sent again,
+              so an upload that stopped goes on where it was; the API reads
+              each file back and keeps the model
   fetch(...)  every file of a stored model onto this machine, its manifest
-              first, each checked against the manifest as it lands
+              first, each checked against the manifest as it lands; a file
+              this machine holds whole already is not taken again
 """
 
 from __future__ import annotations
@@ -46,6 +50,13 @@ class KeepError(Exception):
 
 # Codes that say the connection or the far side failed, not the request.
 AGAIN = {"store_unreachable", "store_busy", "short_body"}
+# Links are asked for again this long before they end: a link must start its
+# request while it holds, and a big model takes hours to move.
+LINK_SLACK = 600.0
+# One ask names the next files up to about this much (one file at least), so
+# the API answers fast and its links are used while they hold.
+ASK_BYTES = 32 << 30
+ASK_FILES = 64
 
 
 def again(fn, *, tries: int = TRIES, wait: float = 2.0, sleep=None):
@@ -152,15 +163,41 @@ def files_of(folder: Path, manifest: dict) -> list[dict]:
     return out
 
 
-def store(api: str, grant: str, folder: Path, manifest: dict, *, job: str | None = None, base: str | None = None, progress=None) -> dict:
+class _Kept(Exception):
+    """The API says the model is stored already."""
+
+    def __init__(self, stored: dict):
+        super().__init__("stored")
+        self.stored = stored
+
+
+def _until(answer: dict, now: float) -> float:
+    """When an answer's links end, in this machine's seconds: its linksUntil,
+    or an hour from now when it names none."""
+    raw = answer.get("linksUntil")
+    if isinstance(raw, str):
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return now + 3600.0
+
+
+def store(api: str, grant: str, folder: Path, manifest: dict, *, job: str | None = None, base: str | None = None, progress=None, clock=None) -> dict:
     """Every file of the sealed model in `folder` into the owner's storage,
-    the manifest last. The model as the API keeps it."""
+    the manifest last. Links are asked for the next few files and asked for
+    again before they end; a file or part the store holds already is not
+    sent again; each file sent in parts is joined at the next ask. The model
+    as the API keeps it."""
+    import time as _time
+    clock = clock or _time.time
     model = manifest["model"]
     files = files_of(folder, manifest)
-    begun = again(lambda: _api(api, "/api/train/store", grant, {"model": model, "job": job, "base": base, "files": files}))
-    if isinstance(begun.get("stored"), dict):
-        return begun["stored"]
-    links = begun.get("links") or {}
+    for f in files:
+        if (folder / f["name"]).stat().st_size != f["bytes"]:
+            raise KeepError(f"{f['name']} is not its manifest's size on this disk", "file_mismatch")
+    body = {"model": model, "job": job, "base": base, "files": files}
     total = sum(f["bytes"] for f in files)
     sent = [0]
 
@@ -169,49 +206,107 @@ def store(api: str, grant: str, folder: Path, manifest: dict, *, job: str | None
         if progress:
             progress(sent[0], total)
 
-    parts: dict[str, list] = {}
-    # The manifest goes last: the store reads it back once every file is there.
-    for f in sorted(files, key=lambda x: x["name"] == S.MANIFEST):
-        link = links.get(f["name"])
+    links: dict = {}
+    until = [0.0]
+    every_part: dict[str, list] = {}  # each file sent in parts, for the last step
+    finished: dict[str, list] = {}  # sent in parts since the last ask: joined at the next
+
+    def ask(names: list[str]) -> None:
+        call = {**body, "only": names, **({"finished": dict(finished)} if finished else {})}
+        answer = again(lambda: _api(api, "/api/train/store", grant, call))
+        if isinstance(answer.get("stored"), dict):
+            raise _Kept(answer["stored"])
+        finished.clear()
+        links.update(answer.get("links") or {})
+        until[0] = _until(answer, clock())
+
+    def link_of(name: str) -> dict:
+        if clock() > until[0] - LINK_SLACK or not isinstance(links.get(name), dict):
+            ask([name])
+        link = links.get(name)
         if not isinstance(link, dict):
-            raise KeepError(f"the store gave no link for {f['name']}", "store_failed")
-        path = folder / f["name"]
-        if path.stat().st_size != f["bytes"]:
-            raise KeepError(f"{f['name']} is not its manifest's size on this disk", "file_mismatch")
-        if link.get("method") == "PUT":
+            raise KeepError(f"the store gave no link for {name}", "store_failed")
+        return link
+
+    def send(f: dict) -> None:
+        name, path = f["name"], folder / f["name"]
+        link = link_of(name)
+        method = link.get("method")
+        if method == "HAVE":
+            moved(f["bytes"])
+        elif method == "PUT":
             again(lambda: _put(link["url"], path, 0, f["bytes"], moved))
-        elif link.get("method") == "PARTS":
+        elif method == "PARTS":
             done = []
-            for p in link.get("parts") or []:
+            for k in range(len(link.get("parts") or [])):
+                p = link_of(name)["parts"][k]
+                if p.get("etag") and not p.get("url"):
+                    moved(p["to"] - p["from"])
+                    done.append({"partNumber": p["partNumber"], "etag": p["etag"]})
+                    continue
                 etag = again(lambda: _put(p["url"], path, p["from"], p["to"] - p["from"], moved))
                 if not etag:
-                    raise KeepError(f"the store gave no ETag for part {p['partNumber']} of {f['name']}", "store_failed")
+                    raise KeepError(f"the store gave no ETag for part {p['partNumber']} of {name}", "store_failed")
                 done.append({"partNumber": p["partNumber"], "etag": etag})
-            parts[f["name"]] = done
+            every_part[name] = done
+            finished[name] = done
         else:
-            raise KeepError(f"the store's link for {f['name']} is not one this machine knows", "store_failed")
-    ended = again(lambda: _api(api, "/api/train/store/done", grant, {"model": model, "parts": parts}, timeout=600.0))
+            raise KeepError(f"the store's link for {name} is not one this machine knows", "store_failed")
+
+    # The manifest goes last: the store reads it back once every file is there.
+    order = sorted(files, key=lambda x: x["name"] == S.MANIFEST)
+    try:
+        i = 0
+        while i < len(order):
+            batch, size = [], 0
+            for f in order[i:]:
+                if batch and (size + f["bytes"] > ASK_BYTES or len(batch) >= ASK_FILES):
+                    break
+                batch.append(f)
+                size += f["bytes"]
+            ask([f["name"] for f in batch])
+            for f in batch:
+                send(f)
+            i += len(batch)
+    except _Kept as kept:
+        return kept.stored
+    ended = again(lambda: _api(api, "/api/train/store/done", grant, {"model": model, "parts": every_part}, timeout=600.0))
     stored = ended.get("stored")
     if not isinstance(stored, dict):
         raise KeepError("the store did not say the model is kept", "store_failed")
     return stored
 
 
-def fetch(api: str, grant: str, model: str, put, *, opener=urllib.request.urlopen, progress=None) -> dict:
+def fetch(api: str, grant: str, model: str, put, *, opener=urllib.request.urlopen, progress=None, held=None, clock=None) -> dict:
     """Every file of a stored model onto this machine, the manifest first.
     `put(model, name, stream, length, sha256)` keeps each file (sealed.py's
     put: a manifest of another owner, or a file not its manifest's, is
-    refused before it is kept)."""
+    refused before it is kept). `held(model, name, bytes, sha256)` says a
+    file is here whole already: it is not taken again. Links are asked for
+    again before they end."""
+    import time as _time
+    clock = clock or _time.time
     links = again(lambda: _api(api, "/api/train/store/fetch", grant, {"model": model}))
+    until = [_until(links, clock())]
     files = links.get("files") or []
     if not files or files[0].get("name") != S.MANIFEST:
         raise KeepError("the store's answer does not start with the model's manifest", "store_failed")
     total = sum(int(f.get("bytes") or 0) for f in files)
+    urls = {f["name"]: f.get("url") for f in files}
     got = 0
     for f in files:
+        if f["name"] != S.MANIFEST and held is not None and held(model, f["name"], int(f["bytes"]), f["sha256"]):
+            got += int(f["bytes"])
+            if progress:
+                progress(got, total)
+            continue
+        if clock() > until[0] - LINK_SLACK:
+            fresh = again(lambda: _api(api, "/api/train/store/fetch", grant, {"model": model}))
+            urls.update({x["name"]: x.get("url") for x in fresh.get("files") or []})
+            until[0] = _until(fresh, clock())
 
         def one(f=f) -> None:
-            req = urllib.request.Request(f["url"], headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(urls[f["name"]], headers={"User-Agent": USER_AGENT})
             try:
                 with opener(req, timeout=TIMEOUT) as r:
                     put(model, f["name"], r, int(f["bytes"]), f["sha256"])
