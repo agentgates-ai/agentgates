@@ -84,9 +84,20 @@ def main() -> int:
             r = reload(kind, Path(tmp))
             print(json.dumps(r), flush=True)
             results.append(r)
-    ok = all(r.get("sameAsTrained") is True for r in results)
+    ok = all(passed(r) for r in results)
     print(json.dumps({"ok": ok}))
     return 0 if ok else 1
+
+
+def passed(r: dict) -> bool:
+    """Reloaded as trained, and it says something: the adapter changes the
+    answer, every key of it placed, PEFT silent on keys, and the experts
+    adapted as one fused weight exactly where PEFT adapts them (GLM-4.5 Air,
+    not GLM-5 Next). The second model's review of session 22: on
+    sameAsTrained alone, an adapter that changed nothing would pass."""
+    fused = r.get("fusedExpertKeys", 0)
+    return (r.get("sameAsTrained") is True and r.get("trainedVsBase", 0.0) > 0.0 and r.get("strictLoad") == "every key placed"
+            and not r.get("peftSaid") and (fused > 0 if r.get("model") == "glm4" else fused == 0))
 
 
 if __name__ == "__main__":
