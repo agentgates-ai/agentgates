@@ -71,8 +71,8 @@ CHAT = {"messages": [{"role": "system", "content": "You trade for the desk."}, {
 TOOLS = [{"type": "function", "function": {"name": "open_position", "description": "Open a position.",
                                            "parameters": {"type": "object", "properties": {"market": {"type": "string"}, "side": {"type": "string"}}}}}]
 TOOL_CHAT = {"messages": [{"role": "system", "content": "You trade for the desk."}, {"role": "user", "content": "BTC moved 2% in the hour."},
-                          {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": "{\"market\": \"BTC\", \"side\": \"short\"}"}}]},
-                          {"role": "tool", "tool_call_id": "c1", "content": "opened"},
+                          {"role": "assistant", "content": None, "tool_calls": [{"id": "call00001", "type": "function", "function": {"name": "open_position", "arguments": "{\"market\": \"BTC\", \"side\": \"short\"}"}}]},
+                          {"role": "tool", "tool_call_id": "call00001", "content": "opened"},
                           {"role": "assistant", "content": ANSWER}], "tools": TOOLS}
 PAIR = {"prompt": PLAIN["prompt"], "chosen": ANSWER, "rejected": "Buy everything now."}
 REWARD = {"prompt": "BTC moved 2% in the hour.", "outcomes": {"long": 1.0, "short": -1.0, "flat": 0.0}}
@@ -117,6 +117,15 @@ def starts(tok, ids) -> int:
     return sum(1 for i in ids if tok.bos_token_id is not None and i == tok.bos_token_id)
 
 
+def words_of(tok, prompt_ids: list[int], answer_ids: list[int]) -> str:
+    """An answer's words as the door reads a served answer: a template
+    whose prompt opens the thinking (GLM-5's always does) is answered after
+    the model closes it (toolcalls.split_thinking)."""
+    opened = tok.decode(prompt_ids, skip_special_tokens=False).rstrip().endswith(T.THINK_OPEN)
+    _, rest = T.split_thinking(tok.decode(answer_ids, skip_special_tokens=True), opened)
+    return rest.strip()
+
+
 def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_words: str) -> str | None:
     """None when an example reads exactly the served prompt, learns the
     answer alone, begins it with the row's first words and stops."""
@@ -129,8 +138,8 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
         return f"its prompt is not the served prompt ({k} tokens against {len(want_prompt)}, apart at {at})"
     if starts(tok, ids) != starts(tok, want_prompt):
         return f"{starts(tok, ids)} start tokens where the served chat holds {starts(tok, want_prompt)}"
-    answer = tok.decode(ids[k:], skip_special_tokens=True)
-    if not answer.strip().startswith(first_words):
+    answer = words_of(tok, ids[:k], ids[k:])
+    if not answer.startswith(first_words):
         return f"its answer does not begin with the row's first words: {answer[:60]!r}"
     if not ends & set(ids[k:]):
         return f"its answer holds none of the tokens the model is stopped on: {tok.decode(ids[-3:])!r}"
@@ -169,8 +178,16 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             problem = check_example(tok, ends, ex, served(tok, CHAT["messages"][:upto]), "ZEBRA-7 desk:")
             if problem:
                 said(f"a chat's answer {i + 1}: {problem}")
-    # A chat with tools, where the template writes tools.
-    if "open_position" in render(TOOL_CHAT["messages"][:2], TOOLS, True):
+    # A chat with tools, where the template writes tools and takes this chat
+    # when it is served.
+    try:
+        served(tok, TOOL_CHAT["messages"][:4], TOOLS)
+        takes = "open_position" in render(TOOL_CHAT["messages"][:2], TOOLS, True)
+        out["toolChat"] = "its template writes no tools"
+    except Exception as err:  # noqa: BLE001 - the template's own rule, the same when served
+        takes = False
+        out["toolChat"] = f"its template refuses this chat when it is served too: {str(err)[:120]}"
+    if takes:
         try:
             examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, True)
         except SystemExit as err:
@@ -180,8 +197,6 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             if problem:
                 said(f"a chat with tools: {problem}")
             out["toolChat"] = f"{len(examples)} examples"
-    else:
-        out["toolChat"] = "its template writes no tools"
     # A row of plain text: as TRL trains text.
     [ex], _ = trainer.imitate_rows([TEXT], path, 4096, False)
     want = AutoTokenizer.from_pretrained(path)(trainer.end_with_eos(tok, TEXT["text"]))["input_ids"]
@@ -193,7 +208,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     if pair["prompt_ids"] != want:
         said(f"a pair's prompt is not the served prompt ({len(pair['prompt_ids'])} tokens against {len(want)})")
     for side, first in (("chosen", "ZEBRA-7 desk:"), ("rejected", "Buy everything")):
-        text = tok.decode(pair[f"{side}_ids"], skip_special_tokens=True).strip()
+        text = words_of(tok, pair["prompt_ids"], pair[f"{side}_ids"])
         if not text.startswith(first) or not ends & set(pair[f"{side}_ids"]):
             said(f"a pair's {side} answer is {text[:40]!r}, or does not stop")
     # A reward prompt: the user's turn, which GRPO writes with the template.
