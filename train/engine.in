@@ -1,0 +1,9 @@
+# What the image's inference engine installs, in a Python of its own
+# (/opt/engine), beside the trainer's: vLLM, and the PyTorch it was built for
+# (2.14.0, on CUDA 13.2 from PyTorch's own index, as vLLM's own image installs
+# it). The trainer keeps PyTorch 2.15.0, on which training was proven on a
+# GPU; no release of vLLM or SGLang builds on 2.15.0 yet (2026-12-16).
+vllm==0.35.0
+# CUDA's compiler, for the kernels vLLM's helpers build on the machine, at
+# the version PyTorch's own CUDA packages name.
+cuda-toolkit[nvcc]

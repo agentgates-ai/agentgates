@@ -1,0 +1,480 @@
+"""The inference engine's serving process (server/engine.py) and the door that
+starts it (door/serving.py): Python's standard library alone, with stand-ins
+for vLLM and for transformers' readers of a model's folder. The image's
+build also checks the real ones in the engine's own Python (engine.py
+--check); a GPU is never part of the build.
+
+    python3 -I tests/test_engine.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+from door.server import Door, serve  # noqa: E402
+from test_door import FAKE_TRAINER, OWNER, Downloader, fake_catalog  # noqa: E402
+from test_serve import FAKE_SERVER, OPEN, WAIT, ServeCase  # noqa: E402
+
+os.environ["TRAIN_DIR"] = str(HERE.parent)
+
+# Stand-ins for vLLM and transformers, as engine.py reads them. A tokenizer
+# of characters (each one its code, 0 the end); an engine that writes "answer
+# to <the question>", or a tool call when the question says [tool], slowly
+# for [slow] (half a second) and [long] (about 30 seconds), and that reads
+# an adapter's check text differently with the adapter unless FAKE_ENGINE is
+# lora_noop.
+FAKES = r'''
+import asyncio, dataclasses, json, os, sys, time, types
+
+
+class Tok:
+    eos_token_id = 0
+
+    def __init__(self, template="stand-in"):
+        self.chat_template = template
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
+        parts = [f"<|{m['role']}|>{m.get('content') or ''}" for m in messages]
+        if tools:
+            parts.insert(0, "<|tools|>" + json.dumps([t["function"]["name"] for t in tools]))
+        return "".join(parts) + "<|assistant|>" + ("<think>" if enable_thinking else "")
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(c) for c in text]}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(i) for i in ids if i)
+
+
+class Gen:
+    def __init__(self, do_sample=False):
+        self.do_sample, self.temperature, self.top_p, self.top_k = do_sample, 0.7, 0.8, 20
+        self.repetition_penalty, self.min_p, self.eos_token_id = 1.05, None, [0, 7]
+
+
+def hf(mode=""):
+    class AutoConfig:
+        @staticmethod
+        def from_pretrained(path, trust_remote_code=False):
+            return types.SimpleNamespace(max_position_embeddings=8192 if mode == "small" else 4096, num_attention_heads=8)
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(path, trust_remote_code=False):
+            return Tok(None if mode == "no_template" else "stand-in")
+
+    class AutoProcessor:
+        @staticmethod
+        def from_pretrained(path, trust_remote_code=False):
+            return types.SimpleNamespace(chat_template=None)
+
+    class GenerationConfig:
+        @staticmethod
+        def from_pretrained(path):
+            return Gen(do_sample=mode == "sampling")
+
+    return {"AutoConfig": AutoConfig, "AutoTokenizer": AutoTokenizer, "AutoProcessor": AutoProcessor, "GenerationConfig": GenerationConfig}
+
+
+class SamplingParams:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class TokensPrompt(dict):
+    def __init__(self, prompt_token_ids):
+        super().__init__(prompt_token_ids=prompt_token_ids)
+
+
+class LoRARequest:
+    def __init__(self, lora_name, lora_int_id, lora_path):
+        self.lora_path = lora_path
+
+
+@dataclasses.dataclass
+class AsyncEngineArgs:
+    model: str = ""
+    tokenizer: str = ""
+    dtype: str = ""
+    trust_remote_code: bool = False
+    max_model_len: int = 0
+    gpu_memory_utilization: float = 0.9
+    tensor_parallel_size: int = 1
+    max_num_seqs: int = 1
+    load_format: str = "auto"
+    enforce_eager: bool = False
+    seed: int = 0
+    disable_log_stats: bool = False
+    enable_log_requests: bool = False
+    language_model_only: bool = False
+    enable_lora: bool = False
+    max_lora_rank: int = 16
+    max_loras: int = 1
+    max_cpu_loras: int = 1
+
+
+class Out:
+    def __init__(self, ids, finished, reason=None, prompt_logprobs=None):
+        self.outputs = [types.SimpleNamespace(token_ids=list(ids), finish_reason=reason)]
+        self.finished = finished
+        self.prompt_logprobs = prompt_logprobs
+
+
+class Engine:
+    def __init__(self, args, mode):
+        self.args, self.mode, self.errored = args, mode, False
+        self.inflight = self.most = 0
+        self.aborted = []
+
+    @classmethod
+    def from_engine_args(cls, args):
+        mode = os.environ.get("FAKE_ENGINE", "")
+        print("[stand-in] args " + json.dumps(dataclasses.asdict(args), sort_keys=True), file=sys.stderr, flush=True)
+        if mode == "fail":
+            raise RuntimeError("a stand-in engine that cannot load this model")
+        if mode == "small" and args.max_model_len > 4096:
+            raise ValueError("To serve at least one request with the models's max seq len (8192), more KV cache is needed. Based on the available memory, the estimated maximum model length is 5000. Try increasing")
+        return cls(args, mode)
+
+    async def generate(self, prompt, params, request_id, lora_request=None):
+        ids = prompt["prompt_token_ids"]
+        if getattr(params, "prompt_logprobs", None):
+            moved = 0.0 if (lora_request is None or self.mode == "lora_noop") else 0.25
+            yield Out([65], True, "length", [None] + [{t: types.SimpleNamespace(logprob=-1.0 - moved)} for t in ids[1:]])
+            return
+        text = "".join(chr(i) for i in ids)
+        q = text.rsplit("<|user|>", 1)[-1].split("<|", 1)[0]
+        if "[tool]" in q:
+            answer = '<tool_call>\n{"name": "wait", "arguments": {"reason": "' + ("adapter" if lora_request else "base") + '"}}\n</tool_call>'
+        elif "[sampled]" in q:
+            answer = "t=" + str(params.temperature) + " k=" + str(getattr(params, "top_k", None)) + " p=" + str(params.top_p) + " seed=" + str(params.seed)
+        else:
+            answer = "answer to " + q
+        delay = 0.5 if "[slow]" in q else 30.0 if "[long]" in q else 0.0
+        step = delay / len(answer)
+        self.inflight += 1
+        self.most = max(self.most, self.inflight)
+        made = []
+        try:
+            for c in answer:
+                if step:
+                    await asyncio.sleep(step)
+                made.append(ord(c))
+                yield Out(made, False)
+            made.append(0)
+            yield Out(made, True, "stop")
+        except (asyncio.CancelledError, GeneratorExit):
+            self.aborted.append(request_id)
+            print("[stand-in] aborted " + request_id, file=sys.stderr, flush=True)
+            raise
+        finally:
+            self.inflight -= 1
+            print(f"[stand-in] at once {self.most}", file=sys.stderr, flush=True)
+
+
+def api():
+    return {"vllm": types.SimpleNamespace(__version__="0.0-stand-in"), "SamplingParams": SamplingParams, "TokensPrompt": TokensPrompt,
+            "AsyncEngineArgs": AsyncEngineArgs, "LoRARequest": LoRARequest, "AsyncLLM": Engine}
+'''
+
+# The engine's process with the stand-ins, as the door starts it.
+RUNNER = r'''
+import asyncio, importlib.util, json, os, sys
+sys.path.insert(0, os.environ["TRAIN_DIR"])
+sys.path.insert(0, os.environ["FAKES_DIR"])
+import engine_fakes as F
+spec = json.load(open(sys.argv[1]))
+s = importlib.util.spec_from_file_location("engine", os.path.join(os.environ["TRAIN_DIR"], "server", "engine.py"))
+E = importlib.util.module_from_spec(s)
+s.loader.exec_module(E)
+E.proto_init()
+raise SystemExit(asyncio.run(E.serve(spec, api=F.api(), hf=F.hf(os.environ.get("FAKE_ENGINE", "")))))
+'''
+
+_fakes_dir = tempfile.TemporaryDirectory()
+FAKES_DIR = Path(_fakes_dir.name)
+(FAKES_DIR / "engine_fakes.py").write_text(FAKES)
+(FAKES_DIR / "engine_runner.py").write_text(RUNNER)
+os.environ["FAKES_DIR"] = str(FAKES_DIR)
+sys.path.insert(0, str(FAKES_DIR))
+import engine_fakes as F  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("engine", HERE.parent / "server" / "engine.py")
+E = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(E)
+
+
+def spec_of(**kw) -> dict:
+    s = {"model": "toy-1b", "method": "base", "path": "/models/toy", "base": {"id": "toy-1b", "path": "/models/toy"}, "thinking": False,
+         "gpus": 1, "gpu_list": [{"name": "NVIDIA RTX PRO 6000", "memoryGb": 96}], "slots": 16, "eager": False, "context": None,
+         "cache": "/tmp/engine-cache", "bytes": 1000, "safetensors_only": False, "tokenizer_from_base": False}
+    s.update(kw)
+    return s
+
+
+def chat(content: str, **kw) -> dict:
+    return {"messages": [{"role": "user", "content": content}], **kw}
+
+
+class ServedTests(unittest.TestCase):
+    """The engine process's own reading of a chat, without the door."""
+
+    def setUp(self):
+        os.environ.pop("FAKE_ENGINE", None)
+
+    def served(self, mode: str = "", **kw):
+        os.environ["FAKE_ENGINE"] = mode
+        s = E.Served(spec_of(**kw), F.api(), F.hf(mode))
+        s.start()
+        return s
+
+    def answer(self, s, req: dict, rid: str = "r1", cancelled=None) -> dict:
+        return asyncio.run(s.answer(req, rid, cancelled if cancelled is not None else set()))
+
+    def test_sampling_starts_from_the_models_own_settings(self):
+        greedy = self.served()
+        p = greedy.params(chat("x"), 64)
+        self.assertEqual((p.temperature, p.top_k, p.top_p, p.repetition_penalty, p.max_tokens, p.detokenize, p.stop_token_ids), (0.0, 20, 0.8, 1.05, 64, False, [0, 7]),
+                         "a model whose settings do not sample answers its likeliest word, as transformers' generate does")
+        p = greedy.params(chat("x", temperature=0.4, top_p=0.5, seed=7), 64)
+        self.assertEqual((p.temperature, p.top_p, p.seed), (0.4, 0.5, 7))
+        sampled = self.served("sampling")
+        self.assertEqual(sampled.params(chat("x"), 8).temperature, 0.7)
+        self.assertEqual(sampled.params(chat("x", temperature=0), 8).temperature, 0.0)
+
+    def test_an_answer_is_read_from_the_tokens_the_model_wrote(self):
+        s = self.served()
+        got = self.answer(s, chat("BTC is flat."))
+        self.assertEqual(got["message"], {"role": "assistant", "content": "answer to BTC is flat."})
+        self.assertEqual(got["finish_reason"], "stop")
+        self.assertEqual(got["usage"]["prompt_tokens"], len("<|user|>BTC is flat.<|assistant|>"))
+        self.assertEqual(got["usage"]["completion_tokens"], len("answer to BTC is flat.") + 1, "the end token counts, as transformers counts it")
+
+    def test_a_tool_call_is_read_by_the_doors_own_reader(self):
+        s = self.served()
+        got = self.answer(s, chat("[tool] what now?", tools=[WAIT]))
+        self.assertEqual(got["finish_reason"], "tool_calls")
+        call = got["message"]["tool_calls"][0]["function"]
+        self.assertEqual((call["name"], json.loads(call["arguments"])), ("wait", {"reason": "base"}))
+        self.assertIsNone(got["message"]["content"])
+
+    def test_a_chat_longer_than_the_context_is_refused_before_the_engine(self):
+        s = self.served()
+        with self.assertRaises(Exception) as caught:
+            self.answer(s, chat("x" * 4000, max_tokens=512))
+        self.assertEqual(getattr(caught.exception, "code", None), "too_long")
+        self.assertIn("4096 at most", str(caught.exception))
+
+    def test_an_answer_ends_at_its_time_limit_with_what_it_wrote(self):
+        s = self.served()
+        started = time.time()
+        got = self.answer(s, chat("[long] think it through", max_seconds=0.6))
+        self.assertLess(time.time() - started, 3)
+        self.assertEqual(got["finish_reason"], "length")
+        self.assertTrue("answer to [long] think it through".startswith(got["message"]["content"] or ""), got)
+        self.assertEqual(s.engine.aborted, ["r1"], "the engine stops the request at the limit")
+
+    def test_a_chat_stopped_before_it_runs_is_never_asked(self):
+        s = self.served()
+        with self.assertRaises(E.Cancelled):
+            self.answer(s, chat("x"), cancelled={"r1"})
+        self.assertEqual(s.engine.most, 0)
+
+    def test_a_context_that_does_not_fit_is_lowered_once_to_what_fits(self):
+        s = self.served("small")
+        self.assertEqual((s.context, s.engine.args.max_model_len), (4096, 4096))
+
+    def test_an_owners_context_and_eager_reach_the_engine(self):
+        s = self.served(context=2048, eager=True)
+        self.assertEqual((s.engine.args.max_model_len, s.engine.args.enforce_eager), (2048, True))
+        s = self.served(context=1 << 20)
+        self.assertEqual(s.engine.args.max_model_len, 4096, "never more than the model reads")
+
+    def test_an_adapter_is_served_on_its_base_and_checked(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "adapter_config.json").write_text(json.dumps({"r": 24, "rank_pattern": {"q_proj": 40}}))
+        s = self.served(method="lora", path=str(folder))
+        self.assertEqual((s.engine.args.enable_lora, s.engine.args.max_lora_rank), (True, 64), "room for its largest rank")
+        asyncio.run(s.check_adapter())
+        got = self.answer(s, chat("[tool] now?", tools=[WAIT]))
+        self.assertEqual(json.loads(got["message"]["tool_calls"][0]["function"]["arguments"]), {"reason": "adapter"})
+        got = self.answer(s, chat("[tool] now?", tools=[WAIT], adapter=False))
+        self.assertEqual(json.loads(got["message"]["tool_calls"][0]["function"]["arguments"]), {"reason": "base"})
+
+    def test_an_adapter_the_engine_did_not_apply_is_never_served_as_its_base(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "adapter_config.json").write_text(json.dumps({"r": 16}))
+        s = self.served("lora_noop", method="lora", path=str(folder))
+        with self.assertRaises(E.NotServed) as caught:
+            asyncio.run(s.check_adapter())
+        self.assertIn("did not apply the adapter", str(caught.exception))
+
+    def test_a_rank_beyond_the_engines_room_is_said(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "adapter_config.json").write_text(json.dumps({"r": 1024}))
+        with self.assertRaises(E.NotServed):
+            self.served(method="lora", path=str(folder))
+
+    def test_a_model_is_shared_across_the_fewest_gpus_that_hold_it(self):
+        eight = [{"name": "H200", "memoryGb": 141}] * 8
+        self.assertEqual(E.gpus_for({"gpu_list": eight}, 64, 60e9), 1)
+        self.assertEqual(E.gpus_for({"gpu_list": eight}, 64, 300e9), 4)
+        self.assertEqual(E.gpus_for({"gpu_list": eight}, 64, 1500e9), 8)
+        self.assertEqual(E.gpus_for({"gpu_list": eight}, 12, 300e9), 4, "a number that divides its heads")
+        self.assertEqual(E.gpus_for({"gpu_list": eight[:1]}, 64, 300e9), 1)
+
+
+class EngineDoorCase(ServeCase):
+    """The door with the engine's process (stand-ins inside) and the
+    transformers process's stand-in beside it."""
+
+    def setUp(self):
+        os.environ.pop("FAKE_ENGINE", None)
+        super().setUp()
+        self.door.serving.engine = [sys.executable, str(FAKES_DIR / "engine_runner.py")]
+
+    def tearDown(self):
+        os.environ.pop("FAKE_ENGINE", None)
+        super().tearDown()
+
+    def ask_many(self, n: int, content: str) -> tuple[float, list]:
+        got: list = [None] * n
+
+        def ask(i: int) -> None:
+            got[i] = self.chat({"messages": [{"role": "user", "content": f"{content} #{i}"}], "max_tokens": 64})
+
+        started = time.time()
+        threads = [threading.Thread(target=ask, args=(i,)) for i in range(n)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(30)
+        return time.time() - started, got
+
+
+class EngineDoorTests(EngineDoorCase):
+    def test_the_engine_serves_by_default_and_answers_chats_at_once(self):
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["serving"]["asked"], {"engine": "auto", "eager": False, "context": None})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["engine"], s["slots"], s["engineWhy"]), ("ready", "vllm 0.0-stand-in", 16, None), s)
+        took, got = self.ask_many(8, "[slow] BTC?")
+        for i, (status, answer) in enumerate(got):
+            self.assertEqual(status, 200, answer)
+            self.assertEqual(answer["choices"][0]["message"]["content"], f"answer to [slow] BTC? #{i}", "each answer goes to its own chat")
+        self.assertLess(took, 2.5, "eight half-second answers at once, not one after another (4 s)")
+        self.assertEqual(self.door.serving.line.waiting(), 0)
+        s = self.serving()
+        self.assertEqual(s["answered"], 8)
+        self.assertIn("at once 8", self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
+
+    def test_a_chat_whose_caller_left_is_stopped_in_the_engine_and_frees_its_place(self):
+        self.post("/serve", {"model": "toy-1b"})
+        self.wait_serving()
+        conn = self.open_chat({"messages": [{"role": "user", "content": "[long] think"}]})
+        self.wait_until(lambda: self.log_count("[stand-in] at once") >= 0 and self.door.serving.line.waiting() == 1, what="the chat's turn")
+        time.sleep(0.5)
+        conn.close()
+        self.wait_until(lambda: self.log_count("[stand-in] aborted") == 1, timeout=8, what="the engine's stop")
+        self.wait_until(lambda: self.door.serving.line.waiting() == 0, timeout=5, what="its place handed on")
+        self.assertEqual(self.serving()["left"], 1)
+        status, answer = self.chat({"messages": [{"role": "user", "content": "still there?"}]})
+        self.assertEqual((status, answer["choices"][0]["message"]["content"]), (200, "answer to still there?"))
+
+    def test_a_model_the_engine_cannot_load_is_served_with_transformers_and_says_why(self):
+        os.environ["FAKE_ENGINE"] = "fail"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
+        self.assertTrue(s["engine"].startswith("transformers") or s["engine"] == "transformers", s)
+        self.assertIn("a stand-in engine that cannot load this model", s["engineWhy"])
+        status, answer = self.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((status, answer["choices"][0]["message"]["content"]), (200, "plain words: hi"))
+
+    def test_the_engine_alone_that_cannot_load_fails_in_words(self):
+        os.environ["FAKE_ENGINE"] = "fail"
+        status, _ = self.post("/serve", {"model": "toy-1b", "engine": "vllm"})
+        self.assertEqual(status, 202)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["code"]), ("failed", "load_failed"), s)
+        self.assertIn("a stand-in engine that cannot load this model", s["why"])
+
+    def test_transformers_when_asked(self):
+        self.post("/serve", {"model": "toy-1b", "engine": "transformers"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"], s["engineWhy"]), ("ready", 1, "transformers was asked for"), s)
+        self.assertNotIn("[stand-in] args", self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
+
+    def test_engine_settings_are_checked_and_reach_the_engine(self):
+        for bad in ({"engine": "tgi"}, {"eager": "yes"}, {"context": 100}, {"context": True}):
+            status, body = self.post("/serve", {"model": "toy-1b", **bad})
+            self.assertEqual((status, body["code"]), (400, "bad_engine"), bad)
+        self.post("/serve", {"model": "toy-1b", "eager": True, "context": 8192})
+        s = self.wait_serving()
+        self.assertEqual(s["asked"], {"engine": "auto", "eager": True, "context": 8192})
+        logs = self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"]
+        self.assertIn('"enforce_eager": true', logs)
+        self.assertIn('"max_model_len": 4096', logs, "never more than the model reads")
+        status, body = self.post("/serve", {"model": "toy-1b", "eager": True, "context": 8192})
+        self.assertEqual(status, 202, "the same ask again is the same serving")
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual((status, body["code"]), (409, "serving"), "another ask while it is served")
+
+    def test_an_adapter_the_engine_does_not_apply_is_served_by_transformers(self):
+        os.environ["FAKE_ENGINE"] = "lora_noop"
+        job = self.done_job()
+        self.post("/serve", {"model": job})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
+        self.assertIn("did not apply the adapter", s["engineWhy"])
+
+    def test_an_adapter_the_engine_applies_is_served_by_it(self):
+        job = self.done_job()
+        self.post("/serve", {"model": job})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["engine"], s["slots"]), ("ready", "vllm 0.0-stand-in", 16), s)
+        status, answer = self.chat({"messages": [{"role": "user", "content": "[tool] now?"}], "tools": [WAIT, OPEN]})
+        self.assertEqual(json.loads(answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), {"reason": "adapter"})
+
+
+class MixtureCase(EngineDoorCase):
+    def setUp(self):
+        super().setUp()
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0]["moe"] = True
+        self.catalog.write_text(json.dumps(catalog))
+        self.door.models.catalog = catalog
+
+
+class MixtureTests(MixtureCase):
+    def test_an_adapter_on_a_mixture_of_experts_is_served_by_transformers(self):
+        job = self.done_job()
+        status, body = self.post("/serve", {"model": job, "engine": "vllm"})
+        self.assertEqual((status, body["code"]), (409, "engine_refused"), body)
+        self.post("/serve", {"model": job})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
+        self.assertIn("mixture-of-experts", s["engineWhy"])
+
+    def test_a_mixture_of_experts_base_is_served_by_the_engine(self):
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"]), ("ready", 16), s)
+
+
+if __name__ == "__main__":
+    unittest.main()

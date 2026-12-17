@@ -38,6 +38,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -221,6 +222,9 @@ def listed_models_load(work: Path) -> list[str]:
             trip = tool_rows_round_trip(str(folder))
             if trip:
                 raise RuntimeError(f"a kept turn as rows to train on: {trip}")
+            trip = engine_reads_the_same(tok, folder, work)
+            if trip:
+                raise RuntimeError(f"the inference engine's own Python: {trip}")
             names = {f["name"] for f in m["files"]}
             if names & {"processor_config.json", "preprocessor_config.json"}:
                 AutoProcessor.from_pretrained(folder, trust_remote_code=False)
@@ -228,6 +232,41 @@ def listed_models_load(work: Path) -> list[str]:
         except Exception as err:  # noqa: BLE001
             failures.append(f"{m['id']}: {type(err).__name__}: {str(err)[:400]}")
     return failures
+
+
+ENGINE_TOKENS = r'''
+import json, sys
+sys.path.insert(0, "/opt/train")
+from transformers import AutoTokenizer
+from door import toolcalls as T
+folder, chat = sys.argv[1], json.load(open(sys.argv[2]))
+tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=False)
+text = tok.apply_chat_template(T.template_messages(chat["messages"]), tools=chat["tools"], add_generation_prompt=True, tokenize=False, enable_thinking=False)
+print(json.dumps(tok(text, add_special_tokens=False)["input_ids"]))
+'''
+
+
+def engine_reads_the_same(tok, folder: Path, work: Path) -> str | None:
+    """The inference engine's own Python (its own transformers) writes a
+    swarm's turn for this model in exactly the tokens the trainer's Python
+    writes it in: what the model was trained on is what it is served.
+    None when it holds, or where the image has no engine."""
+    engine = Path("/opt/engine/bin/python3")
+    if not engine.is_file():
+        return None
+    chat = {"messages": TURN["messages"][:4], "tools": TOOLS}
+    (work / "engine-chat.json").write_text(json.dumps(chat))
+    (work / "engine-tokens.py").write_text(ENGINE_TOKENS)
+    text = tok.apply_chat_template(T.template_messages(chat["messages"]), tools=TOOLS, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    mine = tok(text, add_special_tokens=False)["input_ids"]
+    got = subprocess.run([str(engine), "-I", str(work / "engine-tokens.py"), str(folder), str(work / "engine-chat.json")], capture_output=True, text=True, timeout=300)
+    if got.returncode != 0:
+        return f"it did not write the turn: {got.stderr.strip()[-300:]}"
+    theirs = json.loads(got.stdout.strip().splitlines()[-1])
+    if theirs != list(mine):
+        at = next((i for i, (a, b) in enumerate(zip(theirs, mine)) if a != b), min(len(theirs), len(mine)))
+        return f"it writes the turn in other tokens ({len(theirs)} against {len(mine)}, first apart at {at})"
+    return None
 
 
 def template_round_trip(tok) -> str | None:

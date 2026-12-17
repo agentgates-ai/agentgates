@@ -15,13 +15,30 @@ with its adapter off when a chat names the base: the same day's prices
 judged by both.
 
 The machine trains or serves, one at a time: both want every GPU. The model
-is loaded by a process of its own (server/serve.py), which the door talks to
-over its stdin and stdout, one answer at a time; a stop ends that process and
-frees the GPUs' memory. A served model lives in the machine's memory: a
-restart ends it, and it reads stopped, by the restart.
+is loaded by a process of its own, which the door talks to over its stdin and
+stdout; a stop ends that process and frees the GPUs' memory. A served model
+lives in the machine's memory: a restart ends it, and it reads stopped, by
+the restart.
+
+Two processes can serve (Train your AI session 19, Carlos 2026-12-16: "if we
+dont improve the speed this is never going to take off"):
+
+  vllm          server/engine.py, in the image's own Python for it
+                (/opt/engine: vLLM and the PyTorch it was built for). It
+                answers ENGINE_SLOTS chats at once, the model's weights read
+                once for all of them at each word.
+  transformers  server/serve.py, in the image's main Python (the trainer's):
+                one chat at a time with transformers' own generate.
+
+POST /serve takes "engine": "auto" (the default: the inference engine, and
+transformers when the engine cannot load the model, said in GET /serve's
+engineWhy), "vllm" (the engine alone) or "transformers". Both read a chat the
+same way: the model's own chat template, written here and turned into tokens
+here, and its answer read back by door/toolcalls.py from the tokens it wrote.
 
 Chats wait their turn in the order they came, the owner's and renters' alike
-(a machine that serves renters: door/server.py): at most QUEUE_MAX wait, a
+(a machine that serves renters: door/server.py), and as many are answered at
+once as the serving process takes (its "slots"): at most QUEUE_MAX wait, a
 later one is told the model is busy at once, and each waits QUEUE_WAIT_S at
 most (a renter's, QUEUE_WAIT_RENT_S). What renters asked is counted apart
 from the owner's own answers.
@@ -54,6 +71,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from . import toolcalls as T
@@ -81,6 +99,17 @@ LOG_PAGE_MAX = 1 << 20
 LIVE = ("fetching", "loading", "ready")
 # How often a waiting chat looks whether its caller is still there.
 GONE_POLL_S = 1.0
+# How a model is served: the inference engine, else transformers ("auto"),
+# the engine alone, or transformers alone.
+ENGINES = ("auto", "vllm", "transformers")
+# How many chats the engine answers at once. More wait their turn.
+ENGINE_SLOTS = 16
+# The most an owner may ask the engine to read in one chat (prompt and
+# answer), and the least.
+CONTEXT_MIN = 4096
+CONTEXT_MAX = 1 << 20
+# The image's own Python for the engine (Dockerfile).
+ENGINE_PYTHON = Path("/opt/engine/bin/python3")
 
 
 class ServeError(Exception):
@@ -96,62 +125,80 @@ class CallerGone(Exception):
 
 
 class Line:
-    """Chats take the model in the order they came. `enter` waits for this
-    chat's turn and answers its ticket, or None when the line is full or the
-    wait ran out (that ticket is then skipped); `leave` hands the model on.
-    A chat whose caller is gone (`gone`, asked every GONE_POLL_S while it
-    waits) leaves the line at once, as a wait that ran out does, and
-    CallerGone is raised."""
+    """Chats take the model in the order they came, `slots` at a time.
+    `enter` waits for this chat's turn and answers its ticket, or None when
+    the line is full (`cap` already wait) or the wait ran out (that ticket
+    is then skipped); `leave` hands its place on. A chat whose caller is gone
+    (`gone`, asked every GONE_POLL_S while it waits) leaves the line at once,
+    as a wait that ran out does, and CallerGone is raised."""
 
-    def __init__(self, cap: int):
+    def __init__(self, cap: int, slots: int = 1):
         self.cap = cap
+        self.slots = max(1, int(slots))
         self.cond = threading.Condition()
-        self.head = 0  # the ticket whose turn it is
         self.tail = 0  # the next ticket handed out
-        self.gone: set[int] = set()
+        self.queue: deque[int] = deque()  # tickets waiting, in the order they came
+        self.inside: set[int] = set()  # tickets being answered
+
+    def set_slots(self, slots: int) -> None:
+        """How many are answered at once: the serving process says it when
+        it is ready."""
+        with self.cond:
+            self.slots = max(1, int(slots))
+            self.cond.notify_all()
 
     def waiting(self) -> int:
+        """The chats in the line: those answered and those waiting."""
         with self.cond:
-            return self.tail - self.head - len(self.gone)
+            return len(self.queue) + len(self.inside)
 
-    def _skip(self) -> None:
-        while self.head in self.gone:
-            self.gone.discard(self.head)
-            self.head += 1
+    def _my_turn(self, ticket: int) -> bool:
+        return bool(self.queue) and self.queue[0] == ticket and len(self.inside) < self.slots
 
     def enter(self, timeout: float, gone=None) -> int | None:
         with self.cond:
-            if self.tail - self.head - len(self.gone) > self.cap:
+            if len(self.queue) >= self.cap:
                 return None
             ticket = self.tail
             self.tail += 1
+            self.queue.append(ticket)
             end = time.time() + timeout
-            while self.head != ticket:
+            while not self._my_turn(ticket):
                 left = end - time.time()
                 try:
                     caller_left = gone is not None and bool(gone())
                 except Exception:  # noqa: BLE001 - a look that fails is no leave, and never stops the line
                     caller_left = False
                 if left <= 0 or caller_left:
-                    self.gone.add(ticket)
-                    self._skip()
+                    self.queue.remove(ticket)
                     self.cond.notify_all()
                     if caller_left:
                         raise CallerGone()
                     return None
                 self.cond.wait(min(left, GONE_POLL_S) if gone is not None else left)
+            self.queue.popleft()
+            self.inside.add(ticket)
+            # The next in line may have a free place too.
+            self.cond.notify_all()
             return ticket
 
     def leave(self, ticket: int) -> None:
         with self.cond:
-            if self.head == ticket:
-                self.head += 1
-                self._skip()
+            self.inside.discard(ticket)
             self.cond.notify_all()
 
 
 def worker_command() -> list[str]:
+    """transformers' serving process, in the door's own Python."""
     return [sys.executable, str(Path(__file__).resolve().parent.parent / "server" / "serve.py")]
+
+
+def engine_command() -> list[str] | None:
+    """The inference engine's serving process, in the image's own Python for
+    it, or None where the image has none."""
+    if not ENGINE_PYTHON.is_file():
+        return None
+    return [str(ENGINE_PYTHON), str(Path(__file__).resolve().parent.parent / "server" / "engine.py")]
 
 
 # What a model served to renters may hold: weights in safetensors and plain
@@ -195,18 +242,28 @@ def identity_of(model: str, target: dict, thinking: bool, files: str) -> str:
 
 
 class Serving:
-    def __init__(self, root: Path, models, jobs, sealed, *, gpus: list[dict], gate: threading.Lock, worker: list[str] | None = None, version: str = "dev", rent: bool = False):
+    def __init__(self, root: Path, models, jobs, sealed, *, gpus: list[dict], gate: threading.Lock, worker: list[str] | None = None, version: str = "dev", rent: bool = False,
+                 engine: list[str] | None | str = "image"):
         self.dir = root / "door"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.dir / "serving.json"
         self.log_path = self.dir / "serve.log"
         self.spec_path = self.dir / "serve-spec.json"
+        # Where the engine keeps what it builds for a GPU (compiled kernels,
+        # never weights or chats), so a model served again starts sooner.
+        self.engine_cache = root / "engine-cache"
         self.models = models
         self.jobs = jobs
         self.sealed = sealed
         self.gpus = gpus
         self.gate = gate  # shared with the jobs: a machine trains or serves
         self.worker = worker or worker_command()
+        # The inference engine's process: the image's own beside the image's
+        # own transformers process; a test's own when it names one; none
+        # beside a test's transformers stand-in.
+        if engine == "image":
+            engine = engine_command() if worker is None else None
+        self.engine = engine
         self.version = version
         # A machine that serves renters (door/server.py): what it serves loads
         # from safetensors and text alone.
@@ -217,7 +274,12 @@ class Serving:
         self.stdin_lock = threading.Lock()
         self.line = Line(QUEUE_MAX)
         self.proc: subprocess.Popen | None = None
+        # The serving process's answers, each to the chat that waits for it
+        # (by its id); its other lines ("ready", "failed") to `lines`.
         self.lines: queue.Queue | None = None
+        self.waiters: dict[str, queue.Queue] = {}
+        self.ended = threading.Event()
+        self.ended.set()
         self.stopping: threading.Event | None = None
         self._recover()
 
@@ -333,25 +395,45 @@ class Serving:
 
     # ── serving ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _options(spec: dict) -> dict:
+        """How the model is to be served: which engine, and the engine's own
+        settings an owner may give (all optional)."""
+        engine = spec.get("engine", "auto")
+        if engine not in ENGINES:
+            raise ServeError('"engine" is "auto" (the inference engine, and transformers when the engine cannot load the model), "vllm" (the engine alone) or "transformers"', code="bad_engine")
+        eager = spec.get("eager", False)
+        if not isinstance(eager, bool):
+            raise ServeError('"eager" is true or false: true starts the engine sooner and answers slower (no compiled GPU graphs)', code="bad_engine")
+        context = spec.get("context")
+        if context is not None and (not isinstance(context, int) or isinstance(context, bool) or not CONTEXT_MIN <= context <= CONTEXT_MAX):
+            raise ServeError(f'"context" is how many tokens the engine reads in one chat, prompt and answer together: a whole number from {CONTEXT_MIN} to {CONTEXT_MAX}', code="bad_engine")
+        return {"engine": engine, "eager": eager, "context": context}
+
     def start(self, spec) -> dict:
         if not isinstance(spec, dict):
             raise ServeError('the body is {"model": "<m_…, j_… or a base model>", "thinking": false}')
         thinking = spec.get("thinking", False)
         if not isinstance(thinking, bool):
             raise ServeError('"thinking" is true or false: whether the model thinks before it answers (models that can)')
+        options = self._options(spec)
         model = spec.get("model")
         if not self.gpus and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
             raise ServeError("this machine sees no GPU, so nothing is served: the machine is told to us, and the GPUs should come back with a restart of the machine", 503, "no_gpu")
         with self.gate:
             cur = self.state()
             if cur and cur.get("state") in LIVE:
-                if cur.get("model") == model and cur.get("thinking") == thinking:
+                if cur.get("model") == model and cur.get("thinking") == thinking and (cur.get("asked") or {"engine": "auto", "eager": False, "context": None}) == options:
                     return cur
                 raise ServeError(f"{cur.get('model')} is served on this machine: one model at a time. Stop serving it first (DELETE /serve)", 409, "serving")
             running = self.jobs.current()
             if running:
                 raise ServeError(f"job {running} is training: a machine trains or serves, one at a time. Stop the job (POST /jobs/{running}/stop) or wait for its end", 409, "busy")
             target = self._resolve(model)
+            if options["engine"] == "vllm":
+                refusal = self.engine_refusal(target)
+                if refusal:
+                    raise ServeError(f"the engine does not serve {model}: {refusal}. Serve it with \"engine\": \"auto\" or \"transformers\"", 409, "engine_refused")
             fetch = target["base"] is not None and not self.models.ready(target["base"])
             state = {
                 "model": model, "kind": target["kind"], "method": target["method"], "base": target["base"], "thinking": thinking,
@@ -359,31 +441,99 @@ class Serving:
                 "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None, "code": None,
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
                 "left": 0, "rentLeft": 0,
+                # What was asked for, and what answers once it is ready.
+                "asked": options, "engine": None, "engineWhy": None, "slots": None,
             }
             with self.lock:
                 write_json(self.state_path, state)
                 self.stopping = threading.Event()
                 stopping = self.stopping
             threading.Thread(target=self._run, args=(target, state, stopping), name="serve", daemon=True).start()
-        self._log(f"serving {model} ({target['method']}{', base ' + target['base'] if target['base'] and target['method'] != 'base' else ''})")
+        self._log(f"serving {model} ({target['method']}{', base ' + target['base'] if target['base'] and target['method'] != 'base' else ''}; engine {options['engine']})")
         return state
 
     def _next(self, lines: queue.Queue, timeout: float, stopping: threading.Event):
+        """The serving process's next line that answers no chat ("ready" or
+        "failed"), or None: it ended, the time ran out, or a stop came."""
         end = time.time() + timeout
         while time.time() < end:
             if stopping.is_set():
                 return None
             try:
-                raw = lines.get(timeout=1)
+                msg = lines.get(timeout=1)
             except queue.Empty:
                 continue
-            if raw is None:
-                return None
-            try:
-                return json.loads(raw)
-            except ValueError:
-                continue
+            return msg
         return None
+
+    def engine_refusal(self, target: dict) -> str | None:
+        """Why the inference engine does not serve this model, or None."""
+        if self.engine is None:
+            return "this machine's image has no inference engine"
+        if not self.gpus:
+            return "this machine sees no GPU, and the engine serves on GPUs"
+        if target["method"] == "lora" and (self.models.entry(target["base"]) or {}).get("moe"):
+            # Not proven: the engine's own part for an adapter on a
+            # mixture-of-experts model's experts, as the trainer makes it.
+            return "an adapter trained on a mixture-of-experts model is served by transformers until the engine is proven to apply it whole on a GPU"
+        return None
+
+    def _plan(self, target: dict, asked: dict) -> tuple[list[tuple[str, list[str]]], str | None]:
+        """Which serving processes to try, in order, and why the engine is
+        not among them (None when it is first)."""
+        if asked["engine"] == "transformers":
+            return [("transformers", self.worker)], "transformers was asked for"
+        refusal = self.engine_refusal(target)
+        if refusal:
+            return [("transformers", self.worker)], refusal
+        if asked["engine"] == "vllm":
+            return [("vllm", self.engine)], None
+        return [("vllm", self.engine), ("transformers", self.worker)], None
+
+    def _launch(self, command: list[str], env: dict, stopping: threading.Event):
+        """Starts a serving process and waits for its first line. Its answers
+        go to the chats that wait for them, by id (`self.waiters`). Answers
+        (the process, its first line); the process is ended when a stop came."""
+        with self.log_path.open("ab") as log:
+            proc = subprocess.Popen([*command, str(self.spec_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                    cwd=str(self.dir), env=env, start_new_session=True)
+        lines: queue.Queue = queue.Queue()
+        waiters: dict[str, queue.Queue] = {}
+        ended = threading.Event()
+
+        def pump() -> None:
+            for raw in proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                rid = msg.get("id")
+                if rid is None:
+                    lines.put(msg)
+                    continue
+                with self.lock:
+                    mine = waiters.get(rid)
+                if mine is not None:
+                    mine.put(msg)
+            lines.put(None)
+            # Every chat still waiting hears that the process is gone.
+            with self.lock:
+                ended.set()
+                waiting = list(waiters.values())
+            for mine in waiting:
+                mine.put(None)
+
+        threading.Thread(target=pump, name="serve-out", daemon=True).start()
+        # A stop sees the process here and ends it, or this sees the stop.
+        with self.lock:
+            self.proc, self.lines, self.waiters, self.ended = proc, lines, waiters, ended
+            stopped = stopping.is_set()
+        if stopped:
+            self._kill(proc)
+            return proc, None
+        return proc, self._next(lines, LOAD_TIMEOUT_S, stopping)
 
     def _run(self, target: dict, state: dict, stopping: threading.Event) -> None:
         proc = None
@@ -405,11 +555,17 @@ class Serving:
             self._set(phase="reading the model's files")
             files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
             identity = identity_of(state["model"], target, state["thinking"], files)
+            asked = state.get("asked") or {"engine": "auto", "eager": False, "context": None}
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,
                     # A machine that serves renters reads every model with its base's tokenizer and template.
-                    "tokenizer_from_base": self.rent}
+                    "tokenizer_from_base": self.rent,
+                    # The engine's own: the GPUs it shares the model across, how
+                    # many chats it answers at once, what the owner asked of it,
+                    # where it keeps what it builds, and the weights' size.
+                    "gpu_list": self.gpus, "slots": ENGINE_SLOTS, "eager": asked.get("eager", False), "context": asked.get("context"),
+                    "cache": str(self.engine_cache), "bytes": (self.models.entry(target["base"]) or {}).get("bytes") if target["base"] else None}
             write_json(self.spec_path, spec)
             with self.lock:
                 # A stop that came meanwhile stays a stop.
@@ -422,40 +578,38 @@ class Serving:
             # USE_HUB_KERNELS: offline, transformers' download of GPU kernels
             # fails and the model never loads on a GPU (the Dockerfile says why).
             env.update({"PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "USE_HUB_KERNELS": "0", "TOKENIZERS_PARALLELISM": "false"})
-            with self.log_path.open("ab") as log:
-                proc = subprocess.Popen([*self.worker, str(self.spec_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                        cwd=str(self.dir), env=env, start_new_session=True)
-            lines: queue.Queue = queue.Queue()
-
-            def pump() -> None:
-                for raw in proc.stdout:
-                    lines.put(raw)
-                lines.put(None)
-
-            threading.Thread(target=pump, name="serve-out", daemon=True).start()
-            # A stop sees the process here and ends it, or this sees the stop.
-            with self.lock:
-                self.proc, self.lines = proc, lines
-                stopped = stopping.is_set()
-            if stopped:
-                self._kill(proc)
-                return
-            first = self._next(lines, LOAD_TIMEOUT_S, stopping)
-            if stopping.is_set():
-                return
-            if not first or not first.get("ready"):
+            plan, engine_why = self._plan(target, asked)
+            first = None
+            served_by = plan[0][0]
+            for i, (name, command) in enumerate(plan):
+                served_by = name
+                if i:
+                    self._set(phase="loading the model into the GPUs' memory with transformers (the engine did not load it)")
+                proc, first = self._launch(command, env, stopping)
+                if stopping.is_set():
+                    self._kill(proc)
+                    return
+                if first and first.get("ready"):
+                    break
                 why = (first or {}).get("failed") or self._last_line() or "the model did not load within the hour"
-                self._fail("load_failed", f"the model did not load: {why}")
                 self._kill(proc)
-                self._log(f"{state['model']} did not load: {why}")
+                self._log(f"{state['model']} did not load with {name}: {why}")
+                if i + 1 < len(plan):
+                    engine_why = f"the engine did not load it: {why}"[:400]
+                    continue
+                self._fail("load_failed", f"the model did not load: {why}")
                 return
+            slots = first.get("slots")
+            slots = slots if isinstance(slots, int) and not isinstance(slots, bool) and 1 <= slots <= 256 else 1
+            self.line.set_slots(slots)
             with self.lock:
                 cur = read_json(self.state_path, {}) or {}
                 if stopping.is_set() or cur.get("state") not in LIVE:
                     return
-                cur.update(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"))
+                cur.update(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"),
+                           engine=str(first.get("engine") or served_by)[:80], engineWhy=engine_why, slots=slots)
                 write_json(self.state_path, cur)
-            self._log(f"{state['model']} is ready on {first.get('device')}")
+            self._log(f"{state['model']} is ready on {first.get('device')} ({cur['engine']}, {slots} chat{'s' if slots > 1 else ''} at once)")
             proc.wait()
             if not stopping.is_set():
                 self._fail("process_ended", f"the serving process ended: {self._last_line() or f'its code {proc.returncode}'}")
@@ -503,6 +657,7 @@ class Serving:
                     self.stopping.set()
                 proc = self.proc if live else None
                 if live:
+                    # The chats still waiting hear it from their process's end.
                     self.proc, self.lines = None, None
                 s.update(state="stopped", phase="stopped", by=by, **({"endedAt": now_iso(), "why": None, "code": None} if live else {}))
                 write_json(self.state_path, s)
@@ -587,16 +742,22 @@ class Serving:
             except Exception:  # noqa: BLE001 - a look that fails is no leave
                 return True
 
+        rid: str | None = None
+        waiters: dict | None = None
         try:
             # Gone as its turn came: the model is not asked.
             if not still_there():
                 self._left(renter, "as its chat's turn came: the model was not asked")
                 raise CallerGone()
-            with self.lock:
-                proc, lines = self.proc, self.lines
-            if proc is None or lines is None or proc.poll() is not None:
-                raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
             rid = secrets.token_hex(8)
+            # This chat's answer comes here, whatever else the process answers
+            # meanwhile.
+            mine: queue.Queue = queue.Queue()
+            with self.lock:
+                proc, waiters = self.proc, self.waiters
+                if proc is None or self.ended.is_set() or proc.poll() is not None:
+                    raise ServeError("the model is no longer served on this machine: serve it again", 409, "not_serving")
+                waiters[rid] = mine
             # The answer's own limit: it ends there and reads "length".
             req["max_seconds"] = min(req.get("max_seconds") or ANSWER_LIMIT_S, ANSWER_LIMIT_S)
             if not self._send(proc, {"id": rid, **req}):
@@ -624,20 +785,15 @@ class Serving:
                         raise CallerGone()
                     raise ServeError(f"the answer took over {ANSWER_TIMEOUT_S // 60} minutes: the serving process was ended; serve the model again", 504, "too_slow")
                 try:
-                    raw = lines.get(timeout=min(left, GONE_POLL_S if gone is not None and not stopped else 5))
+                    msg = mine.get(timeout=min(left, GONE_POLL_S if gone is not None and not stopped else 5))
                 except queue.Empty:
                     continue
-                if raw is None:
+                if msg is None:
                     if stopped:
                         self._left(renter, "while the model answered: the answer was stopped")
                         raise CallerGone()
                     raise ServeError(f"the serving process ended while it answered: {self._last_line() or 'no words'}", 502, "serve_failed")
-                try:
-                    msg = json.loads(raw)
-                except ValueError:
-                    continue
-                if msg.get("id") == rid:
-                    break
+                break
             if stopped:
                 self._left(renter, "while the model answered: the answer was stopped")
                 raise CallerGone()
@@ -675,4 +831,7 @@ class Serving:
                 raise CallerGone()
             raise
         finally:
+            if waiters is not None and rid is not None:
+                with self.lock:
+                    waiters.pop(rid, None)
             self.line.leave(ticket)

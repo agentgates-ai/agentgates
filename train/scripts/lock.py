@@ -14,25 +14,38 @@ import json
 import sys
 
 
-def main(report_path: str, requirements_in: str, base: str) -> None:
+def main(report_path: str, requirements_in: str, base: str, urls: bool = False) -> None:
+    """`urls`: each file by its own address (the engine's lock, whose files
+    come from two indexes: PyTorch's and PyPI)."""
     report = json.load(open(report_path))
     lines = []
     for item in report.get("install", []):
         meta = item.get("metadata", {})
         name = meta.get("name")
         version = meta.get("version")
-        hashes = ((item.get("download_info") or {}).get("archive_info") or {}).get("hashes") or {}
+        info = item.get("download_info") or {}
+        hashes = (info.get("archive_info") or {}).get("hashes") or {}
         sha = hashes.get("sha256")
         if not (name and version and sha):
             raise SystemExit(f"no exact file for {name} {version}: the lock needs a file with a sha256")
-        lines.append((name.lower(), f"{name}=={version} --hash=sha256:{sha}"))
+        if urls:
+            url = info.get("url") or ""
+            if not url.startswith("https://") or "#" in url:
+                raise SystemExit(f"no plain https address for {name} {version}: {url[:120]}")
+            lines.append((name.lower(), f"{name} @ {url} --hash=sha256:{sha}"))
+        else:
+            lines.append((name.lower(), f"{name}=={version} --hash=sha256:{sha}"))
     inputs = open(requirements_in, "rb").read()
-    print("# requirements.lock: what the training image installs on its base, exact files.")
+    which = requirements_in.rsplit("/", 1)[-1]
+    print(f"# {which.replace('.in', '.lock')}: what the training image installs, exact files.")
     print(f"# base: {base}")
-    print(f"# from requirements.in sha256 {hashlib.sha256(inputs).hexdigest()}")
+    print(f"# from {which} sha256 {hashlib.sha256(inputs).hexdigest()}")
     for _, line in sorted(lines):
         print(line)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    args = sys.argv[1:]
+    use_urls = "--urls" in args
+    args = [a for a in args if a != "--urls"]
+    main(*args[:3], urls=use_urls)

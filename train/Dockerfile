@@ -1,8 +1,8 @@
-# The Agentgates training machine: a sealed GPU machine's image, with the
-# door (an HTTP API on 8080 that answers only the machine's owner), the
-# trainer and its presets, the serving process that answers the owner's
-# chats with a trained model, and the list of base models it fetches and
-# checks.
+# The Agentgates training machine: a GPU machine's image, with the door (an
+# HTTP API on 8080 that answers only the machine's owner), the trainer and
+# its presets, the processes that serve a model to its owner and renters (the
+# inference engine, vLLM, many chats at once; transformers, one at a time),
+# and the list of base models it fetches and checks.
 #
 # Built and checked by .github/workflows/train-image.yml, never by hand: the
 # door's tests, then a short training run of every preset on a tiny model of
@@ -37,6 +37,18 @@ COPY requirements.lock /opt/train/requirements.lock
 # The base ships `spin`, a tool for building packages that this image never
 # runs, which wants an older click than the hub's client: it goes.
 RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/train/requirements.lock && pip check
+
+# The inference engine (server/engine.py): vLLM in a Python of its own, with
+# the PyTorch it was built for (2.14.0), beside the trainer's (2.15.0, on which
+# training was proven on a GPU). Exact files by sha256 and address
+# (engine.lock, written by the workflow's lock job inside this base). Triton
+# and CUDA's compiler build some of its GPU kernels on the machine, and want
+# a C compiler.
+COPY engine.lock /opt/train/engine.lock
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/engine \
+ && /opt/engine/bin/pip install --no-deps --require-hashes -r /opt/train/engine.lock \
+ && /opt/engine/bin/pip check
 
 COPY door /opt/train/door
 COPY trainer /opt/train/trainer

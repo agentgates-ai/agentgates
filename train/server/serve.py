@@ -1,5 +1,7 @@
-"""Serves one model on the training machine to its owner: the process the door
-starts for POST /serve (door/serving.py), on every GPU of the machine.
+"""Serves one model on the training machine to its owner with transformers'
+own generate, one chat at a time: the process the door starts for POST /serve
+(door/serving.py) when the inference engine (server/engine.py) is not asked
+for or cannot load the model, on every GPU of the machine.
 
 It reads the spec the door wrote (the model's folder, an adapter's base,
 whether it thinks before it answers), loads the weights the way the trainer
@@ -257,7 +259,10 @@ def main(spec_path: str) -> int:
         say(f"not loaded: {type(err).__name__}: {str(err)[:400]}")
         out({"failed": f"{type(err).__name__}: {str(err)[:300]}"})
         return 1
-    out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context})
+    import transformers
+
+    out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context,
+         "slots": 1, "engine": f"transformers {transformers.__version__}"})
     inbox = Inbox(sys.stdin)
     while True:
         req = inbox.chats.get()

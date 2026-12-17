@@ -32,7 +32,8 @@ machine's owner.
   PUT    /store-grant?sha256=<hex>   the store grant: this machine keeps its owner's models in Agentgates' storage
   GET    /opened                    the models opened here; GET /opened/<model> one
   DELETE /opened/<model>            delete an opened model's files
-  POST   /serve?sha256=<hex>        serve a model to its owner: one opened here (m_…), a done job's (j_…), or a base model
+  POST   /serve?sha256=<hex>        serve a model to its owner: one opened here (m_…), a done job's (j_…), or a base model;
+                                    "engine": auto (the inference engine, else transformers), vllm or transformers
   GET    /serve                     what is served, and its answers and tokens so far
   DELETE /serve                     stop serving it
   GET    /serve/logs?from=&max=     the serving process's own lines
@@ -233,7 +234,7 @@ MACHINE_NAME = re.compile(r"compute-[a-z0-9]{1,40}")
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
                  watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
-                 plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None):
+                 plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None, engine: list[str] | None | str = "image"):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -323,7 +324,7 @@ class Door:
         # under this lock before they start.
         self.gate = threading.Lock()
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
-        self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None)
+        self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None, engine=engine)
         self.jobs.serving = self.serving.busy
         self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
         self.jobs.plain = self.plain
