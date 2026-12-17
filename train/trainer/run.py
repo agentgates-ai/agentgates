@@ -69,6 +69,19 @@ def planned_steps(goal: str, rows: int, s: dict, devices: int = 1) -> int:
     return max(1, math.ceil(math.ceil(rows * per_row / per_step) * float(s.get("epochs", 1))))
 
 
+def memory_line(when: str) -> None:
+    """This process's memory, from the kernel: its own (a private copy of
+    weights shows here), files mapped (shared between processes), and its
+    peak. On a machine with several GPUs each process says it, so a run
+    shows whether every process held its own copy of the weights."""
+    try:
+        status = {k: v for k, _, v in (l.partition(":") for l in Path("/proc/self/status").read_text().splitlines())}
+        gb = lambda key: int(status.get(key, "0 kB").split()[0]) / 1e6
+        say(f"process {os.environ.get('RANK', '0')} {when}: {gb('RssAnon'):.1f} GB of its own, {gb('RssFile'):.1f} GB of files mapped, peak {gb('VmHWM'):.1f} GB")
+    except (OSError, ValueError, IndexError):
+        pass
+
+
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -242,8 +255,14 @@ def main(job_path: str) -> None:
     if "learning_rate" not in job.get("settings", {}) and method == "full":
         s["learning_rate"] = s["full_learning_rate"]
     start_from = job.get("from") or None
+    # "shard": the model spread across every GPU (FSDP2, set by the door's
+    # launch), which also works out activations again on the way back, so
+    # the trainer's own gradient checkpointing stays off.
+    shard = job.get("parallel") == "shard"
+    processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}, "
-        f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}")
+        f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
+        + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
 
     train = load_rows(goal, job["data"])
     evals = load_rows(goal, job["eval"]) if job.get("eval") else None
@@ -315,12 +334,15 @@ def main(job_path: str) -> None:
         report_to="none",
         bf16=cuda,
         use_cpu=not cuda,
-        gradient_checkpointing=bool(s.get("gradient_checkpointing", cuda)),
+        gradient_checkpointing=False if shard else bool(s.get("gradient_checkpointing", cuda)),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
         # No kernels from Hugging Face: offline they fail to download and the
-        # model never loads on a GPU (the Dockerfile says why).
-        model_init_kwargs={"dtype": dtype, "use_kernels": False},
+        # model never loads on a GPU (the Dockerfile says why). With several
+        # processes each loads onto no GPU of its own choosing ("auto" would
+        # spread one process's copy over every GPU): copies go each to its
+        # own GPU, a spread model is read by the first process alone.
+        model_init_kwargs={"dtype": dtype, "use_kernels": False, **({"device_map": None} if processes > 1 else {})},
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 
@@ -375,8 +397,10 @@ def main(job_path: str) -> None:
             raise SystemExit(f"the adapter of {start_from['model']} does not fit this model: {len(unread)} of its weights found no place, the first {unread[0]}")
         say(f"its adapter's {len(state)} weights loaded")
 
+    memory_line("with the model loaded")
     started = time.time()
     result = trainer.train()
+    memory_line("after training")
     trainer.save_model(job["output"])
     if trainer.accelerator.is_main_process:
         processing = getattr(trainer, "processing_class", None)

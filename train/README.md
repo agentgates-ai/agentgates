@@ -87,6 +87,14 @@ Listed in [`models.json`](models.json): each one at a fixed revision, every file
 | `qwen3.8-27b` | Qwen3.8 27B | Apache-2.0 | a GPU of 80 GB or more |
 | `qwen3.6-35b-a3b` | Qwen3.6 35B-A3B | Apache-2.0 | a GPU of 96 GB or more |
 
+### Any other open model
+
+Any model open to everyone on Hugging Face trains too, named by its repository and one revision, the commit's 40 hex characters: `"base": "Qwen/Qwen3-8B@<revision>"` (the CLI pins the newest revision for you). The machine reads the model's files from Hugging Face's API at that revision, each with its size and hash, fetches them (a file of a gigabyte or more in pieces over several connections at once, going on from the pieces it has after a restart), and checks every file against its hash before training. Weights in safetensors only, and no code from the model's repository is ever run: a model trains when the image's transformers has its architecture, and is served by the inference engine when vLLM has it (with your adapter when vLLM's class for it takes one), else by transformers. [`architectures.json`](architectures.json) lists both, read from the two libraries' source by [`scripts/architectures.py`](scripts/architectures.py) and checked against the libraries inside the image at every build. The model's license is shown, as its card names it and as its license file begins; nothing is refused for its license. A model that asks each person to accept its terms before downloading, or a private one, is not fetched.
+
+### Several GPUs
+
+A model one GPU holds trains on one, or as a copy on each GPU of the machine, each training a share of every step. A model one GPU cannot hold is spread across every GPU of the machine (PyTorch's FSDP2 through accelerate): each GPU holds its share of the weights and the layer it works on, only the first process reads the weights from disk, and the trained adapter is gathered whole to be saved. Which of the three, and whether a model fits a machine at all, is estimated before the job starts from the model's size (two bytes a parameter, about a quarter more for training adapters, eight times for every weight) and said in words when it does not fit. The engine serves a model the same way, across as many GPUs as it needs.
+
 ## The goals
 
 | Goal | What the model learns | A row |

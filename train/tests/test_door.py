@@ -467,6 +467,54 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs", {"goal": "teleport", "base": "toy-1b"})
         self.assertEqual(body["code"], "bad_goal")
 
+    def test_any_open_model_on_hugging_face_trains_by_its_name_and_revision(self):
+        repo, rev = "acme/Tiny-Chat-8B", "c" * 40
+        cfg = json.dumps({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "num_hidden_layers": 4}).encode()
+        lic, tok, weights = b"MIT License\n\nCopyright\n", b"{}", b"\x03" * 2048
+        bodies = {"config.json": cfg, "LICENSE": lic, "tokenizer.json": tok, "model.safetensors": weights}
+        self.downloader.files.update(bodies)
+
+        def sib(name, data, lfs=False):
+            return {"rfilename": name, "size": len(data), **({"lfs": {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}} if lfs else
+                                                            {"blobId": hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()})}
+        info = {"id": repo, "sha": rev, "gated": False, "private": False, "cardData": {"license": "mit"}, "safetensors": {"total": 1_000_000},
+                "siblings": [sib("config.json", cfg), sib("LICENSE", lic), sib("tokenizer.json", tok), sib("model.safetensors", weights, True),
+                             sib("modeling_tiny.py", b"x")]}
+        gated = dict(info, gated="auto")
+
+        def get(url, binary=False):
+            if "/api/models/acme/Gated" in url:
+                return gated
+            if "/api/models/" in url:
+                return info
+            return {"config.json": json.loads(cfg), "LICENSE": lic}.get(url.rsplit("/", 1)[-1])
+        self.door.models.hub_get = get
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        ref = f"{repo}@{rev}"
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": ref, "data": ["train.jsonl"]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"]["parallel"], "one")
+        status, body = self.post_json("/jobs", {"goal": "imitate", "base": ref, "data": ["train.jsonl"]})
+        self.assertEqual(status, 201, body)
+        job = self.wait_state(body["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        folder = self.root / "data" / "models" / "hf--acme--Tiny-Chat-8B--cccccccccccc"
+        self.assertEqual((folder / "model.safetensors").read_bytes(), weights)
+        self.assertFalse((folder / "modeling_tiny.py").exists())
+        listed = {m["id"]: m for m in self.call("GET", "/models")[1]["models"]}
+        self.assertEqual((listed[ref]["state"], listed[ref]["license"], listed[ref]["licenseFirstLine"], listed[ref]["listed"]), ("ready", "mit", "MIT License", False))
+        log = self.call("GET", f"/jobs/{job['id']}/logs")[1]["text"]
+        self.assertIn(f"trained imitate {ref}", log)
+        self.assertIn("its license file begins: MIT License", log)
+        # No revision, or a model that asks each person to accept its terms:
+        # refused before anything is fetched.
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": repo, "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (400, "unknown_base"))
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": f"acme/Gated@{rev}", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (400, "gated_model"))
+        status, body = self.call("POST", f"/models/{ref}/fetch")
+        self.assertEqual((status, body["model"], body["state"]), (202, ref, "ready"))
+
     def test_a_body_must_match_the_hash_its_signed_query_names(self):
         body = json.dumps({"goal": "imitate"}).encode()
         status, answer = self.call("POST", f"/jobs?sha256={'0' * 64}", body)
@@ -542,14 +590,27 @@ class DoorTests(DoorCase):
         self.assertIn("did not match its hash twice", str(ctx.exception))
 
     def test_a_job_that_does_not_fit_the_gpus_is_refused(self):
+        # A machine its list does not name: the estimate decides (a B300 of
+        # 268 GB, its driver silent on it), here for 400 billion parameters.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0]["params"] = 400_000_000_000
+        self.door.models.catalog = catalog
         self.door.jobs.gpus = [{"name": "NVIDIA B300"}]
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
         status, body = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
         self.assertEqual(body["code"], "does_not_fit")
+        self.assertIn("1000 GB of GPU memory", body["error"])
+        # Eight of them hold it spread across all (FSDP2).
+        self.door.jobs.gpus = [{"name": "NVIDIA B300"}] * 8
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"]["parallel"], "shard")
 
     def test_every_weight_trains_only_where_it_fits(self):
         catalog = json.loads((self.root / "models.json").read_text())
         catalog["models"][0]["full_fits"] = ["1xb300"]
+        # 20 billion parameters: adapters fit an H200, every weight does not.
+        catalog["models"][0]["params"] = 20_000_000_000
         (self.root / "models.json").write_text(json.dumps(catalog))
         self.door.models.catalog = catalog
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')

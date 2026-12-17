@@ -31,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import datafeed, rows
+from . import datafeed, hub, rows
 from . import seal as S
 from .files import FileError, Files
 from .models import ModelError, Models
@@ -48,6 +48,14 @@ OWNER_CODE_WORDS = ("this machine ran its owner's own code, so it answers no ren
                     "a rented model is asked on a machine where no code of its owner's has run")
 
 STOP_GRACE_S = 30
+# A model one GPU cannot hold trains spread across every GPU (FSDP2): each
+# holds its share of the weights, only the first process reads them from
+# disk, every layer is gathered when it is worked on and its activations
+# worked out again on the way back; the trained adapter is gathered whole
+# to be saved.
+SHARD_FLAGS = ["--use_fsdp", "--fsdp_version", "2", "--fsdp_auto_wrap_policy", "TRANSFORMER_BASED_WRAP",
+               "--fsdp_reshard_after_forward", "true", "--fsdp_state_dict_type", "FULL_STATE_DICT",
+               "--fsdp_cpu_ram_efficient_loading", "true", "--fsdp_activation_checkpointing", "true", "--fsdp_offload_params", "false"]
 LOG_PAGE_MAX = 1 << 20
 END_STATES = ("done", "failed", "stopped")
 
@@ -239,18 +247,20 @@ class Jobs:
         if goal not in rows.GOALS:
             raise JobError(f'"goal" is one of {", ".join(rows.GOALS)}', code="bad_goal")
         base = spec.get("base")
-        if base is not None and (not isinstance(base, str) or self.models.entry(base) is None):
-            known = ", ".join(m["id"] for m in self.models.catalog["models"])
-            raise JobError(f'no base model "{str(base)[:60]}": the machine has {known}', code="unknown_base")
+        entry = None
+        if base is not None:
+            if not isinstance(base, str):
+                raise JobError('"base" is a listed model\'s id or <org>/<name>@<revision>', code="unknown_base")
+            try:
+                # A listed model, or any open model on Hugging Face named by
+                # its repository and revision, read from its API once.
+                entry = self.models.resolve(base)
+            except hub.HubError as err:
+                raise JobError(str(err), err.status, err.code)
         if goal != "code" and base is None:
             raise JobError('"base" names the model to train (GET /models lists them)', code="base_required")
         if goal != "code" and not self.gpus and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
             raise JobError("this machine sees no GPU, so nothing is trained: the machine is told to us, and the GPUs should come back with a restart of the machine", 503, "no_gpu")
-        if base is not None and self.gpus:
-            fits = self.models.entry(base)["fits"]
-            have = self._gpu_shape()
-            if have and have not in fits:
-                raise JobError(f"{base} does not fit this machine's GPUs ({have}): it trains on {', '.join(fits)}", code="does_not_fit")
         names = spec.get("data") or []
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise JobError('"data" is a list of file names sent to the machine (PUT /files/<name>)')
@@ -316,14 +326,9 @@ class Jobs:
                 raise JobError(f'"sealTo" is the owner\'s version 2 key (k2.…): {err}', err.status if err.code == "seal_unavailable" else 400, err.code)
         start_from = self._check_from(spec.get("from"), goal, base)
         settings = clean_settings(spec.get("settings"))
-        if base is not None and self.models.entry(base).get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
+        if entry is not None and entry.get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
-        if settings.get("method") == "full" and base is not None and self.gpus:
-            full = self.models.entry(base).get("full_fits") or []
-            have = self._gpu_shape()
-            if have and have not in full:
-                where = ", ".join(full) if full else "no machine we sell"
-                raise JobError(f'every weight of {base} does not fit this machine ({have}): train adapters ("method": "lora"), or every weight on {where}', code="does_not_fit")
+        parallel = self._parallel_for(base, entry, settings) if goal != "code" and entry is not None and self.gpus else None
         if start_from and start_from.get("method") == "lora" and settings.get("method") == "full" and goal != "code":
             raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
         return {
@@ -333,7 +338,40 @@ class Jobs:
             "name": name,
             "sealTo": seal_to,
             "from": start_from,
+            "parallel": parallel,
         }
+
+    def _parallel_for(self, base: str, entry: dict, settings: dict) -> dict:
+        """How the model trains on this machine's GPUs (door/hub.py
+        plan_for): on one, a copy on each, or spread across all; JobError
+        when it does not fit. A listed model keeps the machines its list
+        names (measured or estimated when it was listed)."""
+        method = settings.get("method", "lora")
+        n = len(self.gpus)
+        copies = {"parallel": "one" if n == 1 else "replica", "gpus": n}
+        shape = self._gpu_shape()
+        # Each GPU's memory as its driver says it, else as its kind is sold.
+        kind = shape.split("x", 1)[1] if shape else ""
+        sizes = [float(g.get("memoryGb") or hub.GPU_GB.get(kind) or 0) for g in self.gpus]
+        listed = self.models.listed(base) is not None
+        if listed and shape and shape in ((entry.get("full_fits") if method == "full" else entry.get("fits")) or []):
+            return copies
+        if not all(sizes):
+            # A GPU of no kind we know, whose memory its driver did not say:
+            # a listed model is tried as before, any other is not guessed at.
+            if listed:
+                return copies
+            raise JobError(f"this machine's GPUs did not say their memory, so whether {base} fits is unknown", 409, "gpu_unknown")
+        plan = hub.plan_for(entry, sizes, method)
+        if plan is not None:
+            return plan
+        need = hub.train_bytes(entry) * (hub.FULL_ROOM if method == "full" else hub.LORA_ROOM) / 1e9
+        have = f"{n} x {min(sizes):.0f} GB"
+        if method == "full":
+            raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train, more than this machine holds ({have}): '
+                           'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
+        raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters, more than this machine holds ({have}): "
+                       "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
 
     def _check_from(self, model, goal: str, base) -> dict | None:
         """A model opened on this machine (POST /sealed/<model>/open) to start
@@ -471,7 +509,11 @@ class Jobs:
             if job["base"]:
                 entry = self.models.entry(job["base"])
                 self._set(job_id, phase=f"fetching the base model {job['base']}")
-                self._log(job_id, f"base model {job['base']}: {entry['repo']} at {entry['revision'][:12]}, {entry['license']['spdx']}")
+                self._log(job_id, f"base model {job['base']}: {entry['repo']} at {entry['revision'][:12]}, {entry['license']['spdx']}"
+                          + (f" (its license file begins: {entry['license']['first_line']})" if not entry.get("listed", True) and entry["license"].get("first_line") else ""))
+                plan = job.get("parallel") or {}
+                if plan.get("parallel") == "shard":
+                    self._log(job_id, f"it is spread across the machine's {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)")
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:
@@ -508,6 +550,7 @@ class Jobs:
                 "progress": str(folder / "progress.json"),
                 "metrics": str(folder / "metrics.jsonl"),
                 "gpus": len(self.gpus),
+                "parallel": (job.get("parallel") or {}).get("parallel"),
                 "image": self.version,
                 "from": job.get("from"),
             }
@@ -689,7 +732,10 @@ class Jobs:
             return [*self.trainer, job_json], str(folder), env
         runner = str(Path(__file__).resolve().parent.parent / "trainer" / "run.py")
         if len(self.gpus) > 1:
-            return ["accelerate", "launch", "--num_processes", str(len(self.gpus)), "--num_machines", "1", "--mixed_precision", "bf16", "--dynamo_backend", "no", runner, job_json], str(folder), env
+            launch = ["accelerate", "launch", "--num_processes", str(len(self.gpus)), "--num_machines", "1", "--mixed_precision", "bf16", "--dynamo_backend", "no"]
+            if (job.get("parallel") or {}).get("parallel") == "shard":
+                launch += SHARD_FLAGS
+            return [*launch, runner, job_json], str(folder), env
         return [sys.executable, runner, job_json], str(folder), env
 
     def _recover(self) -> None:

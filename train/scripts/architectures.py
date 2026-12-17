@@ -1,0 +1,182 @@
+"""Writes architectures.json: which model architectures this image trains and
+serves, so a machine (door/hub.py) and the owner's computer (the CLI, before
+anything is paid) say the same thing about any model a person names.
+
+    python3 -I scripts/architectures.py <transformers source> <vllm source> > architectures.json
+
+Read from the two libraries' own source files, parsed and never run:
+
+- trains: the classes transformers names for a model that writes text
+  (MODEL_FOR_CAUSAL_LM_MAPPING_NAMES) or reads images and writes text
+  (MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES), the class a model's
+  config.json names in "architectures" and the trainer loads with no code
+  from the model's repository;
+- serves: the architectures vLLM serves (its registry's text and multimodal
+  models), and whether its class takes an adapter (SupportsLoRA among its
+  bases, followed through the classes it builds on).
+
+The image's build checks the file against the libraries it installed
+(tests/test_hub.py inside the image), so it cannot drift from them.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+from pathlib import Path
+
+
+def literal_mapping(path: Path, name: str) -> dict:
+    """A module-level `name = OrderedDict([...])` or `name = {...}` of
+    string literals, as a dict."""
+    tree = ast.parse(path.read_text("utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                continue
+            value = node.value
+            if isinstance(value, ast.Call):  # OrderedDict([...])
+                value = value.args[0]
+            return dict(ast.literal_eval(value)) if not isinstance(value, ast.Dict) else {
+                ast.literal_eval(k): ast.literal_eval(v) for k, v in zip(value.keys, value.values)}
+    raise SystemExit(f"{path}: no {name}")
+
+
+def class_names(value) -> list[str]:
+    """A mapping value: one class name, or a tuple of them."""
+    if isinstance(value, str):
+        return [value]
+    return [v for v in value if isinstance(v, str)]
+
+
+class Lora:
+    """Whether a vLLM model class takes an adapter: SupportsLoRA among its
+    bases, or among the bases of a class it builds on, followed through the
+    files it imports them from (vLLM's model_executor/models, its newer
+    models folder, and its Transformers backend's package)."""
+
+    def __init__(self, vllm_dir: Path):
+        self.root = vllm_dir  # the folder that holds vllm's own __init__.py
+        self.trees: dict[Path, ast.Module | None] = {}
+        # Only a yes is kept: a no found while a class it builds on was still
+        # being read could be a yes by another of its bases.
+        self.yes: set[tuple[Path, str]] = set()
+        self.visiting: set[tuple[Path, str]] = set()
+
+    def file_of(self, module: str, here: Path | None = None, level: int = 0) -> Path | None:
+        """The source file of a module named in the registry or an import:
+        a name under model_executor/models, `vllm.<path>`, or a relative
+        import from the file `here`."""
+        if level:
+            base = here.parent
+            for _ in range(level - 1):
+                base = base.parent
+            parts = module.split(".") if module else []
+        elif module.startswith("vllm."):
+            base, parts = self.root, module.split(".")[1:]
+        else:
+            base, parts = self.root / "model_executor" / "models", module.split(".")
+        target = base.joinpath(*parts) if parts else base
+        for path in (target.with_suffix(".py"), target / "__init__.py"):
+            if path.is_file():
+                return path
+        return None
+
+    @staticmethod
+    def module_level(body):
+        for node in body:
+            yield node
+            if isinstance(node, ast.If):
+                yield from Lora.module_level(node.body)
+                yield from Lora.module_level(node.orelse)
+            elif isinstance(node, ast.Try):
+                yield from Lora.module_level(node.body)
+
+    def tree(self, path: Path) -> ast.Module | None:
+        if path not in self.trees:
+            self.trees[path] = ast.parse(path.read_text("utf-8"))
+        return self.trees[path]
+
+    def takes(self, path: Path | None, cls: str, depth: int = 0) -> bool:
+        if path is None or depth > 10:
+            return False
+        key = (path, cls)
+        if key in self.yes:
+            return True
+        if key in self.visiting:
+            return False
+        tree = self.tree(path)
+        self.visiting.add(key)
+        imports: dict[str, Path | None] = {}
+        # Imports at the module's level, those under an `if` too: a package
+        # that picks its GPU maker's code binds a name once per maker, and
+        # NVIDIA's binding is the one kept (the machines are NVIDIA's).
+        others = ("amd", "rocm", "xpu", "cpu", "tpu", "hpu", "neuron")
+        rank = lambda where: 0 if where and "nvidia" in where.parts else 2 if where and any(o in where.parts for o in others) else 1
+        for node in self.module_level(tree.body):
+            if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").startswith("vllm.")):
+                where = self.file_of(node.module or "", path, node.level)
+                for a in node.names:
+                    name = a.asname or a.name
+                    if name not in imports or rank(where) < rank(imports[name]):
+                        imports[name] = where
+        found = False
+        if not any(isinstance(n, ast.ClassDef) and n.name == cls for n in tree.body) and cls in imports:
+            # A name the file re-exports from another.
+            found = self.takes(imports[cls], cls, depth + 1)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls:
+                for b in node.bases:
+                    name = b.id if isinstance(b, ast.Name) else b.attr if isinstance(b, ast.Attribute) else None
+                    if name is None:
+                        continue
+                    if name == "SupportsLoRA":
+                        found = True
+                    elif name in imports and self.takes(imports[name], name, depth + 1):
+                        found = True
+                    elif any(isinstance(n, ast.ClassDef) and n.name == name for n in tree.body) and self.takes(path, name, depth + 1):
+                        found = True
+                break
+        self.visiting.discard(key)
+        if found:
+            self.yes.add(key)
+        return found
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: architectures.py <transformers source folder> <vllm source folder>")
+    tf, vl = Path(sys.argv[1]), Path(sys.argv[2])
+    auto = tf / "models" / "auto" / "modeling_auto.py"
+    trains: set[str] = set()
+    for name in ("MODEL_FOR_CAUSAL_LM_MAPPING_NAMES", "MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES"):
+        for value in literal_mapping(auto, name).values():
+            trains.update(class_names(value))
+    registry = vl / "model_executor" / "models" / "registry.py"
+    lora = Lora(vl)
+    serves: dict[str, dict] = {}
+    # Its own models, then the ones it serves through its Transformers
+    # backend (Llama among them), as vLLM's own registry joins them.
+    for name in ("_TEXT_GENERATION_MODELS", "_MULTIMODAL_MODELS", "_TRANSFORMERS_SUPPORTED_MODELS"):
+        for arch, (module, cls) in literal_mapping(registry, name).items():
+            where = lora.file_of(module)
+            if where is None:
+                raise SystemExit(f"{arch}: no source file for {module}")
+            serves[arch] = {"adapters": lora.takes(where, cls)}
+    version = lambda folder, mod: next((l.split("=", 1)[1].strip().strip('"\'') for l in (folder / mod).read_text("utf-8").splitlines()
+                                       if l.startswith("__version__")), None)
+    out = {
+        "about": "Model architectures this training image trains (transformers, no code from the model's repository) and serves (vLLM, and with an adapter): scripts/architectures.py",
+        "transformers": version(tf, "__init__.py"),
+        "vllm": "0.35.0",
+        "trains": sorted(trains),
+        "serves": {k: serves[k] for k in sorted(serves)},
+    }
+    json.dump(out, sys.stdout, indent=1)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

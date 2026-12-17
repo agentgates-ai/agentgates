@@ -111,6 +111,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
 from .files import FileError, Files
+from .hub import HubError
 from .jobs import OWNER_CODE_WORDS, JobError, Jobs
 from . import keep as K
 from .models import DataCapError, DataMeter, ModelError, Models
@@ -239,7 +240,8 @@ MACHINE_NAME = re.compile(r"compute-[a-z0-9]{1,40}")
 class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
                  watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
-                 plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None, engine: list[str] | None | str = "image"):
+                 plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None, engine: list[str] | None | str = "image",
+                 hub_get=None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -308,7 +310,7 @@ class Door:
         self.keep_path = data_root / "door" / "keep.json"
         self.keep_lock = threading.Lock()
         kwargs = {"downloader": downloader} if downloader else {}
-        self.models = Models(catalog, data_root / "models", **kwargs)
+        self.models = Models(catalog, data_root / "models", hub_get=hub_get, **kwargs)
         self.meter = None
         if self.plain:
             if not isinstance(data_cap_gb, int) or data_cap_gb < 1:
@@ -851,8 +853,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, d.status())
             if method == "GET" and seg == ["models"]:
                 return self.send_json(200, {"models": d.models.public()})
-            if method == "POST" and len(seg) == 3 and seg[0] == "models" and seg[2] == "fetch":
-                return self.send_json(202, {"model": seg[1], **d.models.fetch(seg[1])})
+            if method == "POST" and len(seg) in (3, 4) and seg[0] == "models" and seg[-1] == "fetch":
+                # A listed model's id, or <org>/<name>@<revision>: any open
+                # model on Hugging Face, read from its API first.
+                model = "/".join(seg[1:-1])
+                try:
+                    d.models.resolve(model)
+                except HubError as err:
+                    return self.refuse(err.status, str(err), err.code)
+                return self.send_json(202, {"model": model, **d.models.fetch(model)})
             if seg and seg[0] == "files":
                 return self.files_route(method, seg)
             if method == "PUT" and seg == ["grant"]:

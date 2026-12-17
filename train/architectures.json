@@ -1,0 +1,1168 @@
+{
+ "about": "Model architectures this training image trains (transformers, no code from the model's repository) and serves (vLLM, and with an adapter): scripts/architectures.py",
+ "transformers": "5.26.0",
+ "vllm": "0.35.0",
+ "trains": [
+  "AXK1ForCausalLM",
+  "AXK2ForCausalLM",
+  "AfmoeForCausalLM",
+  "Apertus1p5ForConditionalGeneration",
+  "Apertus1p5TextForCausalLM",
+  "ApertusForCausalLM",
+  "ArceeForCausalLM",
+  "AriaForConditionalGeneration",
+  "AriaTextForCausalLM",
+  "AyaVisionForConditionalGeneration",
+  "BailingHybridForCausalLM",
+  "BambaForCausalLM",
+  "BartForCausalLM",
+  "BeamForCausalLM",
+  "BertGenerationDecoder",
+  "BertLMHeadModel",
+  "BigBirdForCausalLM",
+  "BigBirdPegasusForCausalLM",
+  "BioGptForCausalLM",
+  "BitNetForCausalLM",
+  "BlenderbotForCausalLM",
+  "BlenderbotSmallForCausalLM",
+  "Blip2ForConditionalGeneration",
+  "BlipForConditionalGeneration",
+  "BloomForCausalLM",
+  "BltForCausalLM",
+  "CTRLLMHeadModel",
+  "CamembertForCausalLM",
+  "ChameleonForConditionalGeneration",
+  "CodeGenForCausalLM",
+  "Cohere2ForCausalLM",
+  "Cohere2MoeForCausalLM",
+  "Cohere2VisionForConditionalGeneration",
+  "CohereCompassForCausalLM",
+  "CohereCompassForConditionalGeneration",
+  "CohereForCausalLM",
+  "Cosmos3EdgeForConditionalGeneration",
+  "Cosmos3OmniForConditionalGeneration",
+  "CpmAntForCausalLM",
+  "CwmForCausalLM",
+  "Data2VecTextForCausalLM",
+  "DbrxForCausalLM",
+  "DeepseekOcr2ForConditionalGeneration",
+  "DeepseekV2ForCausalLM",
+  "DeepseekV32ForCausalLM",
+  "DeepseekV3ForCausalLM",
+  "DeepseekV4ForCausalLM",
+  "DeepseekVLForConditionalGeneration",
+  "DeepseekVLHybridForConditionalGeneration",
+  "DiffLlamaForCausalLM",
+  "DiffusionGemmaForBlockDiffusion",
+  "DogeForCausalLM",
+  "DoryForCausalLM",
+  "Dots1ForCausalLM",
+  "Dots3NoteForCausalLM",
+  "Dots3NoteForConditionalGeneration",
+  "ElectraForCausalLM",
+  "Emu3ForCausalLM",
+  "Emu3ForConditionalGeneration",
+  "ErgoForCausalLM",
+  "Ernie4_5ForCausalLM",
+  "Ernie4_5_MoeForCausalLM",
+  "Ernie4_5_VLMoeForConditionalGeneration",
+  "ErnieForCausalLM",
+  "EvollaForProteinText2Text",
+  "Exaone4ForCausalLM",
+  "Exaone4_5_ForConditionalGeneration",
+  "ExaoneMoeForCausalLM",
+  "FalconForCausalLM",
+  "FalconH1ForCausalLM",
+  "FalconMambaForCausalLM",
+  "FastVlmForConditionalGeneration",
+  "FlexOlmoForCausalLM",
+  "FlintForCausalLM",
+  "Florence2ForConditionalGeneration",
+  "FuyuForCausalLM",
+  "GPT2LMHeadModel",
+  "GPTBigCodeForCausalLM",
+  "GPTJForCausalLM",
+  "GPTNeoForCausalLM",
+  "GPTNeoXForCausalLM",
+  "GPTNeoXJapaneseForCausalLM",
+  "Gemma2ForCausalLM",
+  "Gemma3ForCausalLM",
+  "Gemma3ForConditionalGeneration",
+  "Gemma3nForCausalLM",
+  "Gemma3nForConditionalGeneration",
+  "Gemma4AssistantForCausalLM",
+  "Gemma4ForCausalLM",
+  "Gemma4ForConditionalGeneration",
+  "Gemma4UnifiedAssistantForCausalLM",
+  "Gemma4UnifiedForCausalLM",
+  "Gemma4UnifiedForConditionalGeneration",
+  "GemmaForCausalLM",
+  "GitForCausalLM",
+  "Glm46VForConditionalGeneration",
+  "Glm4ForCausalLM",
+  "Glm4MoeForCausalLM",
+  "Glm4MoeLiteForCausalLM",
+  "Glm4vForConditionalGeneration",
+  "Glm4vMoeForConditionalGeneration",
+  "Glm5NextForConditionalGeneration",
+  "GlmForCausalLM",
+  "GlmMoeDsaForCausalLM",
+  "GlmOcrForConditionalGeneration",
+  "GotOcr2ForConditionalGeneration",
+  "GptOssForCausalLM",
+  "Granite4VisionForConditionalGeneration",
+  "GraniteDoclingForConditionalGeneration",
+  "GraniteForCausalLM",
+  "GraniteMoeForCausalLM",
+  "GraniteMoeHybridForCausalLM",
+  "GraniteMoeSWAForCausalLM",
+  "GraniteMoeSharedForCausalLM",
+  "GraniteSWAForCausalLM",
+  "HYV3ForCausalLM",
+  "HYV4ForCausalLM",
+  "HYV4VLForConditionalGeneration",
+  "HeliumForCausalLM",
+  "HrmTextForCausalLM",
+  "HunYuanDenseV1ForCausalLM",
+  "HunYuanMoEV1ForCausalLM",
+  "HunYuanVLForConditionalGeneration",
+  "HyperCLOVAXForCausalLM",
+  "HyperCLOVAXVisionV2ForConditionalGeneration",
+  "Idefics2ForConditionalGeneration",
+  "Idefics3ForConditionalGeneration",
+  "IdeficsForVisionText2Text",
+  "Inkling2ForCausalLM",
+  "Inkling2ForConditionalGeneration",
+  "Inkling2LoopForCausalLM",
+  "Inkling2LoopForConditionalGeneration",
+  "InklingForCausalLM",
+  "InklingForConditionalGeneration",
+  "InstructBlipForConditionalGeneration",
+  "InstructBlipVideoForConditionalGeneration",
+  "InternVLForConditionalGeneration",
+  "Jais2ForCausalLM",
+  "JambaForCausalLM",
+  "JanusForConditionalGeneration",
+  "JetMoeForCausalLM",
+  "KimiLinearForCausalLM",
+  "Kimi_K25ForConditionalGeneration",
+  "Kolibri1ForCausalLM",
+  "Kolibri1_1ForCausalLM",
+  "Kosmos2ForConditionalGeneration",
+  "Kosmos2_5ForConditionalGeneration",
+  "LagunaForCausalLM",
+  "LaraMiniForCausalLM",
+  "Lfm2ForCausalLM",
+  "Lfm2MoeForCausalLM",
+  "Lfm2VlForConditionalGeneration",
+  "Lfm3ForCausalLM",
+  "Lfm3VlForConditionalGeneration",
+  "LightOnOcrForConditionalGeneration",
+  "Llama4ForCausalLM",
+  "Llama4ForConditionalGeneration",
+  "LlamaForCausalLM",
+  "LlavaForConditionalGeneration",
+  "LlavaNextForConditionalGeneration",
+  "LlavaNextVideoForConditionalGeneration",
+  "LlavaOnevision15ForConditionalGeneration",
+  "LlavaOnevisionForConditionalGeneration",
+  "LongcatFlashForCausalLM",
+  "MBartForCausalLM",
+  "Mamba2ForCausalLM",
+  "MambaForCausalLM",
+  "MarianForCausalLM",
+  "MegatronBertForCausalLM",
+  "MellumForCausalLM",
+  "MiMoV2FlashForCausalLM",
+  "MiniCPM3ForCausalLM",
+  "MiniCPM5MoeForCausalLM",
+  "MiniCPMOcrForConditionalGeneration",
+  "MiniCPMV4_6ForConditionalGeneration",
+  "MiniCPMV4_7ForConditionalGeneration",
+  "MiniMaxForCausalLM",
+  "MiniMaxM2ForCausalLM",
+  "MiniMaxM3SparseForConditionalGeneration",
+  "MiniMaxM3VLForCausalLM",
+  "Ministral3ForCausalLM",
+  "MinistralForCausalLM",
+  "Mistral3ForConditionalGeneration",
+  "Mistral4ForCausalLM",
+  "MistralForCausalLM",
+  "MistralLarge4ForConditionalGeneration",
+  "MixtralForCausalLM",
+  "MllamaForCausalLM",
+  "MllamaForConditionalGeneration",
+  "ModernBertDecoderForCausalLM",
+  "Molmo2ForConditionalGeneration",
+  "Molmo3ForConditionalGeneration",
+  "MoshiForCausalLM",
+  "MossTranscribeDiarizeForConditionalGeneration",
+  "MptForCausalLM",
+  "MuseGlimmerForConditionalGeneration",
+  "MuseSparkForConditionalGeneration",
+  "MusicgenForCausalLM",
+  "MusicgenMelodyForCausalLM",
+  "MvpForCausalLM",
+  "NanoChatForCausalLM",
+  "NemotronForCausalLM",
+  "NemotronHForCausalLM",
+  "NemotronH_Omni_Reasoning_V3",
+  "OPTForCausalLM",
+  "Olmo2ForCausalLM",
+  "Olmo3ForCausalLM",
+  "OlmoForCausalLM",
+  "OlmoHybridForCausalLM",
+  "OlmoeForCausalLM",
+  "OpenAIGPTLMHeadModel",
+  "Ovis2ForConditionalGeneration",
+  "Ovis2_5ForConditionalGeneration",
+  "PI05ForConditionalGeneration",
+  "PI0ForConditionalGeneration",
+  "PLBartForCausalLM",
+  "PPFormulaNetForConditionalGeneration",
+  "PaddleOCRVLForConditionalGeneration",
+  "PaliGemmaForConditionalGeneration",
+  "PegasusForCausalLM",
+  "PerceptionLMForConditionalGeneration",
+  "PersimmonForCausalLM",
+  "Phi3ForCausalLM",
+  "Phi4MultimodalForCausalLM",
+  "PhiForCausalLM",
+  "PhimoeForCausalLM",
+  "Pix2StructForConditionalGeneration",
+  "ProphetNetForCausalLM",
+  "QianfanOCRForConditionalGeneration",
+  "Qwen2ForCausalLM",
+  "Qwen2MoeForCausalLM",
+  "Qwen2VLForConditionalGeneration",
+  "Qwen2_5OmniThinkerForConditionalGeneration",
+  "Qwen2_5_VLForConditionalGeneration",
+  "Qwen3ForCausalLM",
+  "Qwen3MoeForCausalLM",
+  "Qwen3NextForCausalLM",
+  "Qwen3OmniMoeThinkerForConditionalGeneration",
+  "Qwen3VLForConditionalGeneration",
+  "Qwen3VLMoeForConditionalGeneration",
+  "Qwen3_5ForCausalLM",
+  "Qwen3_5ForConditionalGeneration",
+  "Qwen3_5MoeForCausalLM",
+  "Qwen3_5MoeForConditionalGeneration",
+  "Qwen4ExpForCausalLM",
+  "Qwen4ExpForConditionalGeneration",
+  "Qwen4ForCausalLM",
+  "Qwen4ForConditionalGeneration",
+  "Qwen4MoeForCausalLM",
+  "Qwen4MoeForConditionalGeneration",
+  "RecurrentGemmaForCausalLM",
+  "ReformerModelWithLMHead",
+  "RemBertForCausalLM",
+  "RoCBertForCausalLM",
+  "RoFormerForCausalLM",
+  "RobertaForCausalLM",
+  "RobertaPreLayerNormForCausalLM",
+  "RwkvForCausalLM",
+  "SeedOssForCausalLM",
+  "SmolLM3ForCausalLM",
+  "SmolVLMForConditionalGeneration",
+  "SolarOpenForCausalLM",
+  "StableLmForCausalLM",
+  "Starcoder2ForCausalLM",
+  "Step3p7ForConditionalGeneration",
+  "T5Gemma2ForConditionalGeneration",
+  "TrOCRForCausalLM",
+  "UdopForConditionalGeneration",
+  "UnlimitedOcrForConditionalGeneration",
+  "VaultGemmaForCausalLM",
+  "VideoLlama3ForConditionalGeneration",
+  "VideoLlavaForConditionalGeneration",
+  "VipLlavaForConditionalGeneration",
+  "VisionEncoderDecoderModel",
+  "WhisperForCausalLM",
+  "XGLMForCausalLM",
+  "XLMRobertaForCausalLM",
+  "XLMRobertaXLForCausalLM",
+  "XLMWithLMHeadModel",
+  "XLNetLMHeadModel",
+  "XmodForCausalLM",
+  "YoutuForCausalLM",
+  "Zamba2ForCausalLM",
+  "ZambaForCausalLM",
+  "ZayaForCausalLM",
+  "xLSTMForCausalLM"
+ ],
+ "serves": {
+  "AXK1ForCausalLM": {
+   "adapters": true
+  },
+  "AfmoeForCausalLM": {
+   "adapters": true
+  },
+  "AliceAIForCausalLM": {
+   "adapters": true
+  },
+  "Alpamayo2Super": {
+   "adapters": true
+  },
+  "ApertusForCausalLM": {
+   "adapters": true
+  },
+  "ArceeForCausalLM": {
+   "adapters": true
+  },
+  "AriaForConditionalGeneration": {
+   "adapters": true
+  },
+  "AudioFlamingo3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "BagelForConditionalGeneration": {
+   "adapters": true
+  },
+  "BailingMoeForCausalLM": {
+   "adapters": true
+  },
+  "BailingMoeV2ForCausalLM": {
+   "adapters": true
+  },
+  "BailingMoeV2_5ForCausalLM": {
+   "adapters": false
+  },
+  "BailingMoeV3ForCausalLM": {
+   "adapters": false
+  },
+  "BailingMoeV3VLForConditionalGeneration": {
+   "adapters": false
+  },
+  "BeamForCausalLM": {
+   "adapters": false
+  },
+  "BeeForConditionalGeneration": {
+   "adapters": false
+  },
+  "Blip2ForConditionalGeneration": {
+   "adapters": true
+  },
+  "BloomForCausalLM": {
+   "adapters": false
+  },
+  "CanaryForConditionalGeneration": {
+   "adapters": false
+  },
+  "ChatGLMForConditionalGeneration": {
+   "adapters": true
+  },
+  "ChatGLMModel": {
+   "adapters": true
+  },
+  "Cohere2ForCausalLM": {
+   "adapters": true
+  },
+  "Cohere2MoeForCausalLM": {
+   "adapters": false
+  },
+  "Cohere2VisionForConditionalGeneration": {
+   "adapters": false
+  },
+  "CohereAsrForConditionalGeneration": {
+   "adapters": false
+  },
+  "CohereCompassForConditionalGeneration": {
+   "adapters": true
+  },
+  "CohereForCausalLM": {
+   "adapters": true
+  },
+  "Cosmos3EdgeForConditionalGeneration": {
+   "adapters": false
+  },
+  "Cosmos3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "CwmForCausalLM": {
+   "adapters": true
+  },
+  "DeciLMForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekOCR2ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekOCRForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV2ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV32ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV3ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV41ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV4ForCausalLM": {
+   "adapters": true
+  },
+  "DeepseekV4ForConditionalGeneration": {
+   "adapters": true
+  },
+  "DeepseekVLV2ForCausalLM": {
+   "adapters": false
+  },
+  "DiffusionGemmaForBlockDiffusion": {
+   "adapters": false
+  },
+  "DomynEdgeForCausalLM": {
+   "adapters": false
+  },
+  "DoryForCausalLM": {
+   "adapters": false
+  },
+  "Dots3NoteForCausalLM": {
+   "adapters": false
+  },
+  "DotsOCRForCausalLM": {
+   "adapters": true
+  },
+  "Eagle2_5_VLForConditionalGeneration": {
+   "adapters": true
+  },
+  "Emu3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Ernie4_5ForCausalLM": {
+   "adapters": true
+  },
+  "Ernie4_5_MoeForCausalLM": {
+   "adapters": true
+  },
+  "Ernie4_5_VLMoeForConditionalGeneration": {
+   "adapters": true
+  },
+  "Exaone4ForCausalLM": {
+   "adapters": true
+  },
+  "Exaone4_5_ForConditionalGeneration": {
+   "adapters": true
+  },
+  "ExaoneForCausalLM": {
+   "adapters": true
+  },
+  "ExaoneMoEForCausalLM": {
+   "adapters": true
+  },
+  "ExaoneMoeForCausalLM": {
+   "adapters": true
+  },
+  "FalconForCausalLM": {
+   "adapters": false
+  },
+  "FalconH1ForCausalLM": {
+   "adapters": true
+  },
+  "FireRedASR2ForConditionalGeneration": {
+   "adapters": false
+  },
+  "FlexOlmoForCausalLM": {
+   "adapters": true
+  },
+  "FlintForCausalLM": {
+   "adapters": false
+  },
+  "FunASRForConditionalGeneration": {
+   "adapters": false
+  },
+  "FunAudioChatForConditionalGeneration": {
+   "adapters": false
+  },
+  "GLM4VForCausalLM": {
+   "adapters": true
+  },
+  "GPT2LMHeadModel": {
+   "adapters": false
+  },
+  "GPTBigCodeForCausalLM": {
+   "adapters": true
+  },
+  "GPTJForCausalLM": {
+   "adapters": true
+  },
+  "GPTNeoXForCausalLM": {
+   "adapters": true
+  },
+  "Gemma2ForCausalLM": {
+   "adapters": true
+  },
+  "Gemma3ForCausalLM": {
+   "adapters": true
+  },
+  "Gemma3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Gemma3nForCausalLM": {
+   "adapters": false
+  },
+  "Gemma3nForConditionalGeneration": {
+   "adapters": false
+  },
+  "Gemma4ForCausalLM": {
+   "adapters": true
+  },
+  "Gemma4ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Gemma4UnifiedForConditionalGeneration": {
+   "adapters": true
+  },
+  "GemmaForCausalLM": {
+   "adapters": true
+  },
+  "Glm4ForCausalLM": {
+   "adapters": true
+  },
+  "Glm4MoeForCausalLM": {
+   "adapters": true
+  },
+  "Glm4MoeLiteForCausalLM": {
+   "adapters": true
+  },
+  "Glm4vForConditionalGeneration": {
+   "adapters": true
+  },
+  "Glm4vMoeForConditionalGeneration": {
+   "adapters": true
+  },
+  "Glm5NextForCausalLM": {
+   "adapters": false
+  },
+  "Glm5NextForConditionalGeneration": {
+   "adapters": true
+  },
+  "GlmAsrForConditionalGeneration": {
+   "adapters": true
+  },
+  "GlmForCausalLM": {
+   "adapters": true
+  },
+  "GlmMoeDsaForCausalLM": {
+   "adapters": false
+  },
+  "GlmOcrForConditionalGeneration": {
+   "adapters": true
+  },
+  "GptOssForCausalLM": {
+   "adapters": true
+  },
+  "Granite4VisionForConditionalGeneration": {
+   "adapters": true
+  },
+  "GraniteDoclingForConditionalGeneration": {
+   "adapters": true
+  },
+  "GraniteForCausalLM": {
+   "adapters": true
+  },
+  "GraniteMoeForCausalLM": {
+   "adapters": true
+  },
+  "GraniteMoeHybridForCausalLM": {
+   "adapters": true
+  },
+  "GraniteMoeSWAForCausalLM": {
+   "adapters": true
+  },
+  "GraniteMoeSharedForCausalLM": {
+   "adapters": true
+  },
+  "GraniteSWAForCausalLM": {
+   "adapters": true
+  },
+  "GraniteSpeechForConditionalGeneration": {
+   "adapters": true
+  },
+  "GraniteSpeechPlusForConditionalGeneration": {
+   "adapters": true
+  },
+  "H2OVLChatModel": {
+   "adapters": true
+  },
+  "HCXVisionV2ForCausalLM": {
+   "adapters": false
+  },
+  "HYV3ForCausalLM": {
+   "adapters": true
+  },
+  "HYV4FlashForCausalLM": {
+   "adapters": true
+  },
+  "HYV4FlashVLForConditionalGeneration": {
+   "adapters": false
+  },
+  "HYV4ForCausalLM": {
+   "adapters": true
+  },
+  "HYV4VLForConditionalGeneration": {
+   "adapters": false
+  },
+  "HfMoondream": {
+   "adapters": false
+  },
+  "HrmTextForCausalLM": {
+   "adapters": false
+  },
+  "HunYuanDenseV1ForCausalLM": {
+   "adapters": true
+  },
+  "HunYuanMoEV1ForCausalLM": {
+   "adapters": true
+  },
+  "HunYuanVLForConditionalGeneration": {
+   "adapters": true
+  },
+  "HyperCLOVAXForCausalLM": {
+   "adapters": true
+  },
+  "IQuestCoderForCausalLM": {
+   "adapters": true
+  },
+  "IQuestLoopCoderForCausalLM": {
+   "adapters": false
+  },
+  "Idefics3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Inkling2ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Inkling2LoopForConditionalGeneration": {
+   "adapters": true
+  },
+  "InklingForCausalLM": {
+   "adapters": true
+  },
+  "InklingForConditionalGeneration": {
+   "adapters": true
+  },
+  "InternLM2ForCausalLM": {
+   "adapters": true
+  },
+  "InternLM3ForCausalLM": {
+   "adapters": true
+  },
+  "InternS1ForConditionalGeneration": {
+   "adapters": true
+  },
+  "InternS1ProForConditionalGeneration": {
+   "adapters": true
+  },
+  "InternS2MobiusForConditionalGeneration": {
+   "adapters": true
+  },
+  "InternS2PreviewForConditionalGeneration": {
+   "adapters": true
+  },
+  "InternVLChatModel": {
+   "adapters": true
+  },
+  "InternVLForConditionalGeneration": {
+   "adapters": true
+  },
+  "IsaacForConditionalGeneration": {
+   "adapters": true
+  },
+  "Jais2ForCausalLM": {
+   "adapters": true
+  },
+  "K2HorizonForCausalLM": {
+   "adapters": true
+  },
+  "KananaVForConditionalGeneration": {
+   "adapters": false
+  },
+  "KimiK25ForConditionalGeneration": {
+   "adapters": false
+  },
+  "KimiK31ForConditionalGeneration": {
+   "adapters": false
+  },
+  "KimiK3ForConditionalGeneration": {
+   "adapters": false
+  },
+  "KimiLinearForCausalLM": {
+   "adapters": false
+  },
+  "KimiVLForConditionalGeneration": {
+   "adapters": false
+  },
+  "Kolibri1ForCausalLM": {
+   "adapters": true
+  },
+  "LagunaForCausalLM": {
+   "adapters": true
+  },
+  "Lfm2ForCausalLM": {
+   "adapters": true
+  },
+  "Lfm2MoeForCausalLM": {
+   "adapters": true
+  },
+  "Lfm2VlForConditionalGeneration": {
+   "adapters": true
+  },
+  "Lfm3AudioForConditionalGeneration": {
+   "adapters": false
+  },
+  "Lfm3ForCausalLM": {
+   "adapters": true
+  },
+  "Lfm3OmniForConditionalGeneration": {
+   "adapters": false
+  },
+  "Lfm3VlForConditionalGeneration": {
+   "adapters": false
+  },
+  "LightOnOCRForConditionalGeneration": {
+   "adapters": true
+  },
+  "Llama4ForCausalLM": {
+   "adapters": true
+  },
+  "Llama4ForConditionalGeneration": {
+   "adapters": true
+  },
+  "LlamaForCausalLM": {
+   "adapters": true
+  },
+  "LlamaModel": {
+   "adapters": true
+  },
+  "Llama_Nemotron_Nano_VL": {
+   "adapters": true
+  },
+  "LlavaForConditionalGeneration": {
+   "adapters": true
+  },
+  "LlavaNextForConditionalGeneration": {
+   "adapters": true
+  },
+  "LlavaNextVideoForConditionalGeneration": {
+   "adapters": true
+  },
+  "LlavaOnevision2ForConditionalGeneration": {
+   "adapters": false
+  },
+  "LlavaOnevisionForConditionalGeneration": {
+   "adapters": false
+  },
+  "LongcatFlashForCausalLM": {
+   "adapters": true
+  },
+  "LongcatFlashNgramForCausalLM": {
+   "adapters": true
+  },
+  "Mamba2ForCausalLM": {
+   "adapters": false
+  },
+  "MellumForCausalLM": {
+   "adapters": true
+  },
+  "MiDashengLMModel": {
+   "adapters": false
+  },
+  "MiMoForCausalLM": {
+   "adapters": true
+  },
+  "MiMoV2FlashForCausalLM": {
+   "adapters": false
+  },
+  "MiMoV2ForCausalLM": {
+   "adapters": false
+  },
+  "MiMoV2OmniForCausalLM": {
+   "adapters": false
+  },
+  "MingV3ASRForConditionalGeneration": {
+   "adapters": false
+  },
+  "MiniCPM3ForCausalLM": {
+   "adapters": true
+  },
+  "MiniCPM5MoEForCausalLM": {
+   "adapters": true
+  },
+  "MiniCPMForCausalLM": {
+   "adapters": true
+  },
+  "MiniCPMO": {
+   "adapters": true
+  },
+  "MiniCPMOcrForConditionalGeneration": {
+   "adapters": true
+  },
+  "MiniCPMV": {
+   "adapters": true
+  },
+  "MiniCPMV4_6ForConditionalGeneration": {
+   "adapters": true
+  },
+  "MiniCPMV4_7ForConditionalGeneration": {
+   "adapters": true
+  },
+  "MiniMaxM2ForCausalLM": {
+   "adapters": true
+  },
+  "MiniMaxM3SparseForCausalLM": {
+   "adapters": false
+  },
+  "MiniMaxM3SparseForConditionalGeneration": {
+   "adapters": false
+  },
+  "Ministral3ForCausalLM": {
+   "adapters": true
+  },
+  "Mistral3ForConditionalGeneration": {
+   "adapters": true
+  },
+  "MistralForCausalLM": {
+   "adapters": true
+  },
+  "MistralLarge3ForCausalLM": {
+   "adapters": true
+  },
+  "MistralLarge4ForCausalLM": {
+   "adapters": false
+  },
+  "MistralModel": {
+   "adapters": true
+  },
+  "MixtralForCausalLM": {
+   "adapters": true
+  },
+  "ModernBertDecoderForCausalLM": {
+   "adapters": true
+  },
+  "Molmo2ForConditionalGeneration": {
+   "adapters": true
+  },
+  "MolmoForCausalLM": {
+   "adapters": true
+  },
+  "Moondream3ForCausalLM": {
+   "adapters": false
+  },
+  "MoonshotKimiaForCausalLM": {
+   "adapters": false
+  },
+  "MossAudioModel": {
+   "adapters": true
+  },
+  "MossTranscribeDiarizeForConditionalGeneration": {
+   "adapters": false
+  },
+  "MuseGlimmerForCausalLM": {
+   "adapters": true
+  },
+  "MuseGlimmerForConditionalGeneration": {
+   "adapters": true
+  },
+  "MuseSparkForConditionalGeneration": {
+   "adapters": true
+  },
+  "NVLM_D": {
+   "adapters": true
+  },
+  "NanbeigeForCausalLM": {
+   "adapters": true
+  },
+  "Nemotron3_5TranscribeForConditionalGeneration": {
+   "adapters": false
+  },
+  "Nemotron4ForConditionalGeneration": {
+   "adapters": false
+  },
+  "NemotronForCausalLM": {
+   "adapters": true
+  },
+  "NemotronHForCausalLM": {
+   "adapters": true
+  },
+  "NemotronHPuzzleForCausalLM": {
+   "adapters": true
+  },
+  "NemotronH_Nano_Omni_Reasoning_V3": {
+   "adapters": true
+  },
+  "NemotronH_Nano_VL_V2": {
+   "adapters": true
+  },
+  "NemotronH_Omni_Reasoning_V3": {
+   "adapters": true
+  },
+  "NemotronH_Super_Omni_Reasoning_V3": {
+   "adapters": true
+  },
+  "NemotronLabsDiffusionForCausalLM": {
+   "adapters": false
+  },
+  "NemotronLabsDiffusionModel": {
+   "adapters": false
+  },
+  "NemotronParseForConditionalGeneration": {
+   "adapters": false
+  },
+  "OPTForCausalLM": {
+   "adapters": true
+  },
+  "Olmo2ForCausalLM": {
+   "adapters": true
+  },
+  "Olmo3ForCausalLM": {
+   "adapters": true
+  },
+  "OlmoForCausalLM": {
+   "adapters": true
+  },
+  "OlmoHybridForCausalLM": {
+   "adapters": true
+  },
+  "OlmoeForCausalLM": {
+   "adapters": true
+  },
+  "OmniASRForConditionalGeneration": {
+   "adapters": true
+  },
+  "OpenCUAForConditionalGeneration": {
+   "adapters": true
+  },
+  "OpenVLAForActionPrediction": {
+   "adapters": false
+  },
+  "OrionForCausalLM": {
+   "adapters": false
+  },
+  "Ovis": {
+   "adapters": false
+  },
+  "Ovis2_5": {
+   "adapters": false
+  },
+  "Ovis2_6ForCausalLM": {
+   "adapters": false
+  },
+  "Ovis2_6_MoeForCausalLM": {
+   "adapters": false
+  },
+  "PaddleOCRVLForConditionalGeneration": {
+   "adapters": false
+  },
+  "PaliGemmaForConditionalGeneration": {
+   "adapters": true
+  },
+  "PanguEmbeddedForCausalLM": {
+   "adapters": true
+  },
+  "PanguProMoEV2ForCausalLM": {
+   "adapters": true
+  },
+  "PanguUltraMoEForCausalLM": {
+   "adapters": true
+  },
+  "Param2MoEForCausalLM": {
+   "adapters": true
+  },
+  "Phi3ForCausalLM": {
+   "adapters": true
+  },
+  "Phi3VForCausalLM": {
+   "adapters": false
+  },
+  "Phi4ForCausalLMV": {
+   "adapters": false
+  },
+  "Phi4MMForCausalLM": {
+   "adapters": true
+  },
+  "PhiForCausalLM": {
+   "adapters": true
+  },
+  "PhiMoEForCausalLM": {
+   "adapters": true
+  },
+  "PixtralForConditionalGeneration": {
+   "adapters": true
+  },
+  "Plamo3ForCausalLM": {
+   "adapters": true
+  },
+  "QianfanOCRForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen2AudioForConditionalGeneration": {
+   "adapters": false
+  },
+  "Qwen2ForCausalLM": {
+   "adapters": true
+  },
+  "Qwen2Model": {
+   "adapters": true
+  },
+  "Qwen2MoeForCausalLM": {
+   "adapters": true
+  },
+  "Qwen2VLForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen2_5OmniThinkerForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen2_5_VLForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3ASRForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3ASRRealtimeGeneration": {
+   "adapters": true
+  },
+  "Qwen3ForCausalLM": {
+   "adapters": true
+  },
+  "Qwen3MoeForCausalLM": {
+   "adapters": true
+  },
+  "Qwen3NextForCausalLM": {
+   "adapters": true
+  },
+  "Qwen3OmniMoeThinkerForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3VLForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3VLMoeForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3_5ForCausalLM": {
+   "adapters": true
+  },
+  "Qwen3_5ForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen3_5ForSlotDecision": {
+   "adapters": true
+  },
+  "Qwen3_5MoeForCausalLM": {
+   "adapters": true
+  },
+  "Qwen3_5MoeForConditionalGeneration": {
+   "adapters": true
+  },
+  "Qwen4ExpForCausalLM": {
+   "adapters": true
+  },
+  "Qwen4ExpForConditionalGeneration": {
+   "adapters": true
+  },
+  "RForConditionalGeneration": {
+   "adapters": false
+  },
+  "RadioMBartPrefixForCausalLM": {
+   "adapters": false
+  },
+  "RicursiveForCausalLM": {
+   "adapters": false
+  },
+  "Rnj1ForCausalLM": {
+   "adapters": true
+  },
+  "SarvamMLAForCausalLM": {
+   "adapters": true
+  },
+  "SarvamMoEForCausalLM": {
+   "adapters": true
+  },
+  "SeedOssForCausalLM": {
+   "adapters": true
+  },
+  "SkyworkR1VChatModel": {
+   "adapters": false
+  },
+  "SmolLM3ForCausalLM": {
+   "adapters": true
+  },
+  "SmolVLMForConditionalGeneration": {
+   "adapters": true
+  },
+  "SolarForCausalLM": {
+   "adapters": true
+  },
+  "StableLmForCausalLM": {
+   "adapters": true
+  },
+  "Starcoder2ForCausalLM": {
+   "adapters": true
+  },
+  "Step1ForCausalLM": {
+   "adapters": false
+  },
+  "Step3TextForCausalLM": {
+   "adapters": false
+  },
+  "Step3VLForConditionalGeneration": {
+   "adapters": false
+  },
+  "Step3p5ForCausalLM": {
+   "adapters": false
+  },
+  "Step3p7ForConditionalGeneration": {
+   "adapters": false
+  },
+  "Step5ForCausalLM": {
+   "adapters": true
+  },
+  "Step5ForConditionalGeneration": {
+   "adapters": true
+  },
+  "StepVLForConditionalGeneration": {
+   "adapters": false
+  },
+  "UltravoxModel": {
+   "adapters": true
+  },
+  "UnlimitedOCR2TextForCausalLM": {
+   "adapters": true
+  },
+  "UnlimitedOCRForCausalLM": {
+   "adapters": true
+  },
+  "VaultGemmaForCausalLM": {
+   "adapters": true
+  },
+  "VibeVoiceAsrForConditionalGeneration": {
+   "adapters": true
+  },
+  "VoxtralForConditionalGeneration": {
+   "adapters": true
+  },
+  "VoxtralRealtimeGeneration": {
+   "adapters": true
+  },
+  "WhisperForConditionalGeneration": {
+   "adapters": true
+  },
+  "YoutuForCausalLM": {
+   "adapters": true
+  },
+  "Zamba2ForCausalLM": {
+   "adapters": false
+  },
+  "ZayaForCausalLM": {
+   "adapters": false
+  }
+ }
+}

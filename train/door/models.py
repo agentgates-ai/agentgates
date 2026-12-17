@@ -5,27 +5,38 @@ revision, every file with its size and hash, and its license as read from its
 own license file. Only Apache-2.0 and MIT models are listed: their licenses
 let the machine host them and let their owner train them and sell the result.
 
+Any other open model on Hugging Face is named `<org>/<name>@<revision>`
+(door/hub.py): its entry is read from Hugging Face's API at that revision,
+kept beside its files, and fetched and checked the same way.
+
 A model is fetched the first time a job or the owner asks for it, onto the
 machine's own disk, and every file is checked against its hash before it is
-used. A file that does not match is fetched again; one that fails twice
-fails the fetch.
+used. A file of a gigabyte or more comes in pieces over several connections
+at once, and a stopped fetch goes on from the pieces it has. A file that
+does not match is fetched again; one that fails twice fails the fetch.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import hub
 from .store import read_json, write_json
 
 CHUNK = 8 << 20
 PARALLEL = 4
+# A wide file's pieces, and how many come at once.
+PIECE = 64 << 20
+PIECES_AT_ONCE = 8
 
 
 class ModelError(Exception):
@@ -154,7 +165,83 @@ def file_holds(path: Path, entry: dict) -> bool:
     return False
 
 
+def _final_url(url: str, timeout: float) -> str:
+    """Where the file's bytes are served once Hugging Face's redirect is
+    followed: asked once, so every piece goes there directly."""
+    req = urllib.request.Request(url, headers={"User-Agent": "agentgates-train", "Range": "bytes=0-0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.geturl()
+
+
+class WholeAnswer(OSError):
+    """A server that answers a piece with the whole file: no piece is
+    asked of it again."""
+
+
+def _download_wide(url: str, dest: Path, size: int, timeout: float = 120.0, piece: int = PIECE, at_once: int = PIECES_AT_ONCE) -> None:
+    """A large file in pieces, several at once, each written at its place in
+    the part file; the pieces done are kept beside it, so a fetch the
+    machine's restart cut off goes on from them."""
+    part = dest.with_name(dest.name + ".part")
+    marks = dest.with_name(dest.name + ".pieces.json")
+    count = (size + piece - 1) // piece
+    kept = read_json(marks, {}) or {}
+    done = set(kept.get("done") or []) if kept.get("size") == size and kept.get("piece") == piece and part.exists() else set()
+    if not done:
+        part.unlink(missing_ok=True)
+    with part.open("ab") as f:
+        f.truncate(size)
+    lock = threading.Lock()
+    where = {"url": _final_url(url, timeout)}
+
+    def one(i: int) -> None:
+        start, end = i * piece, min(size, (i + 1) * piece) - 1
+        for attempt in range(6):
+            req = urllib.request.Request(where["url"], headers={"User-Agent": "agentgates-train", "Range": f"bytes={start}-{end}"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    if r.status != 206:
+                        raise WholeAnswer(f"{dest.name}: a piece came back whole ({r.status}), not as the range asked")
+                    fd = os.open(part, os.O_WRONLY)
+                    try:
+                        at = start
+                        for chunk in iter(lambda: r.read(CHUNK), b""):
+                            os.pwrite(fd, chunk, at)
+                            at += len(chunk)
+                    finally:
+                        os.close(fd)
+                if at != end + 1:
+                    raise OSError(f"{dest.name}: piece {i} ended at byte {at} of {end + 1}")
+                with lock:
+                    done.add(i)
+                    write_json(marks, {"size": size, "piece": piece, "done": sorted(done)})
+                return
+            except WholeAnswer:
+                raise
+            except urllib.error.HTTPError as e:
+                # The served address is signed for a while: asked again.
+                if e.code in (401, 403) and attempt < 5:
+                    with lock:
+                        where["url"] = _final_url(url, timeout)
+                    continue
+                if attempt == 5:
+                    raise
+            except Exception:  # noqa: BLE001 - tried again, then raised
+                if attempt == 5:
+                    raise
+            time.sleep(min(30, 2 ** attempt))
+
+    todo = [i for i in range(count) if i not in done]
+    with ThreadPoolExecutor(max_workers=max(1, at_once)) as pool:
+        for future in [pool.submit(one, i) for i in todo]:
+            future.result()
+    part.replace(dest)
+    marks.unlink(missing_ok=True)
+
+
 def _download(url: str, dest: Path, size: int, timeout: float = 120.0) -> None:
+    if size >= hub.WIDE_FILE:
+        return _download_wide(url, dest, size, timeout)
     part = dest.with_name(dest.name + ".part")
     have = part.stat().st_size if part.exists() else 0
     if have > size:
@@ -180,11 +267,14 @@ def _download(url: str, dest: Path, size: int, timeout: float = 120.0) -> None:
 
 
 class Models:
-    def __init__(self, catalog_path: Path, root: Path, downloader=_download):
+    def __init__(self, catalog_path: Path, root: Path, downloader=_download, hub_get=None):
         self.catalog = json.loads(Path(catalog_path).read_text("utf-8"))
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self.download = downloader
+        # How Hugging Face's API is read for a model the machine does not
+        # list (door/hub.py); a stand-in in tests.
+        self.hub_get = hub_get
         self.lock = threading.Lock()
         self.threads: dict[str, threading.Thread] = {}
         self.progress: dict[str, int] = {}
@@ -194,13 +284,47 @@ class Models:
 
     # ── the catalog ─────────────────────────────────────────────────────────
 
-    def entry(self, model_id: str) -> dict | None:
+    def listed(self, model_id: str) -> dict | None:
         for m in self.catalog["models"]:
             if m["id"] == model_id:
                 return m
         return None
 
+    def entry(self, model_id: str) -> dict | None:
+        """A listed model's entry, or that of a model named by its
+        repository and revision once it was read (resolve); None else."""
+        m = self.listed(model_id) if isinstance(model_id, str) else None
+        if m is not None:
+            return m
+        ref = hub.parse_ref(model_id)
+        if ref is None:
+            return None
+        kept = read_json(self.dir_of(model_id) / ".entry.json", None)
+        return kept if isinstance(kept, dict) and kept.get("id") == model_id else None
+
+    def resolve(self, model_id: str) -> dict:
+        """The entry of a listed model, or of any open model named
+        `<org>/<name>@<revision>`, read from Hugging Face once and kept
+        beside its files; HubError (door/hub.py) in words when the machine
+        cannot fetch it or this image cannot train it."""
+        m = self.entry(model_id)
+        if m is not None:
+            return m
+        ref = hub.parse_ref(model_id)
+        if ref is None:
+            known = ", ".join(x["id"] for x in self.catalog["models"])
+            raise hub.HubError(f'no base model "{str(model_id)[:80]}": the machine lists {known}, and takes any open model on '
+                               "Hugging Face named <org>/<name>@<revision>, the revision a commit's 40 hex characters", 400, "unknown_base")
+        entry = hub.read_entry(*ref, **({"get": self.hub_get} if self.hub_get else {}))
+        folder = self.dir_of(model_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        write_json(folder / ".entry.json", entry)
+        return entry
+
     def dir_of(self, model_id: str) -> Path:
+        ref = hub.parse_ref(model_id)
+        if ref is not None and self.listed(model_id) is None:
+            return self.root / hub.folder_name(*ref)
         return self.root / model_id
 
     def state(self, model_id: str) -> dict:
@@ -229,6 +353,17 @@ class Models:
             out.append({
                 "id": m["id"], "name": m["name"], "maker": m["maker"], "license": m["license"]["spdx"],
                 "params": m["params"], "bytes": m["bytes"], "fits": m["fits"], "about": m.get("about", ""),
+                **self.state(m["id"]),
+            })
+        # The models named by their repository that this machine read.
+        for kept in sorted(self.root.glob("hf--*/.entry.json")):
+            m = read_json(kept, None)
+            if not isinstance(m, dict) or not m.get("id") or self.dir_of(m["id"]) != kept.parent:
+                continue
+            out.append({
+                "id": m["id"], "name": m["name"], "maker": m["maker"], "license": m["license"]["spdx"],
+                "licenseFirstLine": m["license"].get("first_line"), "params": m.get("params"), "bytes": m["bytes"],
+                "architecture": m.get("architecture"), "listed": False, "engine": m.get("engine"), "engineAdapters": m.get("engineAdapters"),
                 **self.state(m["id"]),
             })
         return out

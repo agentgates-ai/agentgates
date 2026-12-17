@@ -74,6 +74,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from . import hub
 from . import toolcalls as T
 from .jobs import JobError, now_iso
 from .models import ModelError
@@ -378,8 +379,8 @@ class Serving:
         record = read_json(folder / "model.json") or {}
         if self.rent:
             named = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
-            if not (named or job_base) or self.models.entry(named or job_base) is None:
-                raise ServeError("a model served to renters names the base model it came from, one this machine lists (its model.json): it is read with that base's tokenizer and chat template", 409, "rent_base")
+            if not (named or job_base) or self._base_entry(named or job_base) is None:
+                raise ServeError("a model served to renters names the base model it came from (its model.json), a listed one or one on Hugging Face by its revision: it is read with that base's tokenizer and chat template", 409, "rent_base")
         adapter = (folder / "adapter_config.json").is_file()
         method = record.get("method") or ("lora" if adapter else "full")
         base = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
@@ -387,8 +388,8 @@ class Serving:
         if method == "lora":
             if not adapter:
                 raise ServeError(f"{model} was trained as an adapter, and holds no adapter_config.json", 409, "no_model")
-            if not base or self.models.entry(base) is None:
-                raise ServeError(f"{model} is an adapter, and its base model ({base or 'none named in its model.json'}) is not one this machine lists", 409, "unknown_base")
+            if not base or self._base_entry(base) is None:
+                raise ServeError(f"{model} is an adapter, and its base model ({base or 'none named in its model.json'}) is neither listed nor named on Hugging Face by its revision", 409, "unknown_base")
             return {"kind": kind, "method": "lora", "path": str(folder), "base": base}
         if not (folder / "config.json").is_file():
             raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
@@ -414,10 +415,23 @@ class Serving:
             if job.get("outputDeleted") or not folder.is_dir():
                 raise ServeError(f"job {model}'s plain output was deleted from this machine: load its encrypted model (agentgates train load <m_…>) and serve that", 409, "output_deleted")
             return self._trained(model, "job", folder, job.get("base"))
-        if self.models.entry(model) is None:
+        if self.models.entry(model) is None and hub.parse_ref(model) is None:
             known = ", ".join(m["id"] for m in self.models.catalog["models"])
-            raise ServeError(f'nothing here is named "{model[:60]}": serve a model opened here (m_…), a done job (j_…), or a base model ({known})', 404, "unknown_model")
+            raise ServeError(f'nothing here is named "{model[:60]}": serve a model opened here (m_…), a done job (j_…), a base model ({known}), '
+                             "or any open model on Hugging Face as <org>/<name>@<revision>", 404, "unknown_model")
+        try:
+            self.models.resolve(model)
+        except hub.HubError as err:
+            raise ServeError(str(err), err.status, err.code)
         return {"kind": "base", "method": "base", "path": None, "base": model}
+
+    def _base_entry(self, base: str) -> dict | None:
+        """A base model's entry: listed, read here before, or read from
+        Hugging Face now; None when it is none of them."""
+        try:
+            return self.models.resolve(base)
+        except hub.HubError:
+            return None
 
     # ── serving ─────────────────────────────────────────────────────────────
 
@@ -506,7 +520,14 @@ class Serving:
             return "this machine's image has no inference engine"
         if not self.gpus:
             return "this machine sees no GPU, and the engine serves on GPUs"
-        if target["method"] == "lora" and (self.models.entry(target["base"]) or {}).get("moe"):
+        entry = self.models.entry(target["base"]) if target.get("base") else None
+        if entry is not None and entry.get("architecture"):
+            support = hub.support_of(entry["architecture"])
+            if not support["engine"]:
+                return f"the engine (vLLM {hub.architectures().get('vllm')}) does not serve {entry.get('architecture')}"
+            if target["method"] == "lora" and not support["engineAdapters"]:
+                return f"the engine serves {entry.get('architecture')}, but not with an adapter"
+        if target["method"] == "lora" and (entry or {}).get("moe"):
             # Not proven: the engine's own part for an adapter on a
             # mixture-of-experts model's experts, as the trainer makes it.
             return "an adapter trained on a mixture-of-experts model is served by transformers until the engine is proven to apply it whole on a GPU"

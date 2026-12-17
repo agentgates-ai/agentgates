@@ -56,6 +56,7 @@ COPY door /opt/train/door
 COPY trainer /opt/train/trainer
 COPY server /opt/train/server
 COPY models.json /opt/train/models.json
+COPY architectures.json /opt/train/architectures.json
 COPY tools/agentgates-data /usr/local/bin/agentgates-data
 RUN chmod 0755 /usr/local/bin/agentgates-data && python3 -m compileall -q /opt/train
 

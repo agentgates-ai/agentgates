@@ -1,0 +1,249 @@
+"""Any open model on Hugging Face, named by its repository and one revision.
+
+A model the machine does not list (models.json) is named
+`<org>/<name>@<revision>`, the revision a commit's 40 hex characters, so
+what is fetched never moves. Its entry is read from Hugging Face's own API at
+that revision: every file the machine fetches, with its size and its hash
+(sha256 for a weight file, the git blob hash for a small one), the model's
+architecture from its config.json, and its license as the model's card names
+it and as its license file begins. Every file is then checked against that
+hash, as for a listed model.
+
+What this image does with it (architectures.json, read from the image's own
+libraries): it trains a model whose architecture transformers loads with no
+code from the model's repository, and serves it with the inference engine
+when vLLM serves that architecture (with the owner's adapter when vLLM's
+class for it takes one), else with transformers. A license is shown, never
+refused: the owner reads it.
+
+How much GPU memory training takes, and so which machines a model trains
+on, is estimated here (plan_for): one GPU holds the model when its weights
+and about a quarter more fit; else the model is spread across every GPU of
+the machine (FSDP2), each holding its share of the weights, about a quarter
+more, and the layer being worked on in full.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HUB = "https://huggingface.co"
+UA = {"User-Agent": "agentgates-train"}
+REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,95})/([A-Za-z0-9][A-Za-z0-9._-]{0,95})@([0-9a-f]{40})$")
+ARCHITECTURES = Path(__file__).resolve().parent.parent / "architectures.json"
+
+# The files fetched: weights in safetensors, the config, tokenizer and chat
+# template, text; never a copy in another format, images or examples.
+KEEP_SUFFIXES = (".safetensors", ".json", ".jinja", ".model", ".tiktoken", ".txt")
+DROP_PARTS = ("original/", "gguf", "onnx/", "openvino/", "figures/", "assets/", "images/", "docs/", "examples/", "coreml/", "mlx/")
+
+# Training with adapters holds the weights and about a quarter more on each
+# GPU; every weight trained (Adam, bf16) about eight times the weights
+# (scripts/catalog.py, measured on one GPU in session 17).
+LORA_ROOM = 1.25
+FULL_ROOM = 8.0
+# Spread across GPUs, each also holds the layer being worked on, in full,
+# and the next one fetched ahead.
+LAYERS_HELD = 2
+# A file this large or larger comes in several pieces at once.
+WIDE_FILE = 1 << 30
+# A GPU's memory in GB by the name the machine's shape gives it, for a
+# driver that did not say it (scripts/catalog.py: the smaller of a B300's two
+# listed sizes).
+GPU_GB = {"h100": 80, "rtxpro6000": 96, "h200": 141, "b200": 180, "b300": 268, "a100": 80, "rtx4090": 24, "rtx5090": 32}
+
+
+class HubError(Exception):
+    def __init__(self, words: str, status: int = 400, code: str = "bad_base"):
+        super().__init__(words)
+        self.status = status
+        self.code = code
+
+
+def parse_ref(ref) -> tuple[str, str] | None:
+    """(repo, revision) for `<org>/<name>@<40 hex>`, else None."""
+    if not isinstance(ref, str):
+        return None
+    m = REF.match(ref)
+    if not m or m.group(1).startswith(".") or m.group(2).startswith(".") or ".." in ref:
+        return None
+    return f"{m.group(1)}/{m.group(2)}", m.group(3)
+
+
+def folder_name(repo: str, revision: str) -> str:
+    """The model's folder on the machine's disk: never two models in one."""
+    org, name = repo.split("/", 1)
+    return f"hf--{org}--{name}--{revision[:12]}"
+
+
+def kept(name: str) -> bool:
+    low = name.lower()
+    if any(p in low for p in DROP_PARTS):
+        return False
+    base = low.rsplit("/", 1)[-1]
+    if base.startswith(("license", "licence", "notice")) or base == "readme.md":
+        return True
+    return low.endswith(KEEP_SUFFIXES) and not low.endswith(".py")
+
+
+def _get(url: str, binary: bool = False, timeout: float = 60.0):
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+                data = r.read()
+                return data if binary else json.loads(data.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                return None
+            time.sleep(2 * (attempt + 1))
+        except Exception:  # noqa: BLE001 - tried again, then said
+            time.sleep(2 * (attempt + 1))
+    raise HubError(f"Hugging Face did not answer for {url.split('?')[0]}", 502, "hub_unreachable")
+
+
+_ARCH_CACHE: dict | None = None
+
+
+def architectures() -> dict:
+    global _ARCH_CACHE
+    if _ARCH_CACHE is None:
+        _ARCH_CACHE = json.loads(ARCHITECTURES.read_text("utf-8"))
+    return _ARCH_CACHE
+
+
+def support_of(architecture: str | None, archs: dict | None = None) -> dict:
+    """What this image does with a model of this architecture."""
+    archs = archs or architectures()
+    served = archs["serves"].get(architecture or "")
+    return {
+        "trains": bool(architecture) and architecture in archs["trains"],
+        "engine": served is not None,
+        "engineAdapters": bool(served and served.get("adapters")),
+    }
+
+
+def text_config(config: dict) -> dict:
+    return config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+
+
+def is_moe(config: dict) -> bool:
+    t = text_config(config)
+    for key in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts", "num_routed_experts"):
+        if isinstance(t.get(key), int) and t[key] > 1:
+            return True
+    return "moe" in str(config.get("model_type", "")).lower() or "moe" in str(t.get("model_type", "")).lower()
+
+
+def read_entry(repo: str, revision: str, get=_get) -> dict:
+    """The model's entry at this revision, in models.json's shape, from
+    Hugging Face's API; HubError in words when the machine cannot fetch it
+    or this image cannot train it."""
+    info = get(f"{HUB}/api/models/{repo}/revision/{revision}?blobs=true")
+    if info is None:
+        raise HubError(f"no model {repo} at revision {revision[:12]} on Hugging Face (or it is private)", 404, "unknown_base")
+    if info.get("private"):
+        raise HubError(f"{repo} is private: a machine fetches only models open to everyone", 400, "private_model")
+    if info.get("gated"):
+        raise HubError(f"{repo} asks each person to accept its terms on Hugging Face before downloading it; a machine fetches only models open to everyone", 400, "gated_model")
+    if info.get("sha") and info["sha"] != revision:
+        raise HubError(f"Hugging Face answered revision {str(info['sha'])[:12]} for {revision[:12]}", 502, "hub_mismatch")
+    files, licenses = [], []
+    for s in info.get("siblings") or []:
+        name = s.get("rfilename") or ""
+        if not name or not kept(name) or name.startswith("/") or ".." in name.split("/"):
+            continue
+        lfs = s.get("lfs") or {}
+        size = s.get("size") if s.get("size") is not None else lfs.get("size")
+        if not isinstance(size, int):
+            raise HubError(f"{repo}: Hugging Face gives no size for {name}", 502, "hub_mismatch")
+        f = {"name": name, "size": size}
+        if lfs.get("sha256"):
+            f["sha256"] = lfs["sha256"]
+        elif s.get("blobId"):
+            f["blob"] = s["blobId"]
+        else:
+            raise HubError(f"{repo}: Hugging Face gives no hash for {name}", 502, "hub_mismatch")
+        files.append(f)
+        if name.rsplit("/", 1)[-1].upper().startswith(("LICENSE", "LICENCE")):
+            licenses.append(name)
+    names = {f["name"] for f in files}
+    weights = sum(f["size"] for f in files if f["name"].endswith(".safetensors"))
+    if not weights:
+        raise HubError(f"{repo} has no weights in safetensors, the only form a machine loads", 400, "no_safetensors")
+    if "config.json" not in names:
+        raise HubError(f"{repo} has no config.json at its root", 400, "no_config")
+    config = get(f"{HUB}/{repo}/resolve/{revision}/config.json") or {}
+    architecture = (config.get("architectures") or [None])[0]
+    support = support_of(architecture)
+    if not support["trains"]:
+        raise HubError(
+            f"{repo} is a {architecture or 'model of no named architecture'}, which this image's transformers does not load "
+            "without code from the model's own repository, and a machine runs no such code: it cannot be trained here yet",
+            400, "needs_maker_code")
+    if "tokenizer.json" not in names and "tokenizer_config.json" not in names:
+        raise HubError(f"{repo} has no tokenizer at its root", 400, "no_tokenizer")
+    card = str((info.get("cardData") or {}).get("license") or "").strip()
+    first = ""
+    if licenses:
+        text = get(f"{HUB}/{repo}/resolve/{revision}/{licenses[0]}", binary=True) or b""
+        first = next((l.strip() for l in text.decode("utf-8", "replace").splitlines() if l.strip()), "")[:120]
+    quant = (config.get("quantization_config") or {}).get("quant_method") if isinstance(config.get("quantization_config"), dict) else None
+    t = text_config(config)
+    params = (info.get("safetensors") or {}).get("total")
+    return {
+        "id": f"{repo}@{revision}", "name": repo.split("/", 1)[1], "maker": repo.split("/", 1)[0], "repo": repo, "revision": revision,
+        "license": {"spdx": card or "unknown", "file": licenses[0] if licenses else None, "first_line": first},
+        "architecture": architecture, "model_type": config.get("model_type"),
+        "params": params if isinstance(params, int) else None,
+        "bytes": sum(f["size"] for f in files), "weights_bytes": weights,
+        "layers": t.get("num_hidden_layers") if isinstance(t.get("num_hidden_layers"), int) else None,
+        "quantized": quant, "moe": is_moe(config), "listed": False, **support,
+        "files": sorted(files, key=lambda f: f["name"]),
+    }
+
+
+def train_bytes(entry: dict) -> int:
+    """The weights' size as the trainer holds them, in bf16: two bytes a
+    parameter. A checkpoint kept at 8 bits or fewer is opened at full width
+    to train (TRL dequantizes it), so its files' size undercounts."""
+    params = entry.get("params")
+    if isinstance(params, int) and params > 0:
+        return params * 2
+    weights = int(entry.get("weights_bytes") or entry.get("bytes") or 0)
+    return weights * 2 if entry.get("quantized") else weights
+
+
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora") -> dict | None:
+    """How a model trains on a machine with these GPUs (each one's memory in
+    GB), or None when it does not fit:
+
+      one      one GPU holds it;
+      replica  each of the machine's GPUs holds a copy, and each trains a share
+               of every step;
+      shard    the weights are spread across every GPU (FSDP2), each holding
+               its share and the layers being worked on.
+
+    An estimate (scripts/catalog.py's room for one GPU; for a spread model
+    each GPU's share of the weights with the same room, plus two layers in
+    full); the first run of each size on its machine is what proves it."""
+    if not gpus_gb:
+        return None
+    n = len(gpus_gb)
+    each = min(gpus_gb) * 1e9
+    w = train_bytes(entry)
+    room = FULL_ROOM if method == "full" else LORA_ROOM
+    if w * room <= each:
+        return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * room / 1e9, 1)}
+    if n < 2:
+        return None
+    layers = entry.get("layers") or 0
+    layer = w / layers if layers else w / 32
+    per = w / n * room + LAYERS_HELD * layer
+    if per <= each:
+        return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1)}
+    return None

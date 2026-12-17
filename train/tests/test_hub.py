@@ -1,0 +1,213 @@
+"""Any open model on Hugging Face (door/hub.py), the fetch of a large file in
+pieces (door/models.py), and how a model is spread across GPUs to train.
+
+    python3 -I tests/test_hub.py
+
+No network: Hugging Face's API is a stand-in, and a file in pieces comes from
+a server on this computer's loopback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from door import hub  # noqa: E402
+from door import models as M  # noqa: E402
+
+REPO = "acme/Tiny-Chat-8B"
+REV = "c" * 40
+CONFIG = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "num_hidden_layers": 36}
+LICENSE = b"Apache License\n                           Version 2.0, January 2004\n"
+WEIGHTS = b"\x02" * 4096
+
+
+def blob(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def api_info(**over) -> dict:
+    cfg = json.dumps(CONFIG).encode()
+    info = {
+        "id": REPO, "sha": REV, "private": False, "gated": False,
+        "cardData": {"license": "apache-2.0"},
+        "safetensors": {"total": 8_190_735_360},
+        "siblings": [
+            {"rfilename": "config.json", "size": len(cfg), "blobId": blob(cfg)},
+            {"rfilename": "LICENSE", "size": len(LICENSE), "blobId": blob(LICENSE)},
+            {"rfilename": "tokenizer.json", "size": 2, "blobId": blob(b"{}")},
+            {"rfilename": "model-00001-of-00001.safetensors", "size": len(WEIGHTS), "lfs": {"sha256": hashlib.sha256(WEIGHTS).hexdigest(), "size": len(WEIGHTS)}},
+            {"rfilename": "original/consolidated.00.pth", "size": 9, "lfs": {"sha256": "0" * 64, "size": 9}},
+            {"rfilename": "modeling_tiny.py", "size": 3, "blobId": blob(b"x=1")},
+            {"rfilename": "../escape.json", "size": 2, "blobId": blob(b"{}")},
+        ],
+    }
+    info.update(over)
+    return info
+
+
+def hub_get(info: dict | None = None, config: dict | None = None):
+    def get(url: str, binary: bool = False):
+        if "/api/models/" in url:
+            return info if info is not None else api_info()
+        if url.endswith("/config.json"):
+            return config if config is not None else CONFIG
+        if url.endswith("/LICENSE"):
+            return LICENSE
+        return None
+    return get
+
+
+class HubTests(unittest.TestCase):
+    def test_a_name_is_a_repository_and_one_revision(self):
+        self.assertEqual(hub.parse_ref(f"{REPO}@{REV}"), (REPO, REV))
+        for bad in (REPO, f"{REPO}@main", f"{REPO}@{REV[:12]}", f"../x/y@{REV}", f"a/../b@{REV}", f"/abs@{REV}", f"a/b/c@{REV}", None, 7):
+            self.assertIsNone(hub.parse_ref(bad), bad)
+        self.assertEqual(hub.folder_name(REPO, REV), "hf--acme--Tiny-Chat-8B--cccccccccccc")
+
+    def test_its_entry_names_every_file_by_its_hash_and_its_license_as_read(self):
+        e = hub.read_entry(REPO, REV, get=hub_get())
+        names = [f["name"] for f in e["files"]]
+        self.assertEqual(names, ["LICENSE", "config.json", "model-00001-of-00001.safetensors", "tokenizer.json"])
+        weights = next(f for f in e["files"] if f["name"].endswith(".safetensors"))
+        self.assertEqual(weights["sha256"], hashlib.sha256(WEIGHTS).hexdigest())
+        self.assertEqual(e["license"], {"spdx": "apache-2.0", "file": "LICENSE", "first_line": "Apache License"})
+        self.assertEqual((e["id"], e["architecture"], e["layers"], e["moe"], e["trains"], e["engine"], e["engineAdapters"]),
+                         (f"{REPO}@{REV}", "Qwen3ForCausalLM", 36, False, True, True, True))
+        self.assertEqual(hub.train_bytes(e), 8_190_735_360 * 2)
+
+    def test_a_license_is_shown_and_never_refused(self):
+        e = hub.read_entry(REPO, REV, get=hub_get(api_info(cardData={"license": "other"})))
+        self.assertEqual(e["license"]["spdx"], "other")
+
+    def test_what_a_machine_cannot_fetch_or_train_is_refused_in_words(self):
+        cases = [
+            (api_info(gated="manual"), None, "gated_model", "accept its terms"),
+            (api_info(private=True), None, "private_model", "private"),
+            (api_info(sha="d" * 40), None, "hub_mismatch", "revision"),
+            (api_info(siblings=[s for s in api_info()["siblings"] if not s["rfilename"].endswith(".safetensors")]), None, "no_safetensors", "safetensors"),
+            (None, {"architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k3"}, "needs_maker_code", "code from the model's own repository"),
+        ]
+        for info, config, code, words in cases:
+            with self.assertRaises(hub.HubError) as ctx:
+                hub.read_entry(REPO, REV, get=hub_get(info, config))
+            self.assertEqual(ctx.exception.code, code)
+            self.assertIn(words, str(ctx.exception))
+        with self.assertRaises(hub.HubError) as ctx:
+            hub.read_entry(REPO, REV, get=lambda url, binary=False: None)
+        self.assertEqual(ctx.exception.code, "unknown_base")
+
+    def test_the_image_lists_what_its_libraries_train_and_serve(self):
+        a = hub.architectures()
+        for arch in ("Qwen3ForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3MoeForCausalLM", "LlamaForCausalLM", "Glm4MoeForCausalLM"):
+            self.assertIn(arch, a["trains"], arch)
+            self.assertTrue(a["serves"][arch]["adapters"], arch)
+        # The research's two (2026-12-17): DeepSeek V4.1 serves with adapters
+        # and trains with no open tool; Kimi K3.1 neither.
+        self.assertNotIn("DeepseekV41ForCausalLM", a["trains"])
+        self.assertTrue(a["serves"]["DeepseekV41ForCausalLM"]["adapters"])
+        self.assertNotIn("KimiK31ForConditionalGeneration", a["trains"])
+        self.assertFalse(a["serves"]["KimiK31ForConditionalGeneration"]["adapters"])
+
+    def test_how_a_model_trains_on_a_machines_gpus(self):
+        def entry(billions: float, layers: int = 64, quantized=None, params=True) -> dict:
+            n = int(billions * 1e9)
+            return {"params": n if params else None, "weights_bytes": n * (1 if quantized else 2), "quantized": quantized, "layers": layers}
+        self.assertEqual(hub.plan_for(entry(27), [96])["parallel"], "one")
+        self.assertIsNone(hub.plan_for(entry(27), [24, 24]))
+        self.assertEqual(hub.plan_for(entry(8), [24, 24])["parallel"], "replica")
+        self.assertIsNone(hub.plan_for(entry(70, 80), [80, 80]))
+        self.assertEqual(hub.plan_for(entry(70, 80), [80] * 4)["parallel"], "shard")
+        glm_flash = entry(320, 92)
+        self.assertEqual(hub.plan_for(glm_flash, [141] * 8)["parallel"], "shard")
+        self.assertEqual(hub.plan_for(glm_flash, [268] * 4)["parallel"], "shard")
+        self.assertIsNone(hub.plan_for(glm_flash, [141] * 4))
+        # A checkpoint kept at 8 bits trains at full width: twice its files.
+        self.assertEqual(hub.train_bytes(entry(10, quantized="fp8", params=False)), 20 * 10**9)
+        # Every weight trained needs about eight times the weights.
+        self.assertEqual(hub.plan_for(entry(4), [80], "full")["parallel"], "one")
+        self.assertIsNone(hub.plan_for(entry(8), [80], "full"))
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    body = b""
+    ranges = True
+    served: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        rng = self.headers.get("Range")
+        if not rng or not self.ranges:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.body)))
+            self.end_headers()
+            try:
+                self.wfile.write(self.body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the fetch closed on a whole answer, as it should
+            return
+        a, b = rng.split("=", 1)[1].split("-")
+        a, b = int(a), min(int(b), len(self.body) - 1)
+        type(self).served.append((a, b))
+        chunk = self.body[a:b + 1]
+        self.send_response(206)
+        self.send_header("Content-Range", f"bytes {a}-{b}/{len(self.body)}")
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        self.wfile.write(chunk)
+
+
+class WideTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        RangeHandler.body = os.urandom(10 * 1024 * 1024 + 123)
+        RangeHandler.ranges = True
+        RangeHandler.served = []
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/model.safetensors"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_a_large_file_comes_in_pieces_at_once_and_whole(self):
+        dest = self.dir / "model.safetensors"
+        M._download_wide(self.url, dest, len(RangeHandler.body), piece=1 << 20, at_once=4)
+        self.assertEqual(dest.read_bytes(), RangeHandler.body)
+        self.assertFalse(dest.with_name(dest.name + ".pieces.json").exists())
+        self.assertEqual(len([r for r in RangeHandler.served if r != (0, 0)]), 11)
+
+    def test_a_fetch_cut_off_goes_on_from_the_pieces_it_has(self):
+        dest = self.dir / "model.safetensors"
+        size, piece = len(RangeHandler.body), 1 << 20
+        part = dest.with_name(dest.name + ".part")
+        part.write_bytes(RangeHandler.body[: 3 * piece] + b"\0" * (size - 3 * piece))
+        dest.with_name(dest.name + ".pieces.json").write_text(json.dumps({"size": size, "piece": piece, "done": [0, 1, 2]}))
+        M._download_wide(self.url, dest, size, piece=piece, at_once=4)
+        self.assertEqual(dest.read_bytes(), RangeHandler.body)
+        asked = sorted(a // piece for a, _ in RangeHandler.served if (a, _) != (0, 0))
+        self.assertEqual(asked, list(range(3, 11)))
+
+    def test_a_server_that_ignores_ranges_is_refused(self):
+        RangeHandler.ranges = False
+        with self.assertRaises(OSError) as ctx:
+            M._download_wide(self.url, self.dir / "m.safetensors", len(RangeHandler.body), piece=1 << 20, at_once=2)
+        self.assertIn("came back whole", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
