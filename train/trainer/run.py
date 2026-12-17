@@ -536,6 +536,11 @@ def main(job_path: str) -> None:
         }
         Path(job["output"], "model.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
         say(f"done: {trainer.state.global_step} steps in {record['seconds']} s, written to {job['output']}")
+    # Several processes (copies, or a spread model) wait for the first to
+    # write the record, then part in order.
+    if processes > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":
