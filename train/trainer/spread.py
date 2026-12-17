@@ -1,0 +1,240 @@
+"""A model spread across the machine's GPUs, each process reading only its
+own share of every weight from the model's files.
+
+transformers loads a model this way when it is given a DistributedConfig:
+the model is built empty, spread across the GPUs (FSDP2: each weight cut by
+rows, one share a GPU) before any weight is read, and each process then
+reads, from the files mapped into memory, only the rows its own GPU keeps.
+No process holds the whole model, so a model larger than the machine's
+memory loads. Before (accelerate's loading), the first process read the
+whole model at full width and handed each GPU its share: about 650 GB of
+memory for GLM-5.3 Flash (Train your AI session 22).
+
+Two corrections to that reading, made by install(), where a weight on disk
+is not cut the way its GPU keeps it:
+
+- A checkpoint kept at 8 bits in blocks (128 rows by 128 columns, one scale
+  a block): the rows a GPU keeps of a weight need the scales of the blocks
+  those rows are in. transformers cuts the scales by their own rows, which
+  belong to other rows of the weight whenever a GPU's share is not a whole
+  number of blocks (GLM-5.3 Flash's q_a_proj: 1,536 rows on 8 GPUs, 192 a
+  GPU, a block and a half), so those rows were opened with another block's
+  scale, or not at all. Here each process reads the scales of its own rows'
+  blocks, one row of scales a row of the weight.
+- A weight joined from several on disk (GLM-5.3 Flash's q, k and v
+  convolutions, one weight in the model) or split from one: transformers
+  cuts each piece by its own rows and joins the cuts, which is not the
+  joined weight's share. Here such pieces are read whole, joined, and each
+  process keeps its share of the result.
+
+tests/check_spread.py loads small models of both kinds on CPU, spread
+across two processes and whole in one, and finds every weight the same.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from pathlib import Path
+
+# The checkpoint's blocks (rows, columns), when it keeps its weights at 8
+# bits in blocks; None otherwise. Set by install().
+_BLOCK: tuple[int, int] | None = None
+_INSTALLED = False
+# How a block's scale is stored, as the safetensors header names it.
+SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
+
+
+def config(processes: int) -> dict:
+    """For model_init_kwargs: spread the model across `processes` GPUs as it
+    loads (a plain dict, so the trainer's settings stay JSON)."""
+    return {"fsdp_size": int(processes)}
+
+
+def block_of(model_path) -> tuple[int, int] | None:
+    """The checkpoint's 8-bit blocks from its config.json, or None."""
+    try:
+        cfg = json.loads(Path(model_path, "config.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    quant = cfg.get("quantization_config")
+    if not isinstance(quant, dict):
+        quant = next((v["quantization_config"] for v in cfg.values()
+                      if isinstance(v, dict) and isinstance(v.get("quantization_config"), dict)), None)
+    if not quant or str(quant.get("quant_method", "")).lower() != "fp8":
+        return None
+    block = quant.get("weight_block_size")
+    if isinstance(block, (list, tuple)) and len(block) == 2 and all(isinstance(b, int) and b > 0 for b in block):
+        return int(block[0]), int(block[1])
+    return None
+
+
+def _source_shape(source) -> list[int]:
+    import torch
+
+    return list(source.shape) if isinstance(source, torch.Tensor) else list(source.get_shape())
+
+
+def _is_scale(source, shape: list[int], whole: tuple[int, ...]) -> bool:
+    """Whether `source` is the block scales of a weight of shape `whole`:
+    one scale a block over its last two dimensions."""
+    import torch
+
+    if hasattr(source, "get_dtype"):
+        if source.get_dtype() not in SCALE_DTYPES:
+            return False
+    elif not (source.dtype in (torch.float32, torch.bfloat16, torch.float16, torch.uint8) or "e8m0" in str(source.dtype)):
+        return False
+    if _BLOCK is None or len(whole) < 2:
+        return False
+    rows, cols = _BLOCK
+    return (shape[:-2] == list(whole[:-2]) and shape[-2] == math.ceil(whole[-2] / rows)
+            and shape[-1] == math.ceil(whole[-1] / cols))
+
+
+def _scale_rows(op, source, whole: tuple[int, ...], cuts, device, dtype):
+    """The scales of this process's own rows (and columns) of the weight,
+    one a row and one a column: the same shape as its share of the weight,
+    so each of its values is opened with its own block's scale."""
+    import torch
+
+    nd = len(whole)
+    # The weight's share on each dimension, cut as transformers cuts the
+    # weight itself (the same function, on the weight's own size).
+    spans = [[(0, n)] for n in whole]
+    for mesh_dim, placement in cuts:
+        d = op._normalize_param_dim(placement.dim)
+        sub = op._get_sub_mesh(mesh_dim)
+        spans[d] = op._compute_contiguous_slice(spans[d], sub.get_local_rank(), sub.size())
+    if any(len(s) > 1 for s in spans):
+        raise RuntimeError("a weight's share on this GPU is in pieces, which its block scales cannot follow")
+    local = [(s[0][1] - s[0][0]) if s else 0 for s in spans]
+    if 0 in local:
+        return torch.empty(local, dtype=torch.float32, device=device)
+    reads = []
+    for d, ((start, end),) in enumerate(spans):
+        if d < nd - 2:
+            reads.append(slice(start, end))
+        else:
+            b = _BLOCK[0] if d == nd - 2 else _BLOCK[1]
+            reads.append(slice(start // b, -(-end // b)))
+    scales = source[tuple(reads)].to(device=device)
+    kept = scales.dtype
+    # A one-byte scale other than a plain byte (an exponent alone) is
+    # repeated as its bytes.
+    one_byte = scales.element_size() == 1 and kept != torch.uint8
+    if one_byte:
+        scales = scales.view(torch.uint8)
+    for d in (nd - 2, nd - 1):
+        (start, end), = spans[d]
+        b = _BLOCK[0] if d == nd - 2 else _BLOCK[1]
+        scales = scales.repeat_interleave(b, dim=d).narrow(d, start - (start // b) * b, end - start)
+    if one_byte:
+        scales = scales.view(kept)
+    scales = scales.contiguous()
+    return scales if dtype is None else scales.to(dtype=dtype)
+
+
+def install(model_path) -> None:
+    """The two corrections, for loading the model at `model_path` spread
+    across GPUs (once a process; the block size is the model's own)."""
+    global _BLOCK, _INSTALLED
+    _BLOCK = block_of(model_path)
+    if _INSTALLED:
+        return
+    import torch
+    from torch.distributed.tensor.placement_types import Shard
+    from transformers import core_model_loading as loading
+    from transformers.distributed import sharding_utils
+    from transformers.distributed.utils import is_dtensor
+    from transformers.integrations import finegrained_fp8
+
+    op_class = sharding_utils.DtensorShardOperation
+    plain_init, plain_shard = op_class.__init__, op_class.shard_tensor
+    plain_set = loading.set_param_for_module
+    plain_open = finegrained_fp8.Fp8Dequantize._dequantize_one
+
+    def init(self, param):
+        plain_init(self, param)
+        self._agentgates_whole = tuple(param.shape)
+
+    def shard_tensor(self, source, tensor_idx=None, device=None, dtype=None):
+        whole = getattr(self, "_agentgates_whole", None)
+        shape = _source_shape(source)
+        # One expert of several (its slot owned or not) and anything shaped
+        # as the weight is: transformers' own cut.
+        if whole is None or (tensor_idx is not None and len(shape) == self.param_ndim - 1) or len(shape) != len(whole):
+            return plain_shard(self, source, tensor_idx, device, dtype)
+        cuts = [(m, p) for m, p in enumerate(self.placements) if hasattr(p, "dim")]
+        dims = {self._normalize_param_dim(p.dim) for _, p in cuts}
+        if not cuts or all(shape[d] == whole[d] for d in dims):
+            return plain_shard(self, source, tensor_idx, device, dtype)
+        if not all(type(p) is Shard for _, p in cuts):
+            return plain_shard(self, source, tensor_idx, device, dtype)
+        if _is_scale(source, shape, whole):
+            return _scale_rows(self, source, whole, cuts, device, dtype)
+        # A piece of a weight joined from several, or a weight split into
+        # several: read whole; set_param_for_module keeps this process's
+        # share of what the pieces make.
+        return source[...].to(device=device, dtype=dtype)
+
+    def set_param_for_module(model, target_name, param_value, loading_info, hf_quantizer):
+        module_path, _, name = target_name.rpartition(".")
+        try:
+            ref = getattr(model.get_submodule(module_path) if module_path else model, name, None)
+        except AttributeError:
+            ref = None
+        if (ref is not None and is_dtensor(ref) and isinstance(param_value, torch.Tensor)
+                and tuple(param_value.shape) == tuple(ref.shape) and tuple(ref._local_tensor.shape) != tuple(ref.shape)):
+            param_value = plain_shard(op_class(ref), param_value.detach())
+        return plain_set(model, target_name, param_value, loading_info, hf_quantizer)
+
+    def dequantize_one(self, quantized, scales, output_dtype=None):
+        # A GPU whose share of a weight is no rows at all.
+        if quantized.numel() == 0:
+            return torch.empty(quantized.shape, dtype=output_dtype or torch.bfloat16, device=quantized.device)
+        return plain_open(self, quantized, scales, output_dtype)
+
+    op_class.__init__ = init
+    op_class.shard_tensor = shard_tensor
+    loading.set_param_for_module = set_param_for_module
+    finegrained_fp8.Fp8Dequantize._dequantize_one = dequantize_one
+    _INSTALLED = True
+
+
+class OwnMemoryPeak:
+    """The most memory of this process's own (RssAnon, as the kernel counts
+    it: not the model's files mapped, which the kernel shares and takes back)
+    seen while a block of code runs, read every fifth of a second."""
+
+    def __init__(self):
+        self.peak_kb = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+
+    @staticmethod
+    def own_kb() -> int:
+        try:
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+        return 0
+
+    def _watch(self) -> None:
+        while not self._stop.is_set():
+            self.peak_kb = max(self.peak_kb, self.own_kb())
+            time.sleep(0.2)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.peak_kb = max(self.peak_kb, self.own_kb())
+        return False

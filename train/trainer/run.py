@@ -41,6 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from door import rows as R  # noqa: E402
 from door import toolcalls as T  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import spread  # noqa: E402
+
 # Vision parts of a model that reads images, and the router of a mixture of
 # experts: LoRA leaves both alone. Text is what is trained here.
 EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
@@ -72,16 +75,18 @@ def planned_steps(goal: str, rows: int, s: dict, devices: int = 1) -> int:
     return max(1, math.ceil(math.ceil(rows * per_row / per_step) * float(s.get("epochs", 1))))
 
 
-def memory_line(when: str) -> None:
+def memory_line(when: str, own_peak_kb: int = 0) -> None:
     """This process's memory, from the kernel: its own (a private copy of
     weights shows here), files mapped (shared between processes), and its
-    peak; and its GPU's peak, as PyTorch counts what it held and reserved.
-    On a machine with several GPUs each process says it, so a run shows
-    whether every process held its own copy of the weights."""
+    peak; with `own_peak_kb`, the most of its own seen while the model
+    loaded; and its GPU's peak, as PyTorch counts what it held and
+    reserved. On a machine with several GPUs each process says it, so a run
+    shows whether any process held a copy of the whole model."""
     try:
         status = {k: v for k, _, v in (l.partition(":") for l in Path("/proc/self/status").read_text().splitlines())}
         gb = lambda key: int(status.get(key, "0 kB").split()[0]) / 1e6
-        say(f"process {os.environ.get('RANK', '0')} {when}: {gb('RssAnon'):.1f} GB of its own, {gb('RssFile'):.1f} GB of files mapped, peak {gb('VmHWM'):.1f} GB")
+        say(f"process {os.environ.get('RANK', '0')} {when}: {gb('RssAnon'):.1f} GB of its own, {gb('RssFile'):.1f} GB of files mapped, peak {gb('VmHWM'):.1f} GB"
+            + (f"; at most {own_peak_kb / 1e6:.1f} GB of its own while the model loaded" if own_peak_kb else ""))
     except (OSError, ValueError, IndexError):
         pass
     try:
@@ -298,11 +303,13 @@ def main(job_path: str) -> None:
 
         quantization = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
                                           bnb_4bit_compute_dtype=torch.bfloat16)
-    # "shard": the model spread across every GPU (FSDP2, set by the door's
-    # launch), which also works out activations again on the way back, so
-    # the trainer's own gradient checkpointing stays off.
+    # "shard": the model spread across every GPU as it loads (FSDP2, each
+    # process reading only its own share of the model's files, spread.py),
+    # its activations worked out again on the way back as on one GPU.
     shard = job.get("parallel") == "shard"
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
+    if shard:
+        spread.install(start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"])
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{', its weights read at 4 bits' if bits == 4 else ''}, "
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
@@ -412,11 +419,15 @@ def main(job_path: str) -> None:
         logging_steps=1,
         logging_first_step=True,
         save_strategy="steps" if s.get("save_every") else "no",
-        **({"save_steps": int(s["save_every"]), "save_total_limit": 2} if s.get("save_every") else {}),
+        # A spread model's checkpoints keep the trained part alone: training
+        # does not go on from one (transformers' rule for a model spread as
+        # it loads).
+        **({"save_steps": int(s["save_every"]), "save_total_limit": 2, **({"save_only_model": True} if shard else {})} if s.get("save_every") else {}),
         report_to="none",
         bf16=cuda,
         use_cpu=not cuda,
-        gradient_checkpointing=False if shard else bool(s.get("gradient_checkpointing", cuda)),
+        gradient_checkpointing=bool(s.get("gradient_checkpointing", cuda)),
+        **({"gradient_checkpointing_kwargs": {"use_reentrant": False}} if shard else {}),
         **({"per_device_eval_batch_size": 1} if budget and goal != "reward" else {}),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
@@ -424,12 +435,15 @@ def main(job_path: str) -> None:
         # model never loads on a GPU (the Dockerfile says why). With several
         # processes each loads onto no GPU of its own choosing ("auto" would
         # spread one process's copy over every GPU): copies go each to its
-        # own GPU, a spread model is read by the first process alone.
-        model_init_kwargs={"dtype": dtype, "use_kernels": False, **({"device_map": None} if processes > 1 else {})},
+        # own GPU; a spread model is spread as it loads, each process
+        # reading its own share.
+        model_init_kwargs={"dtype": dtype, "use_kernels": False, **({"device_map": None} if processes > 1 else {}),
+                           **({"distributed_config": spread.config(processes)} if shard else {})},
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 
     callbacks = [Progress(job).callback()]
+    loading = spread.OwnMemoryPeak().__enter__()
     base_path = job["base"]["path"]
     if start_from and start_from.get("method") == "full":
         base_path = start_from["path"]
@@ -483,7 +497,8 @@ def main(job_path: str) -> None:
             raise SystemExit(f"the adapter of {start_from['model']} does not fit this model: {len(unread)} of its weights found no place, the first {unread[0]}")
         say(f"its adapter's {len(state)} weights loaded")
 
-    memory_line("with the model loaded")
+    loading.__exit__()
+    memory_line("with the model loaded", loading.peak_kb)
     started = time.time()
     result = trainer.train()
     memory_line("after training")

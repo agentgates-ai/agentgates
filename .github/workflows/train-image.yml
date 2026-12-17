@@ -76,6 +76,21 @@ jobs:
           name: sealed-weights-from-machine
           path: ${{ runner.temp }}/sealed/sealed-weights-from-machine.json
 
+  spread:
+    name: A model spread across processes as it loads, on CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # The trainer's PyTorch (its base image's) built for CPU, and its
+      # Hugging Face libraries at the versions requirements.lock holds.
+      - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub)==' train/requirements.lock | cut -d' ' -f1)
+      - run: cd train && python3 tests/check_spread.py
+
   lock:
     name: Write requirements.lock
     if: github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine)
@@ -113,7 +128,7 @@ jobs:
 
   image:
     name: Build, check, publish
-    needs: [door, seal]
+    needs: [door, seal, spread]
     if: "!(github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine))"
     runs-on: ubuntu-latest
     timeout-minutes: 120

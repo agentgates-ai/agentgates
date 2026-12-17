@@ -48,14 +48,15 @@ OWNER_CODE_WORDS = ("this machine ran its owner's own code, so it answers no ren
                     "a rented model is asked on a machine where no code of its owner's has run")
 
 STOP_GRACE_S = 30
-# A model one GPU cannot hold trains spread across every GPU (FSDP2): each
-# holds its share of the weights, only the first process reads them from
-# disk, every layer is gathered when it is worked on and its activations
-# worked out again on the way back; the trained adapter is gathered whole
-# to be saved.
-SHARD_FLAGS = ["--use_fsdp", "--fsdp_version", "2", "--fsdp_auto_wrap_policy", "TRANSFORMER_BASED_WRAP",
-               "--fsdp_reshard_after_forward", "true", "--fsdp_state_dict_type", "FULL_STATE_DICT",
-               "--fsdp_cpu_ram_efficient_loading", "true", "--fsdp_activation_checkpointing", "true", "--fsdp_offload_params", "false"]
+# A model one GPU cannot hold trains spread across every GPU (FSDP2), one
+# process a GPU: the trainer spreads it as it loads, each process reading
+# only its own share of the weights from the files (trainer/spread.py), so
+# no process holds the whole model; every layer is gathered when it is
+# worked on and its activations worked out again on the way back; the
+# trained adapter, the same on every GPU, is saved once. Before Train your
+# AI session 22 the first process read the whole model at full width
+# (accelerate's FSDP loading), more memory than a machine has for the
+# largest models.
 LOG_PAGE_MAX = 1 << 20
 END_STATES = ("done", "failed", "stopped")
 
@@ -812,9 +813,9 @@ class Jobs:
                 env["CUDA_VISIBLE_DEVICES"] = "0"
             return [sys.executable, runner, job_json], str(folder), env
         if len(self.gpus) > 1:
+            # One process a GPU, copies or spread alike; the trainer spreads a
+            # spread model itself.
             launch = ["accelerate", "launch", "--num_processes", str(len(self.gpus)), "--num_machines", "1", "--mixed_precision", "bf16", "--dynamo_backend", "no"]
-            if (job.get("parallel") or {}).get("parallel") == "shard":
-                launch += SHARD_FLAGS
             return [*launch, runner, job_json], str(folder), env
         return [sys.executable, runner, job_json], str(folder), env
 

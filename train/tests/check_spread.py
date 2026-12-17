@@ -1,0 +1,313 @@
+"""On CPU, with the trainer's libraries: a model spread across processes as
+it loads (trainer/spread.py) holds exactly the weights it holds loaded whole
+in one process, and answers the same.
+
+    python3 tests/check_spread.py
+
+Two small models with random weights, made here:
+
+- glm5: GLM-5 Next shaped as GLM-5.3 Flash (linear and sparse attention,
+  hyper-connections, a mixture of experts, the q, k and v convolutions joined
+  into one weight), kept at 8 bits in blocks of 128 by 128 as GLM-5.3
+  Flash's files are, with weights whose rows two processes do not cut on
+  block lines (384 and 128 rows: 192 and 64 a process);
+- glm4: GLM-4.5 Air's architecture (Glm4Moe), at 16 bits.
+
+Each loads the trainer's way (TRL's create_model_from_path), whole in one
+process, then spread across two (torchrun on CPU), with the corrections and
+without them; every weight is gathered and compared, and one forward pass
+over the same tokens is compared where the whole model runs one on CPU. It
+passes when, with the corrections, every weight and every answer is the
+same. What transformers' own cut does without them is said, not judged.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TRAINER = HERE.parent / "trainer"
+PROCESSES = 2
+BLOCK = 128
+
+GLM5_TEXT = {
+    "attention_bias": False, "attention_dropout": 0.0, "dtype": "bfloat16", "eos_token_id": [1], "pad_token_id": 0,
+    "first_k_dense_replace": 1, "hc_eps": 1e-06, "hc_mult": 4, "hc_sinkhorn_iters": 20, "hidden_act": "silu",
+    "hidden_size": 256, "intermediate_size": 384, "moe_intermediate_size": 128,
+    "index_head_dim": 64, "index_kpool": 4, "index_kpool_always_select_tail": True, "index_kpool_compress": True,
+    "index_n_heads": 2, "index_share_for_mtp_iteration": True, "index_topk": 8, "indexer_rope_interleave": True,
+    "indexer_types": ["full", "full", "full", "full"], "initializer_range": 0.02,
+    "kv_lora_rank": 128, "q_lora_rank": 384,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention"],
+    "linear_attn_config": {"gate_lower_bound": -5.0, "head_dim": 64, "num_heads": 2, "short_conv_kernel_size": 4},
+    "max_position_embeddings": 4096, "mhc": True, "mla_use_nope": True,
+    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"], "model_type": "glm5_next_text",
+    "moe_router_dtype": "float32", "n_group": 1, "n_routed_experts": 4, "n_shared_experts": 1, "norm_topk_prob": True,
+    "num_attention_heads": 2, "num_experts_per_tok": 2, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "num_nextn_predict_layers": 0, "output_router_logits": False, "qk_nope_head_dim": 64, "qk_rope_head_dim": 0,
+    "rms_norm_eps": 1e-05, "routed_scaling_factor": 2.5, "router_aux_loss_coef": 0.001, "scoring_func": "sigmoid",
+    "swiglu_limit": 10.0, "tie_word_embeddings": False, "topk_group": 1, "topk_method": "noaux_tc", "use_cache": True,
+    "v_head_dim": 64, "vocab_size": 512,
+}
+GLM5_VISION = {
+    "attention_bias": True, "attention_dropout": 0.0, "depth": 1, "hidden_act": "silu", "hidden_size": 64,
+    "image_size": 56, "in_channels": 3, "initializer_range": 0.02, "intermediate_size": 128,
+    "model_type": "glm5_next_vision", "num_heads": 2, "out_hidden_size": 256, "patch_size": 14,
+    "projection_intermediate_size": 256, "rms_norm_eps": 1e-05, "spatial_merge_size": 2, "swiglu_limit": 10.0,
+    "temporal_patch_size": 2,
+}
+GLM5_TOP = {"image_token_id": 500, "video_token_id": 501, "image_start_token_id": 502, "image_end_token_id": 503,
+            "video_start_token_id": 504, "video_end_token_id": 505, "tie_word_embeddings": False}
+# The weights GLM-5.3 Flash's files keep at 8 bits (its safetensors headers,
+# revision 46a050b): the dense layers' MLP, the shared and routed experts,
+# and the sparse attention's projections but its kv_b_proj.
+EIGHT_BIT = ("mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight", "shared_experts.gate_proj.weight",
+             "shared_experts.up_proj.weight", "shared_experts.down_proj.weight", "self_attn.kv_a_proj_with_mqa.weight",
+             "self_attn.q_a_proj.weight", "self_attn.q_b_proj.weight")
+EIGHT_BIT_EXPERT = (".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")
+
+GLM4 = {
+    "architectures": ["Glm4MoeForCausalLM"], "attention_bias": True, "attention_dropout": 0.0, "eos_token_id": [1],
+    "first_k_dense_replace": 1, "head_dim": 64, "hidden_act": "silu", "hidden_size": 256, "initializer_range": 0.02,
+    "intermediate_size": 384, "max_position_embeddings": 4096, "model_type": "glm4_moe", "moe_intermediate_size": 128,
+    "n_group": 1, "n_routed_experts": 4, "n_shared_experts": 1, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_experts_per_tok": 2, "num_hidden_layers": 3, "num_key_value_heads": 2, "num_nextn_predict_layers": 0,
+    "pad_token_id": 0, "partial_rotary_factor": 0.5, "rms_norm_eps": 1e-05, "rope_theta": 1000000,
+    "routed_scaling_factor": 1.0, "tie_word_embeddings": False, "topk_group": 1, "use_cache": True,
+    "use_qk_norm": False, "vocab_size": 512,
+}
+TOKENS = [[3, 17, 99, 250, 7, 11, 42, 300, 5, 64, 128, 31]]
+
+
+def randomize(model) -> None:
+    import torch
+
+    gen = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        for _, p in model.named_parameters():
+            p.copy_((torch.randn(p.shape, generator=gen) * 0.05).to(p.dtype))
+
+
+def eight_bit_names(names) -> list[str]:
+    out = []
+    for n in names:
+        if "visual." in n:
+            continue  # the vision part stays at 16 bits
+        if ".mlp.experts." in n and n.endswith(EIGHT_BIT_EXPERT):
+            out.append(n)
+        elif any(n.endswith(s) for s in EIGHT_BIT):
+            out.append(n)
+        elif n.endswith("self_attn.o_proj.weight") and ".layers.3." in n:
+            out.append(n)  # the sparse attention layer's o_proj (the linear ones' stay at 16 bits)
+    return out
+
+
+def quantize(folder: Path) -> list[str]:
+    """Keeps the folder's 8-bit weights as GLM-5.3 Flash keeps them: float8
+    (e4m3) in blocks of 128 by 128, a float32 scale a block
+    (weight_scale_inv: the weight is the stored value times it)."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    files = sorted(folder.glob("*.safetensors"))
+    changed = []
+    index = {}
+    for f in files:
+        tensors = load_file(str(f))
+        for name in eight_bit_names(list(tensors)):
+            w = tensors[name].float()
+            rows, cols = w.shape
+            rb, cb = -(-rows // BLOCK), -(-cols // BLOCK)
+            padded = torch.zeros(rb * BLOCK, cb * BLOCK)
+            padded[:rows, :cols] = w
+            blocks = padded.reshape(rb, BLOCK, cb, BLOCK)
+            scale = blocks.abs().amax(dim=(1, 3)).clamp(min=1e-12) / 448.0
+            q = (blocks / scale[:, None, :, None]).reshape(rb * BLOCK, cb * BLOCK)[:rows, :cols]
+            tensors[name] = q.to(torch.float8_e4m3fn)
+            tensors[name[: -len("weight")] + "weight_scale_inv"] = scale.to(torch.float32).contiguous()
+            changed.append(name)
+        save_file(tensors, str(f), metadata={"format": "pt"})
+        index.update(dict.fromkeys(tensors, f.name))
+    index_file = folder / "model.safetensors.index.json"
+    if index_file.exists():
+        data = json.loads(index_file.read_text())
+        data["weight_map"] = index
+        index_file.write_text(json.dumps(data))
+    cfg = json.loads((folder / "config.json").read_text())
+    cfg["quantization_config"] = {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
+                                  "weight_block_size": [BLOCK, BLOCK], "modules_to_not_convert": ["lm_head", "model.embed_tokens"]}
+    (folder / "config.json").write_text(json.dumps(cfg, indent=1))
+    return changed
+
+
+def make(kind: str, folder: Path) -> dict:
+    import torch
+
+    if kind == "glm5":
+        from transformers import Glm5NextConfig, Glm5NextForConditionalGeneration
+
+        model = Glm5NextForConditionalGeneration(Glm5NextConfig(text_config=dict(GLM5_TEXT), vision_config=dict(GLM5_VISION), **GLM5_TOP))
+    else:
+        from transformers import Glm4MoeConfig, Glm4MoeForCausalLM
+
+        cfg = dict(GLM4)
+        cfg.pop("architectures")
+        model = Glm4MoeForCausalLM(Glm4MoeConfig(**cfg))
+    model = model.to(torch.bfloat16)
+    randomize(model)
+    model.save_pretrained(str(folder))
+    names = []
+    for f in folder.glob("*.safetensors"):
+        from safetensors import safe_open
+
+        with safe_open(str(f), "pt") as h:
+            names += list(h.keys())
+    made = {"kind": kind, "files": len(list(folder.glob("*.safetensors"))), "tensors": len(names)}
+    if kind == "glm5":
+        joined = [n for n in names if "conv1d" in n]
+        made["convolutions"] = len(joined)
+        if not any(".q_conv1d." in n for n in joined):
+            raise SystemExit(f"the small GLM-5 Next was not saved with its q, k and v convolutions apart: {joined[:3]}")
+        made["eightBit"] = len(quantize(folder))
+    return made
+
+
+def load(folder: str, spread_across: int = 0):
+    """The trainer's own loading (TRL's create_model_from_path), whole or
+    spread across processes."""
+    import torch
+    from trl.trainer.utils import create_model_from_path
+
+    kwargs = {"dtype": torch.bfloat16, "use_kernels": False, "device_map": None}
+    if spread_across:
+        kwargs["distributed_config"] = {"fsdp_size": spread_across}
+    return create_model_from_path(folder, **kwargs)
+
+
+def forward(model):
+    import torch
+
+    with torch.no_grad():
+        out = model(input_ids=torch.tensor(TOKENS), use_cache=False)
+    return out.logits.float()
+
+
+def worker(folder: str, out_file: str, corrected: bool) -> None:
+    """One process of a spread load (under torchrun): every weight
+    gathered, the first process writing them and the forward's answer."""
+    import torch
+    import torch.distributed as dist
+    from safetensors.torch import save_file
+
+    sys.path.insert(0, str(TRAINER))
+    import spread
+
+    if corrected:
+        spread.install(folder)
+    with spread.OwnMemoryPeak() as peak:
+        model = load(folder, int(os.environ["WORLD_SIZE"]))
+    rank = dist.get_rank()
+    full = {}
+    for name, value in model.state_dict().items():
+        value = value.full_tensor() if hasattr(value, "full_tensor") else value
+        if rank == 0:
+            full[name] = value.detach().to("cpu").contiguous()
+    try:
+        logits = forward(model)
+        answer = None
+    except Exception as err:  # noqa: BLE001 - said, compared against the whole model's
+        logits, answer = None, f"{type(err).__name__}: {str(err)[:200]}"
+    if rank == 0:
+        if logits is not None:
+            full["__logits__"] = logits.contiguous()
+        save_file(full, out_file)
+        Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "forwardError": answer,
+                                                        "fsdpUnits": sum(1 for m in model.modules() if type(m).__name__.startswith("FSDP"))}))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def spread_load(folder: Path, work: Path, corrected: bool) -> dict:
+    out = work / f"spread-{'corrected' if corrected else 'plain'}.safetensors"
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(PROCESSES), "--master_addr", "127.0.0.1",
+           "--master_port", str(free_port()), str(Path(__file__).resolve()), "--worker", str(folder), str(out), "1" if corrected else "0"]
+    try:
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return {"failed": "no answer in 15 minutes"}
+    if run.returncode != 0 or not out.exists():
+        tail = [l for l in (run.stderr or run.stdout).splitlines() if l.strip()][-6:]
+        return {"failed": " | ".join(l.strip()[:300] for l in tail)}
+    return {"file": str(out), **json.loads(Path(str(out) + ".json").read_text())}
+
+
+def compare(whole: dict, spread_file: str) -> dict:
+    import torch
+    from safetensors.torch import load_file
+
+    got = load_file(spread_file)
+    logits = got.pop("__logits__", None)
+    differ = sorted(n for n in whole if n != "__logits__" and (n not in got or got[n].shape != whole[n].shape or not torch.equal(got[n], whole[n])))
+    extra = sorted(set(got) - set(whole))
+    out = {"weights": len(whole) - ("__logits__" in whole), "differ": differ[:12], "differCount": len(differ), "extra": extra[:6]}
+    if "__logits__" in whole and logits is not None:
+        out["sameAnswer"] = bool(torch.equal(logits, whole["__logits__"]))
+        out["answerMaxDiff"] = float((logits - whole["__logits__"]).abs().max())
+    return out
+
+
+def check(kind: str, work: Path) -> dict:
+    folder = work / kind
+    folder.mkdir()
+    result = {"model": kind, "made": make(kind, folder)}
+    model = load(str(folder))
+    whole = {n: v.detach().to("cpu").contiguous() for n, v in model.state_dict().items()}
+    try:
+        whole["__logits__"] = forward(model)
+        result["forward"] = "ran on CPU"
+    except Exception as err:  # noqa: BLE001
+        result["forward"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
+    del model
+    for corrected in (True, False):
+        s = spread_load(folder, work, corrected)
+        key = "corrected" if corrected else "transformersAlone"
+        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"]) if "file" in s else {})}
+    c = result["corrected"]
+    answer_ok = "__logits__" not in whole or c.get("sameAnswer") is True
+    result["ok"] = "failed" not in c and c.get("differCount") == 0 and not c.get("extra") and answer_ok
+    return result
+
+
+def main() -> int:
+    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
+        worker(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        return 0
+    import torch
+    import transformers
+
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for kind in ("glm5", "glm4"):
+            r = check(kind, Path(tmp))
+            print(json.dumps(r), flush=True)
+            results.append(r)
+    ok = all(r["ok"] for r in results)
+    print(json.dumps({"ok": ok, "torch": torch.__version__, "transformers": transformers.__version__, "processes": PROCESSES}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
