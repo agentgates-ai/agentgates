@@ -55,6 +55,13 @@ _BLOCK: tuple[int, int] | None = None
 _INSTALLED = False
 # How a block's scale is stored, as the safetensors header names it.
 SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
+# A piece of a weight joined from several on disk is read whole on every
+# GPU (its share is cut after they are joined): at most this many bytes a
+# piece, or the load stops in words (a hashed table of tens of GB would
+# not fit a GPU whole).
+JOINED_PIECE_MAX = 4 << 30
+ELEMENT_BYTES = {"F64": 8, "I64": 8, "U64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+                 "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "BOOL": 1}
 
 
 def config(processes: int, model_path=None) -> dict:
@@ -68,10 +75,47 @@ def config(processes: int, model_path=None) -> dict:
     your AI session 22, proof 1a). The others gather them, layer by layer."""
     out = {"fsdp_size": int(processes)}
     if model_path is not None and processes > 1:
+        plan = layer_plan(model_path)
+        if not plan:
+            raise SystemExit("this model's code names no list of layers to spread across the GPUs (each GPU would gather the whole model "
+                             "at its first step): it does not train spread; a machine whose GPU holds it trains it")
+        out["fsdp_plan"] = plan
         n = experts_of(model_path)
         if n and n % processes == 0 and experts_spread(model_path) and not adapter_takes_experts(model_path):
             out["ep_size"] = int(processes)
     return out
+
+
+def layer_plan(model_path) -> dict:
+    """The model's layers as transformers spreads them, one unit a layer:
+    each list of the layers its code names as never to be split
+    (_no_split_modules, as accelerate wrapped them before), by name with
+    the layer's number as *, e.g. {"model.layers.*": "free_full_weight"},
+    or {"transformer.h.*": ...} for a model whose layers are not called
+    layers (transformers' own plan names "layers.*" alone: such a model was
+    one unit, gathered whole on every GPU at its first step). Read from the
+    model built empty on no device."""
+    import torch
+    import transformers
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
+    arch = (getattr(cfg, "architectures", None) or [None])[0]
+    cls = getattr(transformers, arch, None) if arch else None
+    if cls is None:
+        return {}
+    with torch.device("meta"):
+        model = cls(cfg)
+    named: set[str] = set()
+    for module in model.modules():
+        if isinstance(module, transformers.PreTrainedModel):
+            named |= set(getattr(module, "_no_split_modules", None) or [])
+    plan = {}
+    for name, module in model.named_modules():
+        parts = name.split(".")
+        if type(module).__name__ in named and len(parts) > 1 and parts[-1].isdigit():
+            plan[".".join(parts[:-1] + ["*"])] = "free_full_weight"
+    return plan
 
 
 def adapter_takes_experts(model_path) -> bool:
@@ -152,6 +196,11 @@ def block_of(model_path) -> tuple[int, int] | None:
                       if isinstance(v, dict) and isinstance(v.get("quantization_config"), dict)), None)
     if not quant or str(quant.get("quant_method", "")).lower() != "fp8":
         return None
+    # A config that names no blocks has transformers' own, 128 by 128 (its
+    # FineGrainedFP8Config); one that names none at all (null) keeps one
+    # scale a weight.
+    if "weight_block_size" not in quant:
+        return (128, 128)
     block = quant.get("weight_block_size")
     if isinstance(block, (list, tuple)) and len(block) == 2 and all(isinstance(b, int) and b > 0 for b in block):
         return int(block[0]), int(block[1])
@@ -224,6 +273,20 @@ def _scale_rows(op, source, whole: tuple[int, ...], cuts, device, dtype):
     return scales if dtype is None else scales.to(dtype=dtype)
 
 
+def _expand(scales, rows: int, cols: int):
+    """Block scales repeated to one a value of a weight of `rows` by `cols`."""
+    import torch
+
+    kept = scales.dtype
+    one_byte = scales.element_size() == 1 and kept != torch.uint8
+    if one_byte:
+        scales = scales.view(torch.uint8)
+    nd = scales.dim()
+    scales = scales.repeat_interleave(_BLOCK[0], dim=nd - 2).narrow(nd - 2, 0, rows)
+    scales = scales.repeat_interleave(_BLOCK[1], dim=nd - 1).narrow(nd - 1, 0, cols)
+    return (scales.view(kept) if one_byte else scales).contiguous()
+
+
 def install(model_path) -> None:
     """The two corrections, for loading the model at `model_path` spread
     across GPUs (once a process; the block size is the model's own)."""
@@ -267,6 +330,10 @@ def install(model_path) -> None:
         # A piece of a weight joined from several, or a weight split into
         # several: read whole; set_param_for_module keeps this process's
         # share of what the pieces make.
+        size = math.prod(shape) * (source.element_size() if isinstance(source, torch.Tensor) else ELEMENT_BYTES.get(source.get_dtype(), 4))
+        if size > JOINED_PIECE_MAX:
+            raise RuntimeError(f"a piece of a weight joined from several on disk ({'x'.join(map(str, shape))}, {size / 2**30:.1f} GiB) "
+                               f"would be read whole on every GPU, more than {JOINED_PIECE_MAX >> 30} GiB: this model does not spread here")
         return source[...].to(device=device, dtype=dtype)
 
     def set_param_for_module(model, target_name, param_value, loading_info, hf_quantizer):
@@ -284,6 +351,20 @@ def install(model_path) -> None:
         # A GPU whose share of a weight is no rows at all.
         if quantized.numel() == 0:
             return torch.empty(quantized.shape, dtype=output_dtype or torch.bfloat16, device=quantized.device)
+        packed = quantized.dtype == torch.int8 or str(quantized.dtype).startswith("torch.float4")
+        if _BLOCK is not None and not packed and isinstance(scales, torch.Tensor) and scales.dim() >= 2 and quantized.dim() >= 2:
+            rows, cols = quantized.shape[-2:]
+            grid = tuple(scales.shape[-2:])
+            if grid != (rows, cols):
+                # Its blocks' scales: whole blocks as transformers opens them;
+                # a last block cut short (a weight whose rows or columns are
+                # not whole blocks) opened with each value's own block, which
+                # transformers would spread evenly over the rows instead.
+                if grid != (math.ceil(rows / _BLOCK[0]), math.ceil(cols / _BLOCK[1])):
+                    raise ValueError(f"a weight of {rows} by {cols} came with {grid[0]} by {grid[1]} scales, not one a block of "
+                                     f"{_BLOCK[0]} by {_BLOCK[1]}: opened with them its values would be wrong")
+                if rows % _BLOCK[0] or cols % _BLOCK[1]:
+                    scales = _expand(scales, rows, cols)
         return plain_open(self, quantized, scales, output_dtype)
 
     def resolve_parallel_plans(self, distributed_config):

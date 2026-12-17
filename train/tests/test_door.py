@@ -623,6 +623,13 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["job"]["parallel"]["parallel"], "shard")
+        # The reward goal writes its answers a word at a time, each gathering
+        # every layer from every GPU: refused spread, in words (session 22).
+        self.put_file("reward.jsonl", b'{"prompt":"a","outcomes":{"up":1,"down":-1}}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "reward", "base": "toy-1b", "data": ["reward.jsonl"]})
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["code"], "reward_spread")
+        self.assertIn("imitate or prefer", body["error"])
 
     def test_an_adapter_trains_at_4_bits_where_nothing_at_full_width_fits(self):
         # 27 billion parameters on one RTX 4090 (24 GB): at full width they

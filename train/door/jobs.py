@@ -333,6 +333,13 @@ class Jobs:
         if entry is not None and entry.get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
         parallel = self._parallel_for(base, entry, settings) if goal != "code" and entry is not None and self.gpus else None
+        if parallel and parallel.get("parallel") == "shard" and goal == "reward":
+            # Unmeasured, and far from the price of a step: each word the
+            # reward goal writes would gather every layer from every GPU (the
+            # second model's review of Train your AI session 22).
+            raise JobError(f"{base} is spread across this machine's GPUs, and the reward goal writes its answers a word at a time, each word gathering "
+                           "every layer of the model from every GPU: train it here with imitate or prefer, or with reward on a machine whose GPU holds it",
+                           code="reward_spread")
         if entry is not None:
             self._room_for(base, entry, settings)
         if parallel and parallel.get("bits") == 4 and parallel.get("tokens"):

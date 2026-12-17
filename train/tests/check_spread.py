@@ -289,10 +289,10 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def spread_load(folder: Path, work: Path, how: str) -> dict:
-    out = work / f"spread-{folder.name}-{how}.safetensors"
+def spread_load(folder: Path, work: Path, how: str, processes: int = PROCESSES) -> dict:
+    out = work / f"spread-{folder.name}-{how}-{processes}.safetensors"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
-    cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(PROCESSES), "--master_addr", "127.0.0.1",
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(processes), "--master_addr", "127.0.0.1",
            "--master_port", str(free_port()), str(Path(__file__).resolve()), "--worker", str(folder), str(out), how]
     try:
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
@@ -354,21 +354,27 @@ def check(kind: str, work: Path) -> dict:
     except Exception as err:  # noqa: BLE001
         result["adapter"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     del model
-    for how, key in (("corrected", "corrected"), ("trainer", "asTrained"), ("plain", "transformersAlone")):
-        s = spread_load(folder, work, how)
+    runs = [("corrected", "corrected", PROCESSES), ("trainer", "asTrained", PROCESSES), ("plain", "transformersAlone", PROCESSES)]
+    if kind == "glm5":
+        # Four processes: some take no rows of the smallest weights.
+        runs.append(("trainer", "asTrainedOnFour", 4))
+    for how, key, processes in runs:
+        s = spread_load(folder, work, how, processes)
         result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], exact=how != "trainer") if "file" in s else {})}
 
     def passed(c: dict) -> bool:
-        answer_ok = "__logits__" not in whole or c.get("sameAnswer") is True
-        step_ok = "__loss__" not in whole or c.get("sameStep") is True
-        return "failed" not in c and c.get("differCount") == 0 and not c.get("extra") and answer_ok and step_ok
+        # The whole model's answer and step are what a spread one is held
+        # to: a check in which they did not run compared nothing.
+        return ("failed" not in c and c.get("differCount") == 0 and not c.get("extra")
+                and "__logits__" in whole and c.get("sameAnswer") is True and "__loss__" in whole and c.get("sameStep") is True)
 
     # The trainer keeps glm5's experts whole (its adapter leaves them alone)
     # and gathers glm4's (its adapter trains them).
     want_whole = kind == "glm5"
     chose = bool((result["asTrained"].get("distributed") or {}).get("ep_size"))
     result["expertsWhole"] = chose
-    result["ok"] = passed(result["corrected"]) and passed(result["asTrained"]) and chose == want_whole
+    result["ok"] = (passed(result["corrected"]) and passed(result["asTrained"]) and chose == want_whole
+                    and (kind != "glm5" or passed(result["asTrainedOnFour"])))
     return result
 
 

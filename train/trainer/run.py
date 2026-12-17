@@ -433,7 +433,10 @@ def main(job_path: str) -> None:
         bf16=cuda,
         use_cpu=not cuda,
         gradient_checkpointing=bool(s.get("gradient_checkpointing", cuda)),
-        **({"gradient_checkpointing_kwargs": {"use_reentrant": False}} if shard else {}),
+        # A spread model reads its share of hundreds of GB before the first
+        # step: the processes wait for each other up to two hours, not
+        # accelerate's thirty minutes (transformers' own for this loading).
+        **({"gradient_checkpointing_kwargs": {"use_reentrant": False}, "ddp_timeout": 7200} if shard else {}),
         **({"per_device_eval_batch_size": 1} if budget and goal != "reward" else {}),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
