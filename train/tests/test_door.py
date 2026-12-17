@@ -1866,6 +1866,37 @@ class KeepTests(DoorCase):
         self.assertEqual((kept["state"], kept["code"]), ("failed", "not_owner"))
         self.assertFalse((self.root / "data" / "sealed" / theirs / _S.MANIFEST).exists())
 
+    def test_the_way_s_failures_are_tried_again_and_a_refusal_is_not(self):
+        from door import keep as K
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise K.KeepError("the store did not answer: timed out", "store_unreachable")
+            return "ok"
+
+        self.assertEqual(K.again(flaky, sleep=lambda s: None), "ok")
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+
+        def refused():
+            calls.append(1)
+            raise K.KeepError("no grant", "grant_required")
+
+        with self.assertRaises(K.KeepError):
+            K.again(refused, sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+
+        def down():
+            calls.append(1)
+            raise K.KeepError("the store answered 503", "store_busy")
+
+        with self.assertRaises(K.KeepError):
+            K.again(down, sleep=lambda s: None)
+        self.assertEqual(len(calls), K.TRIES)
+
     def test_the_model_served_is_never_replaced_deleted_or_opened_anew(self):
         model, m = sealed_model_on(self.root / "data", OWNER)
         self.door.serving.busy = lambda: model

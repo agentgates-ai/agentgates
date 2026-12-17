@@ -31,12 +31,35 @@ from . import seal as S
 USER_AGENT = "agentgates-train"
 BLOCK = 1 << 20
 TIMEOUT = 600.0
+# A call to the API or the store is tried this many times when the connection
+# fails or the far side answers 5xx: connections to the store drop now and
+# then (measured from one computer on 2026-12-16: a connect timeout on one
+# call of six), and a model not stored is lost when its machine ends.
+TRIES = 4
 
 
 class KeepError(Exception):
     def __init__(self, message: str, code: str = "store_failed"):
         super().__init__(message)
         self.code = code
+
+
+# Codes that say the connection or the far side failed, not the request.
+AGAIN = {"store_unreachable", "store_busy", "short_body"}
+
+
+def again(fn, *, tries: int = TRIES, wait: float = 2.0, sleep=None):
+    """fn(), tried again while it fails on the way (AGAIN), up to `tries`
+    times, waiting 2, 4, 8 seconds between."""
+    import time as _time
+    sleep = sleep or _time.sleep
+    for n in range(1, tries + 1):
+        try:
+            return fn()
+        except Exception as err:  # noqa: BLE001 - only the way's failures are tried again
+            if n >= tries or getattr(err, "code", None) not in AGAIN:
+                raise
+            sleep(wait * (2 ** (n - 1)))
 
 
 def _api(api: str, path: str, grant: str, body: dict, timeout: float = 120.0) -> dict:
@@ -58,7 +81,7 @@ def _api(api: str, path: str, grant: str, body: dict, timeout: float = 120.0) ->
             words, code = f"the store answered HTTP {e.code}", "store_failed"
         finally:
             e.close()
-        raise KeepError(words, code)
+        raise KeepError(words, "store_busy" if e.code >= 500 else code)
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise KeepError(f"the store did not answer: {e}", "store_unreachable")
 
@@ -109,7 +132,7 @@ def _put(url: str, path: Path, start: int, length: int, on_bytes=None, timeout: 
         r = conn.getresponse()
         answer = r.read(4096)
         if r.status >= 300:
-            raise KeepError(f"the store refused a file ({r.status}): {answer[:200].decode('utf-8', 'replace')}", "store_put_refused")
+            raise KeepError(f"the store refused a file ({r.status}): {answer[:200].decode('utf-8', 'replace')}", "store_busy" if r.status >= 500 else "store_put_refused")
         return (r.getheader("ETag") or "").strip()
     except (OSError, http.client.HTTPException) as e:
         raise KeepError(f"a file could not be sent to the store: {e}", "store_unreachable")
@@ -134,7 +157,7 @@ def store(api: str, grant: str, folder: Path, manifest: dict, *, job: str | None
     the manifest last. The model as the API keeps it."""
     model = manifest["model"]
     files = files_of(folder, manifest)
-    begun = _api(api, "/api/train/store", grant, {"model": model, "job": job, "base": base, "files": files})
+    begun = again(lambda: _api(api, "/api/train/store", grant, {"model": model, "job": job, "base": base, "files": files}))
     if isinstance(begun.get("stored"), dict):
         return begun["stored"]
     links = begun.get("links") or {}
@@ -156,18 +179,18 @@ def store(api: str, grant: str, folder: Path, manifest: dict, *, job: str | None
         if path.stat().st_size != f["bytes"]:
             raise KeepError(f"{f['name']} is not its manifest's size on this disk", "file_mismatch")
         if link.get("method") == "PUT":
-            _put(link["url"], path, 0, f["bytes"], moved)
+            again(lambda: _put(link["url"], path, 0, f["bytes"], moved))
         elif link.get("method") == "PARTS":
             done = []
             for p in link.get("parts") or []:
-                etag = _put(p["url"], path, p["from"], p["to"] - p["from"], moved)
+                etag = again(lambda: _put(p["url"], path, p["from"], p["to"] - p["from"], moved))
                 if not etag:
                     raise KeepError(f"the store gave no ETag for part {p['partNumber']} of {f['name']}", "store_failed")
                 done.append({"partNumber": p["partNumber"], "etag": etag})
             parts[f["name"]] = done
         else:
             raise KeepError(f"the store's link for {f['name']} is not one this machine knows", "store_failed")
-    ended = _api(api, "/api/train/store/done", grant, {"model": model, "parts": parts}, timeout=600.0)
+    ended = again(lambda: _api(api, "/api/train/store/done", grant, {"model": model, "parts": parts}, timeout=600.0))
     stored = ended.get("stored")
     if not isinstance(stored, dict):
         raise KeepError("the store did not say the model is kept", "store_failed")
@@ -179,22 +202,26 @@ def fetch(api: str, grant: str, model: str, put, *, opener=urllib.request.urlope
     `put(model, name, stream, length, sha256)` keeps each file (sealed.py's
     put: a manifest of another owner, or a file not its manifest's, is
     refused before it is kept)."""
-    links = _api(api, "/api/train/store/fetch", grant, {"model": model})
+    links = again(lambda: _api(api, "/api/train/store/fetch", grant, {"model": model}))
     files = links.get("files") or []
     if not files or files[0].get("name") != S.MANIFEST:
         raise KeepError("the store's answer does not start with the model's manifest", "store_failed")
     total = sum(int(f.get("bytes") or 0) for f in files)
     got = 0
     for f in files:
-        req = urllib.request.Request(f["url"], headers={"User-Agent": USER_AGENT})
-        try:
-            with opener(req, timeout=TIMEOUT) as r:
-                put(model, f["name"], r, int(f["bytes"]), f["sha256"])
-        except urllib.error.HTTPError as e:
-            e.close()
-            raise KeepError(f"the store did not give {f['name']} ({e.code})", "store_get_refused")
-        except (urllib.error.URLError, OSError) as e:
-            raise KeepError(f"{f['name']} could not be read from the store: {e}", "store_unreachable")
+
+        def one(f=f) -> None:
+            req = urllib.request.Request(f["url"], headers={"User-Agent": USER_AGENT})
+            try:
+                with opener(req, timeout=TIMEOUT) as r:
+                    put(model, f["name"], r, int(f["bytes"]), f["sha256"])
+            except urllib.error.HTTPError as e:
+                e.close()
+                raise KeepError(f"the store did not give {f['name']} ({e.code})", "store_busy" if e.code >= 500 else "store_get_refused")
+            except (urllib.error.URLError, OSError) as e:
+                raise KeepError(f"{f['name']} could not be read from the store: {e}", "store_unreachable")
+
+        again(one)
         got += int(f["bytes"])
         if progress:
             progress(got, total)
