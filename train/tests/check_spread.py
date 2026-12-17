@@ -366,6 +366,14 @@ def compare(whole: dict, spread_file: str, processes: int, exact: bool = True) -
 
 
 def check(kind: str, work: Path) -> dict:
+    import torch
+
+    # The whole model runs on one thread, as each spread process does
+    # (OMP_NUM_THREADS=1 in spread_load): in bfloat16 the backward's sums
+    # come out in another order on several threads, by the machine, and a
+    # runner once gave every spread way the same 1.3% gradient difference
+    # from a whole model worked out on all its threads (run 50160596248).
+    torch.set_num_threads(1)
     folder = work / kind
     folder.mkdir()
     result = {"model": kind, "made": make(kind, folder)}
