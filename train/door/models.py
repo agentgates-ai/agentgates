@@ -25,6 +25,7 @@ import shutil
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -183,7 +184,8 @@ def _download_wide(url: str, dest: Path, size: int, timeout: float = 120.0, piec
     the part file; the pieces done are kept beside it, so a fetch the
     machine's restart cut off goes on from them."""
     part = dest.with_name(dest.name + ".part")
-    marks = dest.with_name(dest.name + ".pieces.json")
+    # A hidden file: a repository's own files never are (door/hub.py kept).
+    marks = dest.with_name("." + dest.name + ".pieces.json")
     count = (size + piece - 1) // piece
     kept = read_json(marks, {}) or {}
     done = set(kept.get("done") or []) if kept.get("size") == size and kept.get("piece") == piece and part.exists() else set()
@@ -300,7 +302,11 @@ class Models:
         if ref is None:
             return None
         kept = read_json(self.dir_of(model_id) / ".entry.json", None)
-        return kept if isinstance(kept, dict) and kept.get("id") == model_id else None
+        if not isinstance(kept, dict) or kept.get("id") != model_id or (kept.get("repo"), kept.get("revision")) != ref:
+            return None
+        if not all(isinstance(f, dict) and hub.safe_name(str(f.get("name") or "")) for f in kept.get("files") or [None]):
+            return None
+        return kept
 
     def resolve(self, model_id: str) -> dict:
         """The entry of a listed model, or of any open model named
@@ -430,10 +436,15 @@ class Models:
                 raise ModelError(f"the disk has {free / 1e9:.1f} GB free and this model needs {need / 1e9:.1f} GB more")
             done = {"bytes": m["bytes"] - need}
 
+            root = folder.resolve()
+
             def one(f: dict) -> None:
                 dest = folder / f["name"]
+                # Never a file outside the model's folder, whatever its name.
+                if root not in dest.resolve().parents:
+                    raise ModelError(f"{str(f['name'])[:80]} is not a name inside the model's folder")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                url = self.catalog["weights_url"].format(repo=m["repo"], revision=m["revision"], name=f["name"])
+                url = self.catalog["weights_url"].format(repo=m["repo"], revision=m["revision"], name=urllib.parse.quote(f["name"], safe="/"))
                 for attempt in range(2):
                     # A broken stream is taken up again where it stopped,
                     # five times, before the fetch fails.

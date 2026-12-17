@@ -50,6 +50,10 @@ FULL_ROOM = 8.0
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2
+# Checkpoints kept at fewer bits that the trainer opens at full width (TRL
+# dequantizes them): any other quantized checkpoint needs a library the image
+# does not hold.
+OPENED_QUANT = ("fp8", "mxfp4")
 # A file this large or larger comes in several pieces at once.
 WIDE_FILE = 1 << 30
 # A GPU's memory in GB by the name the machine's shape gives it, for a
@@ -76,12 +80,27 @@ def parse_ref(ref) -> tuple[str, str] | None:
 
 
 def folder_name(repo: str, revision: str) -> str:
-    """The model's folder on the machine's disk: never two models in one."""
+    """The model's folder on the machine's disk: never two models in one (the
+    whole revision, so no two revisions share a folder)."""
     org, name = repo.split("/", 1)
-    return f"hf--{org}--{name}--{revision[:12]}"
+    return f"hf--{org}--{name}--{revision}"
+
+
+# A file name the machine fetches: letters, digits and a few marks, in
+# folders, none hidden. The door keeps its own records in hidden files beside
+# the model's (.entry.json, .state.json, .<file>.pieces.json), so a
+# repository can never write one; and nothing reaches outside the folder.
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_+=@,-][A-Za-z0-9._+=@,-]*$")
+
+
+def safe_name(name: str) -> bool:
+    parts = name.split("/")
+    return bool(name) and len(name) <= 300 and all(SAFE_NAME.match(p) and p not in (".", "..") for p in parts)
 
 
 def kept(name: str) -> bool:
+    if any(part.startswith(".") for part in name.split("/")):
+        return False
     low = name.lower()
     if any(p in low for p in DROP_PARTS):
         return False
@@ -122,6 +141,9 @@ def support_of(architecture: str | None, archs: dict | None = None) -> dict:
     served = archs["serves"].get(architecture or "")
     return {
         "trains": bool(architecture) and architecture in archs["trains"],
+        # Its layers are named for spreading it across GPUs (transformers'
+        # _no_split_modules): without them each GPU would gather it whole.
+        "spreads": bool(architecture) and architecture in archs.get("spreads", ()),
         "engine": served is not None,
         "engineAdapters": bool(served and served.get("adapters")),
     }
@@ -155,7 +177,11 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
     files, licenses = [], []
     for s in info.get("siblings") or []:
         name = s.get("rfilename") or ""
-        if not name or not kept(name) or name.startswith("/") or ".." in name.split("/"):
+        if not name or not kept(name):
+            continue
+        if not safe_name(name):
+            if name.endswith(".safetensors") or name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+                raise HubError(f"{repo} names a file the machine does not fetch ({name[:80]!r}: letters, digits and . _ - + = @ , only)", 400, "bad_file_name")
             continue
         lfs = s.get("lfs") or {}
         size = s.get("size") if s.get("size") is not None else lfs.get("size")
@@ -193,6 +219,8 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         text = get(f"{HUB}/{repo}/resolve/{revision}/{licenses[0]}", binary=True) or b""
         first = next((l.strip() for l in text.decode("utf-8", "replace").splitlines() if l.strip()), "")[:120]
     quant = (config.get("quantization_config") or {}).get("quant_method") if isinstance(config.get("quantization_config"), dict) else None
+    if quant and str(quant).lower() not in OPENED_QUANT:
+        raise HubError(f"{repo} keeps its weights as {quant}, a form this image's trainer does not open: the model at full or 8-bit precision trains", 400, "quantized_model")
     t = text_config(config)
     params = (info.get("safetensors") or {}).get("total")
     return {
@@ -205,6 +233,12 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "quantized": quant, "moe": is_moe(config), "listed": False, **support,
         "files": sorted(files, key=lambda f: f["name"]),
     }
+
+
+def entry_spreads(entry: dict) -> bool:
+    if "spreads" in entry:
+        return bool(entry["spreads"])
+    return support_of(entry.get("architecture")).get("spreads", False) if entry.get("architecture") else False
 
 
 def train_bytes(entry: dict) -> int:
@@ -239,7 +273,9 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora") -> dict | 
     room = FULL_ROOM if method == "full" else LORA_ROOM
     if w * room <= each:
         return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * room / 1e9, 1)}
-    if n < 2:
+    # Spread across GPUs: adapters alone (every weight spread was never run),
+    # on an architecture whose layers are named for it.
+    if n < 2 or method == "full" or not entry_spreads(entry):
         return None
     layers = entry.get("layers") or 0
     layer = w / layers if layers else w / 32

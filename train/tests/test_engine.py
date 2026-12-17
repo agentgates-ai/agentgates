@@ -465,14 +465,14 @@ class MixtureCase(EngineDoorCase):
 
 
 class MixtureTests(MixtureCase):
-    def test_an_adapter_on_a_mixture_of_experts_is_served_by_transformers(self):
+    def test_an_adapter_on_a_mixture_of_experts_is_served_by_the_engine(self):
+        # Proven on a GPU (Train your AI session 20, proof 3d): the engine
+        # applies the trainer's adapter on a mixture of experts.
         job = self.done_job()
-        status, body = self.post("/serve", {"model": job, "engine": "vllm"})
-        self.assertEqual((status, body["code"]), (409, "engine_refused"), body)
-        self.post("/serve", {"model": job})
+        status, body = self.post("/serve", {"model": job})
+        self.assertEqual(status, 202, body)
         s = self.wait_serving()
-        self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
-        self.assertIn("mixture-of-experts", s["engineWhy"])
+        self.assertEqual((s["state"], s["slots"], s.get("engineWhy")), ("ready", 16, None), s)
 
     def test_a_mixture_of_experts_base_is_served_by_the_engine(self):
         self.post("/serve", {"model": "toy-1b"})

@@ -527,10 +527,10 @@ class Serving:
                 return f"the engine (vLLM {hub.architectures().get('vllm')}) does not serve {entry.get('architecture')}"
             if target["method"] == "lora" and not support["engineAdapters"]:
                 return f"the engine serves {entry.get('architecture')}, but not with an adapter"
-        if target["method"] == "lora" and (entry or {}).get("moe"):
-            # Not proven: the engine's own part for an adapter on a
-            # mixture-of-experts model's experts, as the trainer makes it.
-            return "an adapter trained on a mixture-of-experts model is served by transformers until the engine is proven to apply it whole on a GPU"
+        # An adapter on a mixture of experts (attention, linear-attention and
+        # shared layers, as the trainer makes it) is the engine's too: proven
+        # on a GPU with Qwen3.6 35B-A3B, 17 of 18 trained answers (Train your
+        # AI session 20, proof 3d).
         return None
 
     def _plan(self, target: dict, asked: dict) -> tuple[list[tuple[str, list[str]]], str | None]:

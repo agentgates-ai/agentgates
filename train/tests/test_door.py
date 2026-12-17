@@ -498,7 +498,7 @@ class DoorTests(DoorCase):
         self.assertEqual(status, 201, body)
         job = self.wait_state(body["job"]["id"])
         self.assertEqual(job["state"], "done", job)
-        folder = self.root / "data" / "models" / "hf--acme--Tiny-Chat-8B--cccccccccccc"
+        folder = self.root / "data" / "models" / f"hf--acme--Tiny-Chat-8B--{rev}"
         self.assertEqual((folder / "model.safetensors").read_bytes(), weights)
         self.assertFalse((folder / "modeling_tiny.py").exists())
         listed = {m["id"]: m for m in self.call("GET", "/models")[1]["models"]}
@@ -514,6 +514,12 @@ class DoorTests(DoorCase):
         self.assertEqual((status, body["code"]), (400, "gated_model"))
         status, body = self.call("POST", f"/models/{ref}/fetch")
         self.assertEqual((status, body["model"], body["state"]), (202, ref, "ready"))
+        # An entry kept beside the files is trusted for its own repository and
+        # revision alone, and only with names inside its folder.
+        kept = json.loads((folder / ".entry.json").read_text())
+        kept["files"].append({"name": "../../door/evil.json", "size": 2, "blob": "0" * 40})
+        (folder / ".entry.json").write_text(json.dumps(kept))
+        self.assertIsNone(self.door.models.entry(ref))
 
     def test_a_body_must_match_the_hash_its_signed_query_names(self):
         body = json.dumps({"goal": "imitate"}).encode()
@@ -594,6 +600,7 @@ class DoorTests(DoorCase):
         # 268 GB, its driver silent on it), here for 400 billion parameters.
         catalog = json.loads((self.root / "models.json").read_text())
         catalog["models"][0]["params"] = 400_000_000_000
+        catalog["models"][0]["architecture"] = "Qwen3ForCausalLM"
         self.door.models.catalog = catalog
         self.door.jobs.gpus = [{"name": "NVIDIA B300"}]
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')

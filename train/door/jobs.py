@@ -350,9 +350,10 @@ class Jobs:
         n = len(self.gpus)
         copies = {"parallel": "one" if n == 1 else "replica", "gpus": n}
         shape = self._gpu_shape()
-        # Each GPU's memory as its driver says it, else as its kind is sold.
+        # Each GPU's memory as its kind is sold (the owner's computer decided
+        # the purchase on the same number), else as its driver says it.
         kind = shape.split("x", 1)[1] if shape else ""
-        sizes = [float(g.get("memoryGb") or hub.GPU_GB.get(kind) or 0) for g in self.gpus]
+        sizes = [float(hub.GPU_GB.get(kind) or g.get("memoryGb") or 0) for g in self.gpus]
         listed = self.models.listed(base) is not None
         if listed and shape and shape in ((entry.get("full_fits") if method == "full" else entry.get("fits")) or []):
             return copies

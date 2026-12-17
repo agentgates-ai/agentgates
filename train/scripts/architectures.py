@@ -145,6 +145,26 @@ class Lora:
         return found
 
 
+def spreading(tf: Path) -> set[str]:
+    """The classes of every modeling file that names its layers for spreading
+    the model across GPUs (a non-empty _no_split_modules on a class there,
+    which the model's own classes inherit)."""
+    out: set[str] = set()
+    for path in sorted((tf / "models").glob("*/modeling_*.py")):
+        tree = ast.parse(path.read_text("utf-8"))
+        classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+        named = False
+        for c in classes:
+            for node in c.body:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if any(isinstance(t, ast.Name) and t.id == "_no_split_modules" for t in targets) and isinstance(node.value, (ast.List, ast.Tuple)) and node.value.elts:
+                        named = True
+        if named:
+            out.update(c.name for c in classes)
+    return out
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("usage: architectures.py <transformers source folder> <vllm source folder>")
@@ -172,6 +192,7 @@ def main() -> None:
         "transformers": version(tf, "__init__.py"),
         "vllm": "0.35.0",
         "trains": sorted(trains),
+        "spreads": sorted(trains & spreading(tf)),
         "serves": {k: serves[k] for k in sorted(serves)},
     }
     json.dump(out, sys.stdout, indent=1)

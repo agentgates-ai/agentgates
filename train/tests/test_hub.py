@@ -49,6 +49,10 @@ def api_info(**over) -> dict:
             {"rfilename": "original/consolidated.00.pth", "size": 9, "lfs": {"sha256": "0" * 64, "size": 9}},
             {"rfilename": "modeling_tiny.py", "size": 3, "blobId": blob(b"x=1")},
             {"rfilename": "../escape.json", "size": 2, "blobId": blob(b"{}")},
+            # The door's own records are hidden files: a repository's are never fetched.
+            {"rfilename": ".entry.json", "size": 2, "blobId": blob(b"{}")},
+            {"rfilename": ".state.json", "size": 2, "blobId": blob(b"{}")},
+            {"rfilename": "notes/a file with spaces.json", "size": 2, "blobId": blob(b"{}")},
         ],
     }
     info.update(over)
@@ -72,7 +76,10 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.parse_ref(f"{REPO}@{REV}"), (REPO, REV))
         for bad in (REPO, f"{REPO}@main", f"{REPO}@{REV[:12]}", f"../x/y@{REV}", f"a/../b@{REV}", f"/abs@{REV}", f"a/b/c@{REV}", None, 7):
             self.assertIsNone(hub.parse_ref(bad), bad)
-        self.assertEqual(hub.folder_name(REPO, REV), "hf--acme--Tiny-Chat-8B--cccccccccccc")
+        self.assertEqual(hub.folder_name(REPO, REV), f"hf--acme--Tiny-Chat-8B--{REV}")
+        for bad in ("../x.safetensors", "a/../b.json", ".entry.json", "sub/.state.json", "a b.json", "café.json", "x\\y.json", ""):
+            self.assertFalse(hub.safe_name(bad) and hub.kept(bad), bad)
+        self.assertTrue(hub.safe_name("model-00001-of-00004.safetensors") and hub.safe_name("sub/tokenizer.json"))
 
     def test_its_entry_names_every_file_by_its_hash_and_its_license_as_read(self):
         e = hub.read_entry(REPO, REV, get=hub_get())
@@ -96,6 +103,11 @@ class HubTests(unittest.TestCase):
             (api_info(sha="d" * 40), None, "hub_mismatch", "revision"),
             (api_info(siblings=[s for s in api_info()["siblings"] if not s["rfilename"].endswith(".safetensors")]), None, "no_safetensors", "safetensors"),
             (None, {"architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k3"}, "needs_maker_code", "code from the model's own repository"),
+            # Kept at 4 bits in a form the trainer does not open (no bitsandbytes, AWQ or GPTQ in the image).
+            (None, {**CONFIG, "quantization_config": {"quant_method": "bitsandbytes"}}, "quantized_model", "does not open"),
+            (None, {**CONFIG, "quantization_config": {"quant_method": "awq"}}, "quantized_model", "does not open"),
+            # A weight file under a name the machine does not fetch.
+            (api_info(siblings=api_info()["siblings"] + [{"rfilename": "bad name.safetensors", "size": 4, "lfs": {"sha256": "0" * 64, "size": 4}}]), None, "bad_file_name", "does not fetch"),
         ]
         for info, config, code, words in cases:
             with self.assertRaises(hub.HubError) as ctx:
@@ -119,9 +131,9 @@ class HubTests(unittest.TestCase):
         self.assertFalse(a["serves"]["KimiK31ForConditionalGeneration"]["adapters"])
 
     def test_how_a_model_trains_on_a_machines_gpus(self):
-        def entry(billions: float, layers: int = 64, quantized=None, params=True) -> dict:
+        def entry(billions: float, layers: int = 64, quantized=None, params=True, spreads=True) -> dict:
             n = int(billions * 1e9)
-            return {"params": n if params else None, "weights_bytes": n * (1 if quantized else 2), "quantized": quantized, "layers": layers}
+            return {"params": n if params else None, "weights_bytes": n * (1 if quantized else 2), "quantized": quantized, "layers": layers, "spreads": spreads}
         self.assertEqual(hub.plan_for(entry(27), [96])["parallel"], "one")
         self.assertIsNone(hub.plan_for(entry(27), [24, 24]))
         self.assertEqual(hub.plan_for(entry(8), [24, 24])["parallel"], "replica")
@@ -136,6 +148,12 @@ class HubTests(unittest.TestCase):
         # Every weight trained needs about eight times the weights.
         self.assertEqual(hub.plan_for(entry(4), [80], "full")["parallel"], "one")
         self.assertIsNone(hub.plan_for(entry(8), [80], "full"))
+        # Spread across GPUs: adapters alone, and only an architecture named
+        # for it (every weight spread, or one with no layers named, never ran).
+        self.assertIsNone(hub.plan_for(entry(27), [80] * 8, "full"))
+        self.assertIsNone(hub.plan_for(entry(70, 80, spreads=False), [80] * 4))
+        self.assertEqual(hub.plan_for({"params": 14_768_307_200, "architecture": "Qwen3ForCausalLM", "layers": 40}, [22, 22])["parallel"], "shard")
+        self.assertIsNone(hub.plan_for({"params": 14_768_307_200, "architecture": "LlavaForConditionalGeneration", "layers": 40}, [22, 22]))
 
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):
@@ -188,7 +206,7 @@ class WideTests(unittest.TestCase):
         dest = self.dir / "model.safetensors"
         M._download_wide(self.url, dest, len(RangeHandler.body), piece=1 << 20, at_once=4)
         self.assertEqual(dest.read_bytes(), RangeHandler.body)
-        self.assertFalse(dest.with_name(dest.name + ".pieces.json").exists())
+        self.assertFalse(dest.with_name("." + dest.name + ".pieces.json").exists())
         self.assertEqual(len([r for r in RangeHandler.served if r != (0, 0)]), 11)
 
     def test_a_fetch_cut_off_goes_on_from_the_pieces_it_has(self):
@@ -196,7 +214,7 @@ class WideTests(unittest.TestCase):
         size, piece = len(RangeHandler.body), 1 << 20
         part = dest.with_name(dest.name + ".part")
         part.write_bytes(RangeHandler.body[: 3 * piece] + b"\0" * (size - 3 * piece))
-        dest.with_name(dest.name + ".pieces.json").write_text(json.dumps({"size": size, "piece": piece, "done": [0, 1, 2]}))
+        dest.with_name("." + dest.name + ".pieces.json").write_text(json.dumps({"size": size, "piece": piece, "done": [0, 1, 2]}))
         M._download_wide(self.url, dest, size, piece=piece, at_once=4)
         self.assertEqual(dest.read_bytes(), RangeHandler.body)
         asked = sorted(a // piece for a, _ in RangeHandler.served if (a, _) != (0, 0))

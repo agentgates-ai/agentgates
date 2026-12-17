@@ -27,8 +27,16 @@ def trainer(a: dict) -> int:
 
     names = set(dir(transformers))
     missing = sorted(set(a["trains"]) - names)
-    ok = not missing and transformers.__version__ == a["transformers"]
-    print(json.dumps({"ok": ok, "transformers": transformers.__version__, "file": a["transformers"], "trains": len(a["trains"]), "missing": missing[:20]}))
+    # Spreading: the sampled classes' own _no_split_modules agree with the file.
+    spreads = set(a.get("spreads", []))
+    differ = {}
+    for arch in SAMPLE + ["LlavaForConditionalGeneration", "Mistral3ForConditionalGeneration"]:
+        if arch in a["trains"]:
+            named = bool(getattr(getattr(transformers, arch), "_no_split_modules", None))
+            if named != (arch in spreads):
+                differ[arch] = {"transformers": named, "file": arch in spreads}
+    ok = not missing and not differ and transformers.__version__ == a["transformers"]
+    print(json.dumps({"ok": ok, "transformers": transformers.__version__, "file": a["transformers"], "trains": len(a["trains"]), "spreads": len(spreads), "missing": missing[:20], "spreadDiffer": differ}))
     return 0 if ok else 1
 
 
