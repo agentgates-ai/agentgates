@@ -165,6 +165,33 @@ def lora_rank(folder: Path) -> int:
     return max(ranks)
 
 
+# A key of an adapter's weights on a mixture's routed experts as one
+# fused weight (PEFT trains them for the Mixtral and Qwen2-MoE families,
+# GLM-4.5 Air among them): "...mlp.experts.lora_A...", no expert's number.
+FUSED_EXPERTS = re.compile(r"\.experts\.(?!\d)")
+
+
+def adapter_has_fused_experts(folder: Path) -> bool:
+    """Whether an adapter trained a mixture's routed experts as one fused
+    weight, read from its safetensors headers alone. vLLM serves such an
+    adapter only with its mixed format for mixtures' adapters (proof 1a of
+    Train your AI session 22, GLM-4.5 Air on 4 H200s: "LoRA adapter 1
+    contains fused 3D MoE weights ... Start the engine with
+    enable_mixed_moe_lora_format=True")."""
+    for f in sorted(folder.glob("adapter_model*.safetensors")):
+        try:
+            with f.open("rb") as h:
+                n = int.from_bytes(h.read(8), "little")
+                if not 0 < n < 1 << 28:
+                    continue
+                header = json.loads(h.read(n))
+        except (OSError, ValueError):
+            continue
+        if any(FUSED_EXPERTS.search(k) for k in header if k != "__metadata__"):
+            return True
+    return False
+
+
 def room_for(rank: int) -> int:
     for r in LORA_RANKS:
         if rank <= r:
@@ -244,8 +271,10 @@ class Served:
         self.thinking = bool(spec.get("thinking"))
         self.lora = None
         self.rank = None
+        self.fused_experts = False
         if self.method == "lora":
             self.rank = room_for(lora_rank(Path(spec["path"])))
+            self.fused_experts = adapter_has_fused_experts(Path(spec["path"]))
             self.lora = api["LoRARequest"](lora_name="owner", lora_int_id=1, lora_path=spec["path"])
         self.engine = None
 
@@ -281,6 +310,8 @@ class Served:
             want["language_model_only"] = True
         if self.lora is not None:
             want.update(enable_lora=True, max_lora_rank=self.rank, max_loras=1, max_cpu_loras=1)
+            if self.fused_experts:
+                want["enable_mixed_moe_lora_format"] = True
         known = {f.name for f in dataclasses.fields(AsyncEngineArgs)}
         for k in [k for k in want if k not in known]:
             if k in ("enable_log_requests", "language_model_only"):
@@ -570,7 +601,8 @@ def check() -> int:
 
     fields = {f.name for f in dataclasses.fields(api["AsyncEngineArgs"])}
     missing = [k for k in ("model", "tokenizer", "max_model_len", "gpu_memory_utilization", "tensor_parallel_size", "max_num_seqs", "enable_lora",
-                           "max_lora_rank", "max_loras", "max_cpu_loras", "load_format", "enforce_eager", "language_model_only") if k not in fields]
+                           "max_lora_rank", "max_loras", "max_cpu_loras", "load_format", "enforce_eager", "language_model_only",
+                           "enable_mixed_moe_lora_format") if k not in fields]
     if missing:
         print(json.dumps({"ok": False, "missing": missing}))
         return 1

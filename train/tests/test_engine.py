@@ -125,6 +125,7 @@ class AsyncEngineArgs:
     max_loras: int = 1
     max_cpu_loras: int = 1
     quantization: str = ""
+    enable_mixed_moe_lora_format: bool = False
 
 
 class Out:
@@ -325,6 +326,21 @@ class ServedTests(unittest.TestCase):
         with self.assertRaises(E.NotServed) as caught:
             asyncio.run(s.check_adapter())
         self.assertIn("did not apply the adapter", str(caught.exception))
+
+    def test_an_adapter_with_fused_experts_is_read_in_the_mixed_format(self):
+        # PEFT trains GLM-4.5 Air's routed experts as one fused weight; vLLM
+        # reads such an adapter only in its mixed format (proof 1a of Train
+        # your AI session 22). One without them is served as before.
+        def adapter(keys) -> str:
+            folder = Path(tempfile.mkdtemp())
+            (folder / "adapter_config.json").write_text(json.dumps({"r": 16}))
+            header = json.dumps({k: {"dtype": "F32", "shape": [1, 1], "data_offsets": [0, 4]} for k in keys}).encode()
+            (folder / "adapter_model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"\0" * 4)
+            return str(folder)
+        fused = adapter(["base_model.model.model.layers.1.mlp.experts.lora_A.weight", "base_model.model.model.layers.1.self_attn.q_proj.lora_A.weight"])
+        plain = adapter(["base_model.model.model.layers.1.self_attn.q_proj.lora_A.weight", "base_model.model.model.layers.1.mlp.experts.3.up_proj.lora_A.weight"])
+        self.assertTrue(self.served(method="lora", path=fused).engine.args.enable_mixed_moe_lora_format)
+        self.assertFalse(self.served(method="lora", path=plain).engine.args.enable_mixed_moe_lora_format)
 
     def test_a_rank_beyond_the_engines_room_is_said(self):
         folder = Path(tempfile.mkdtemp())
