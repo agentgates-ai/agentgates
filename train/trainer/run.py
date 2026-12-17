@@ -308,8 +308,14 @@ def main(job_path: str) -> None:
     # its activations worked out again on the way back as on one GPU.
     shard = job.get("parallel") == "shard"
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
+    spread_config = None
     if shard:
-        spread.install(start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"])
+        read_from = start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"]
+        spread.install(read_from)
+        spread_config = spread.config(processes, read_from)
+        if spread_config.get("ep_size"):
+            experts = spread.experts_of(read_from)
+            say(f"its {experts} experts a layer kept whole, {experts // processes} on each GPU, the tokens sent to them")
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{', its weights read at 4 bits' if bits == 4 else ''}, "
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
@@ -438,7 +444,7 @@ def main(job_path: str) -> None:
         # own GPU; a spread model is spread as it loads, each process
         # reading its own share.
         model_init_kwargs={"dtype": dtype, "use_kernels": False, **({"device_map": None} if processes > 1 else {}),
-                           **({"distributed_config": spread.config(processes)} if shard else {})},
+                           **({"distributed_config": spread_config} if shard else {})},
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 

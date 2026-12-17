@@ -57,10 +57,52 @@ _INSTALLED = False
 SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
 
 
-def config(processes: int) -> dict:
+def config(processes: int, model_path=None) -> dict:
     """For model_init_kwargs: spread the model across `processes` GPUs as it
-    loads (a plain dict, so the trainer's settings stay JSON)."""
-    return {"fsdp_size": int(processes)}
+    loads (a plain dict, so the trainer's settings stay JSON). A mixture of
+    experts whose own code can keep each expert whole on one GPU, with as
+    many experts on each, keeps them so (expert parallelism): each GPU holds
+    its experts and the tokens are sent to them, so no step gathers a
+    layer's experts on every GPU (GLM-4.5 Air on four 80 GB GPUs ran out of
+    memory gathering them, Train your AI session 22, proof 1a)."""
+    out = {"fsdp_size": int(processes)}
+    if model_path is not None and processes > 1:
+        n = experts_of(model_path)
+        if n and n % processes == 0 and experts_spread(model_path):
+            out["ep_size"] = int(processes)
+    return out
+
+
+def experts_of(model_path) -> int:
+    """How many routed experts each layer of the model has (its
+    config.json), 0 for a dense model."""
+    try:
+        cfg = json.loads(Path(model_path, "config.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return 0
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    for key in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts"):
+        value = text.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+            return value
+    return 0
+
+
+def experts_spread(model_path) -> bool:
+    """Whether the model's own code (transformers, no code of the model's
+    repository) keeps each expert whole on one GPU when spread: its
+    config's expert-parallel plan dispatches the tokens to the experts."""
+    from transformers import AutoConfig
+
+    try:
+        cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
+    except Exception:  # noqa: BLE001 - a config transformers does not read spreads without it
+        return False
+    for c in (cfg, *(getattr(cfg, name, None) for name in ("text_config", "language_config", "llm_config"))):
+        plan = getattr(type(c), "base_model_ep_plan", None) if c is not None else None
+        if isinstance(plan, dict) and "ep_dispatch_experts" in plan.values():
+            return True
+    return False
 
 
 def block_of(model_path) -> tuple[int, int] | None:

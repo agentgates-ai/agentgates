@@ -14,14 +14,19 @@ Two small models with random weights, made here:
 - glm4: GLM-4.5 Air's architecture (Glm4Moe), at 16 bits.
 
 Each loads the trainer's way (TRL's create_model_from_path), whole in one
-process, then spread across two (torchrun on CPU), with the corrections and
-without them; every weight is gathered and compared, then the base weights
+process, then spread across two (torchrun on CPU): with the corrections,
+with them and each expert kept whole on one process (expert parallelism, as
+the trainer spreads a mixture of experts whose code allows it), and without
+the corrections; every weight is gathered and compared, then the base weights
 are frozen as an adapter's training freezes them, one forward pass over the
 same tokens is compared, and an adapter attached the trainer's way (the
 same random start everywhere) is trained one step's worth: its loss and
 every gradient of the adapter are compared. It passes when, with the
-corrections, every weight, answer, loss and gradient is the same. What
-transformers' own cut does without them is said, not judged.
+corrections, every weight, answer, loss and gradient is the same, and with
+the experts kept whole every weight is the same and the answer, loss and
+gradients agree to bfloat16's rounding (the experts' sums run in another
+order). What transformers' own cut does without the corrections is said,
+not judged.
 """
 
 from __future__ import annotations
@@ -184,15 +189,15 @@ def make(kind: str, folder: Path) -> dict:
     return made
 
 
-def load(folder: str, spread_across: int = 0):
+def load(folder: str, distributed: dict | None = None):
     """The trainer's own loading (TRL's create_model_from_path), whole or
     spread across processes."""
     import torch
     from trl.trainer.utils import create_model_from_path
 
     kwargs = {"dtype": torch.bfloat16, "use_kernels": False, "device_map": None}
-    if spread_across:
-        kwargs["distributed_config"] = {"fsdp_size": spread_across}
+    if distributed:
+        kwargs["distributed_config"] = distributed
     return create_model_from_path(folder, **kwargs)
 
 
@@ -226,20 +231,28 @@ def adapter_step(model) -> dict:
     return {"__loss__": out.loss.detach().float().reshape(1), **grads}, trained
 
 
-def worker(folder: str, out_file: str, corrected: bool) -> None:
+def worker(folder: str, out_file: str, how: str) -> None:
     """One process of a spread load (under torchrun): every weight
-    gathered, the first process writing them and the forward's answer."""
-    import torch
+    gathered, the first process writing them and the forward's answer.
+    `how`: plain (transformers alone), corrected, experts (corrected, each
+    expert whole on one process, as the trainer spreads a mixture of
+    experts)."""
     import torch.distributed as dist
     from safetensors.torch import save_file
 
     sys.path.insert(0, str(TRAINER))
     import spread
 
-    if corrected:
+    world = int(os.environ["WORLD_SIZE"])
+    distributed = {"fsdp_size": world}
+    if how != "plain":
         spread.install(folder)
+    if how == "experts":
+        distributed = spread.config(world, folder)
+        if not distributed.get("ep_size"):
+            raise SystemExit(f"the trainer would not keep this model's experts whole: {distributed}")
     with spread.OwnMemoryPeak() as peak:
-        model = load(folder, int(os.environ["WORLD_SIZE"]))
+        model = load(folder, distributed)
     rank = dist.get_rank()
     full = {}
     for name, value in model.state_dict().items():
@@ -267,7 +280,7 @@ def worker(folder: str, out_file: str, corrected: bool) -> None:
         said["adapterTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith(("File", "return", "result", "out", "hidden", "x ", "y "))][-14:]
     if rank == 0:
         save_file(full, out_file)
-        Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "fsdpUnits": units, **said}))
+        Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "fsdpUnits": units, "distributed": distributed, **said}))
     dist.barrier()
     dist.destroy_process_group()
 
@@ -278,11 +291,11 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def spread_load(folder: Path, work: Path, corrected: bool) -> dict:
-    out = work / f"spread-{'corrected' if corrected else 'plain'}.safetensors"
+def spread_load(folder: Path, work: Path, how: str) -> dict:
+    out = work / f"spread-{folder.name}-{how}.safetensors"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(PROCESSES), "--master_addr", "127.0.0.1",
-           "--master_port", str(free_port()), str(Path(__file__).resolve()), "--worker", str(folder), str(out), "1" if corrected else "0"]
+           "--master_port", str(free_port()), str(Path(__file__).resolve()), "--worker", str(folder), str(out), how]
     try:
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
@@ -294,7 +307,11 @@ def spread_load(folder: Path, work: Path, corrected: bool) -> dict:
     return {"file": str(out), **json.loads(Path(str(out) + ".json").read_text())}
 
 
-def compare(whole: dict, spread_file: str) -> dict:
+def compare(whole: dict, spread_file: str, exact: bool = True) -> dict:
+    """Every weight byte for byte; the answer, loss and gradients exactly,
+    or (`exact` False: the experts' sums run in another order) to
+    bfloat16's rounding: the loss within 1%, the answer within 2% of its
+    largest value, each gradient within 10% of its largest value."""
     import torch
     from safetensors.torch import load_file
 
@@ -304,8 +321,9 @@ def compare(whole: dict, spread_file: str) -> dict:
     extra = sorted(n for n in set(got) - set(whole) if not special(n))
     out = {"weights": sum(1 for n in whole if not special(n)), "differ": differ[:12], "differCount": len(differ), "extra": extra[:6]}
     if "__logits__" in whole and "__logits__" in got:
-        out["sameAnswer"] = bool(torch.equal(got["__logits__"], whole["__logits__"]))
-        out["answerMaxDiff"] = float((got["__logits__"] - whole["__logits__"]).abs().max())
+        diff = float((got["__logits__"] - whole["__logits__"]).abs().max())
+        out["answerMaxDiff"] = diff
+        out["sameAnswer"] = bool(torch.equal(got["__logits__"], whole["__logits__"])) if exact else diff <= 0.02 * float(whole["__logits__"].abs().max())
     if "__loss__" in whole and "__loss__" in got:
         out["loss"] = [round(float(whole["__loss__"][0]), 6), round(float(got["__loss__"][0]), 6)]
         grads = [n for n in whole if n.startswith("__grad__.")]
@@ -314,8 +332,9 @@ def compare(whole: dict, spread_file: str) -> dict:
         out["adapterGradients"] = len(grads)
         out["gradientsMissing"] = len(missing)
         out["gradientWorstRelativeDiff"] = worst
-        out["sameStep"] = (not missing and worst is not None and worst <= 1e-2
-                           and abs(float(got["__loss__"][0]) - float(whole["__loss__"][0])) <= 1e-3 * max(1.0, abs(float(whole["__loss__"][0]))))
+        grad_room, loss_room = (1e-2, 1e-3) if exact else (0.1, 1e-2)
+        out["sameStep"] = (not missing and worst is not None and worst <= grad_room
+                           and abs(float(got["__loss__"][0]) - float(whole["__loss__"][0])) <= loss_room * max(1.0, abs(float(whole["__loss__"][0]))))
     return out
 
 
@@ -337,20 +356,22 @@ def check(kind: str, work: Path) -> dict:
     except Exception as err:  # noqa: BLE001
         result["adapter"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     del model
-    for corrected in (True, False):
-        s = spread_load(folder, work, corrected)
-        key = "corrected" if corrected else "transformersAlone"
-        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"]) if "file" in s else {})}
-    c = result["corrected"]
-    answer_ok = "__logits__" not in whole or c.get("sameAnswer") is True
-    step_ok = "__loss__" not in whole or c.get("sameStep") is True
-    result["ok"] = "failed" not in c and c.get("differCount") == 0 and not c.get("extra") and answer_ok and step_ok
+    for how, key in (("corrected", "corrected"), ("experts", "expertsWhole"), ("plain", "transformersAlone")):
+        s = spread_load(folder, work, how)
+        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], exact=how != "experts") if "file" in s else {})}
+
+    def passed(c: dict) -> bool:
+        answer_ok = "__logits__" not in whole or c.get("sameAnswer") is True
+        step_ok = "__loss__" not in whole or c.get("sameStep") is True
+        return "failed" not in c and c.get("differCount") == 0 and not c.get("extra") and answer_ok and step_ok
+
+    result["ok"] = passed(result["corrected"]) and passed(result["expertsWhole"])
     return result
 
 
 def main() -> int:
     if len(sys.argv) == 5 and sys.argv[1] == "--worker":
-        worker(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        worker(sys.argv[2], sys.argv[3], sys.argv[4])
         return 0
     import torch
     import transformers
