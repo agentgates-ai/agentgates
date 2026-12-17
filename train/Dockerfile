@@ -44,8 +44,8 @@ RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/trai
 # venv bootstrap) and filled by this base's own pip: exact files by sha256
 # and address (engine.lock, written by the workflow's lock job inside this
 # base). Triton
-# and CUDA's compiler build some of its GPU kernels on the machine, and want
-# a C compiler.
+# builds some of its GPU kernels on the machine, and wants a C compiler; the
+# image holds no CUDA compiler, so vLLM serves with its own compiled kernels.
 COPY engine.lock /opt/train/engine.lock
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv --without-pip /opt/engine \

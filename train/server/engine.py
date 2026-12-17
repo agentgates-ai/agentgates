@@ -106,7 +106,9 @@ class NotServed(Exception):
 def engine_env(cache: Path) -> None:
     """vLLM's settings, before it is imported: offline, nothing reported to
     anyone, its caches on the machine's disk (compiled kernels, never weights
-    or chats), its own sampler (no code compiled at the first chat)."""
+    or chats), its own sampler. The image holds no CUDA compiler, so vLLM
+    turns FlashInfer off and uses its own compiled kernels (and Triton's, which
+    the image's C compiler builds)."""
     cache.mkdir(parents=True, exist_ok=True)
     env = {
         "VLLM_NO_USAGE_STATS": "1",
@@ -125,18 +127,6 @@ def engine_env(cache: Path) -> None:
     }
     for k, v in env.items():
         os.environ[k] = v
-    # The CUDA compiler this Python holds (cuda-toolkit's nvcc, for kernels
-    # vLLM's helpers build on the machine), where none is named.
-    if not os.environ.get("CUDA_HOME"):
-        import site
-
-        for root in site.getsitepackages():
-            for sub in ("nvidia/cu13", "nvidia/cuda_nvcc"):
-                home = Path(root) / sub
-                if (home / "bin" / "nvcc").is_file():
-                    os.environ["CUDA_HOME"] = str(home)
-                    os.environ["PATH"] = f"{home / 'bin'}:{os.environ.get('PATH', '')}"
-                    return
 
 
 def load_api():
@@ -570,8 +560,13 @@ def check() -> int:
     if missing:
         print(json.dumps({"ok": False, "missing": missing}))
         return 1
+    wait = [{"type": "function", "function": {"name": "wait", "parameters": {"type": "object", "properties": {}}}}]
+    read = T.read_answer('<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>', wait, False)
+    if [c["function"]["name"] for c in read["tool_calls"]] != ["wait"]:
+        print(json.dumps({"ok": False, "reader": read}))
+        return 1
     print(json.dumps({"ok": True, "vllm": api["vllm"].__version__, "torch": torch.__version__, "cuda": torch.version.cuda,
-                      "transformers": transformers.__version__, "reader": T.read_answer("<tool_call>\n{\"name\": \"wait\", \"arguments\": {}}\n</tool_call>", [], False)["tool_calls"][0]["function"]["name"]}))
+                      "transformers": transformers.__version__, "reader": "a tool call reads back"}))
     return 0
 
 

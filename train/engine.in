@@ -4,6 +4,7 @@
 # it). The trainer keeps PyTorch 2.15.0, on which training was proven on a
 # GPU; no release of vLLM or SGLang builds on 2.15.0 yet (2026-12-16).
 vllm==0.35.0
-# CUDA's compiler, for the kernels vLLM's helpers build on the machine, at
-# the version PyTorch's own CUDA packages name.
-cuda-toolkit[nvcc]
+# No CUDA compiler: CUDA's compiler package holds nvcc alone, without what it
+# needs to compile, so FlashInfer would try and fail on the machine. Without
+# one, vLLM turns FlashInfer off and serves with its own compiled kernels
+# (the image's build, 2026-12-17: "FlashInfer kernels are disabled").
