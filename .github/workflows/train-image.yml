@@ -95,7 +95,7 @@ jobs:
       - run: cd train && python3 tests/check_spread.py
       # An adapter saved the trainer's way, loaded the serving process's way,
       # answers as trained.
-      - run: cd train && python3 tests/check_adapter_reload.py || true
+      - run: cd train && python3 tests/check_adapter_reload.py
 
   lock:
     name: Write requirements.lock
