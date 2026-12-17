@@ -5,8 +5,9 @@ PeftModel.from_pretrained on the base) answers as it did when trained.
     python3 tests/check_adapter_reload.py
 
 The small GLM-4.5 Air of tests/check_spread.py (Glm4Moe: PEFT adapts its
-routed experts as one fused weight beside every linear layer) and the small
-GLM-5 Next (whose experts the adapter leaves alone). For each: the adapter
+routed experts as one fused weight beside every linear layer, its router
+left alone: trainer/adapter.py) and the small GLM-5 Next (whose experts the
+adapter leaves alone). For each: the adapter
 attached as the trainer attaches it, from a random start that changes the
 answer, saved with save_pretrained; the base loaded again and the adapter
 loaded onto it, every key of it checked (strict); the answers to the same
@@ -50,6 +51,7 @@ def reload(kind: str, work: Path) -> dict:
     with safe_open(str(saved / "adapter_model.safetensors"), "pt") as h:
         keys = list(h.keys())
     out = {"model": kind, "adapterKeys": len(keys), "fusedExpertKeys": sum(1 for k in keys if ".experts." in k and not any(p.isdigit() for p in k.split(".experts.")[1].split(".")[:1])),
+           "routerKeys": sum(1 for k in keys if ".mlp.gate." in k),
            "targetParameters": sorted(json.loads((saved / "adapter_config.json").read_text()).get("target_parameters") or [])[:6]}
     fresh = C.load(str(folder))
     fresh.requires_grad_(False)
@@ -91,13 +93,15 @@ def main() -> int:
 
 def passed(r: dict) -> bool:
     """Reloaded as trained, and it says something: the adapter changes the
-    answer, every key of it placed, PEFT silent on keys, and the experts
-    adapted as one fused weight exactly where PEFT adapts them (GLM-4.5 Air,
-    not GLM-5 Next). The second model's review of session 22: on
-    sameAsTrained alone, an adapter that changed nothing would pass."""
+    answer, every key of it placed, PEFT silent on keys, the experts adapted
+    as one fused weight exactly where PEFT adapts them (GLM-4.5 Air, not
+    GLM-5 Next), and the router left alone (session 23: PEFT trained GLM-4.5
+    Air's though the trainer's note said otherwise). The second model's
+    review of session 22: on sameAsTrained alone, an adapter that changed
+    nothing would pass."""
     fused = r.get("fusedExpertKeys", 0)
     return (r.get("sameAsTrained") is True and r.get("trainedVsBase", 0.0) > 0.0 and r.get("strictLoad") == "every key placed"
-            and not r.get("peftSaid") and (fused > 0 if r.get("model") == "glm4" else fused == 0))
+            and not r.get("peftSaid") and (fused > 0 if r.get("model") == "glm4" else fused == 0) and r.get("routerKeys", 1) == 0)
 
 
 if __name__ == "__main__":

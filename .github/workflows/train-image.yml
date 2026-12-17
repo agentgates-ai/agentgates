@@ -11,8 +11,12 @@
 # template writing a tool call the door reads back as the same call; and each
 # architecture's trained model sealed to its owner's key, opened on a second
 # machine with the owner's grant, trained on and served from there, while a
-# third machine without the grant opens nothing; all on CPU. A GPU run is not
-# part of the build.
+# third machine without the grant opens nothing; all on CPU. Beside the
+# build, on CPU with the trainer's libraries: a model spread across processes
+# as it loads holds what it holds whole, an adapter reloaded the serving
+# process's way answers as trained, and every row of every shape is read as
+# the served prompt by each family's chat template (tests/check_rows_served.py).
+# A GPU run is not part of the build.
 #
 # What the image installs on its base is train/requirements.lock: exact files
 # by sha256, written by this workflow's lock job inside the base image (run
@@ -97,6 +101,23 @@ jobs:
       # answers as trained.
       - run: cd train && python3 tests/check_adapter_reload.py
 
+  rows:
+    name: Every row trained as it is served, on CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # The trainer's PyTorch (its base image's) built for CPU, and its
+      # Hugging Face libraries at the versions requirements.lock holds.
+      - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub)==' train/requirements.lock | cut -d' ' -f1)
+      # Each family's template and tokenizer: every row's example reads the
+      # served prompt's tokens and learns its answer alone; TRL takes them.
+      - run: cd train && python3 tests/check_rows_served.py
+
   lock:
     name: Write requirements.lock
     if: github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine)
@@ -134,7 +155,7 @@ jobs:
 
   image:
     name: Build, check, publish
-    needs: [door, seal, spread]
+    needs: [door, seal, spread, rows]
     if: "!(github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine))"
     runs-on: ubuntu-latest
     timeout-minutes: 120

@@ -14,15 +14,23 @@ imitate  learn to answer like the examples
          Each answer of the assistant is one example: the model reads the chat
          before it and the tools, written by its own chat template as when it
          is served, and learns to write that answer, its calls in the form its
-         template writes them.
+         template writes them. Every row but "text" is a chat the same way: a
+         "prompt" and a "completion" are the user's turn and the answer; the
+         loss is on the answers alone. A "text" row trains as plain text.
 prefer   learn which of two answers is better
          {"prompt": "...", "chosen": "...", "rejected": "..."}
+         The prompt is the user's turn and each answer the assistant's,
+         written by the model's own chat template as when it is served.
 reward   learn by trying: the model answers, and each answer is scored by
          what that choice made
          {"prompt": "...", "outcomes": {"long": 1.8, "short": -2.1, "flat": 0}}
-         The model ends its answer with a line "ANSWER: <label>"; the label's
-         number is its score. An answer with no label it knows scores the
-         lowest outcome minus one.
+         The prompt is the user's turn, written by the model's own chat
+         template as when it is served. The model ends its answer with a line
+         "ANSWER: <label>"; the label's number is its score. An answer with no
+         label it knows scores the lowest outcome minus one.
+
+Thinking is off in every chat written for training, as the serving process
+writes a chat unless it is asked to think.
 """
 
 from __future__ import annotations
@@ -47,9 +55,9 @@ class RowError(ValueError):
     pass
 
 
-# Chats with tools are written by the model's chat template; a row of plain
-# text has no chat to write.
-MIXED = 'chats with tools train beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a job of its own'
+# Chats with tools train one example at a time, none cut short (the job's
+# defaults for them): other rows go in a job of their own.
+MIXED ='chats with tools train beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a job of its own'
 
 
 def _chars(value) -> int:
@@ -150,8 +158,73 @@ def tool_chat_problem(row) -> str | None:
     return None if answers else "a chat needs at least one answer of the assistant (words or a call)"
 
 
-def tool_examples(rows, render) -> list[dict]:
-    """Every answer of the assistant in every chat as one example:
+def _answer(before: list, after: list, tools, render, n: int) -> dict:
+    """What the model reads before an answer and what it writes, both by its
+    own chat template: {"prompt": the chat `before` exactly as the serving
+    process writes it (the answer begun, thinking off), "completion": what
+    the template writes for the answer's messages `after` past that point}.
+    RowError when a template does not write an answer where its own prompt
+    ends."""
+    base = render(before, tools, False)
+    prompt = render(before, tools, True)
+    full = render(before + after, tools, False)
+    if not prompt.startswith(base) or not full.startswith(base):
+        raise RowError(f"row {n}: this model's chat template does not write the same chat the same way twice, so an answer cannot be told from what it read")
+    begun, tail = prompt[len(base):], full[len(base):]
+    if tail.startswith(begun):
+        answer = tail[len(begun):]
+    else:
+        # The prompt ends with more than an answer's header (the empty
+        # thinking a template writes when thinking is off): the model
+        # answers after it, as when it is served.
+        marked = render(before + [{"role": "assistant", "content": _MARK}], tools, False)
+        at = marked.find(_MARK, len(base))
+        header = marked[len(base):at] if at >= 0 else None
+        if not header or not begun.startswith(header) or not tail.startswith(header):
+            raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
+        answer = tail[len(header):]
+    return {"prompt": prompt, "completion": answer.rstrip()}
+
+
+def _turns(value, role: str) -> list[dict]:
+    """Text as one message of `role`; a list of messages as it is."""
+    return [{"role": role, "content": value}] if isinstance(value, str) else [dict(m) for m in value]
+
+
+def _is_answer(m) -> bool:
+    return isinstance(m, dict) and m.get("role") == "assistant" and bool(m.get("tool_calls") or (m.get("content") or "").strip())
+
+
+def chat_of(row: dict) -> dict | None:
+    """An imitate row as the chat it trains as: the serving process writes
+    every chat with the model's own template, so every row but plain text is
+    one (Train your AI session 23: rows of a prompt and a completion as text
+    trained as plain text gave the trained answer with its first words on 1
+    of 18 chats, as chats on 18 of 18). {"messages", "tools", "answers_from":
+    the first message whose answers are learned}. A "messages" row: its
+    messages and tools, every answer after what it read. A "prompt" and a
+    "completion": the user's turn and the assistant's answer (a list of
+    messages as it is), the completion's answers alone learned. None for a
+    "text" row: it trains as plain text."""
+    if "messages" in row:
+        return {"messages": row["messages"], "tools": row.get("tools") or None, "answers_from": 1}
+    if "prompt" in row or "completion" in row:
+        before = _turns(row["prompt"], "user")
+        return {"messages": before + _turns(row["completion"], "assistant"), "tools": None, "answers_from": len(before)}
+    return None
+
+
+ANSWER_AFTER_READING = "a chat needs an answer of the assistant (its words) after what it read (a system or user message)"
+
+
+def _answers_after_reading(chat) -> bool:
+    """A chat holds an answer to learn: an assistant's words after what it
+    read (an answer with nothing before it has no prompt it is served)."""
+    return bool(chat) and any(_is_answer(m) for m in chat["messages"][max(1, chat["answers_from"]):])
+
+
+def chat_examples(rows, render) -> list[dict]:
+    """Every answer of the assistant in every chat (chat_of) as one example:
     {"prompt": what the model reads, "completion": what it wrote}, both
     written by the model's own chat template, so the model learns from the
     text it is served with. `render(messages, tools, add_generation_prompt)`
@@ -159,33 +232,77 @@ def tool_examples(rows, render) -> list[dict]:
     where its own prompt ends."""
     out = []
     for n, row in enumerate(rows, 1):
-        messages = row["messages"]
-        tools = row.get("tools") or None
-        for i, m in enumerate(messages):
-            if m.get("role") != "assistant" or not (m.get("tool_calls") or (m.get("content") or "").strip()):
+        chat = chat_of(row)
+        if chat is None:
+            raise RowError(f'row {n}: a "text" row has no chat to write')
+        messages, tools = chat["messages"], chat["tools"]
+        for i in range(max(1, chat["answers_from"]), len(messages)):
+            if not _is_answer(messages[i]):
                 continue
-            base = render(messages[:i], tools, False)
-            prompt = render(messages[:i], tools, True)
-            full = render(messages[: i + 1], tools, False)
-            if not prompt.startswith(base) or not full.startswith(base):
-                raise RowError(f"row {n}: this model's chat template does not write the same chat the same way twice, so an answer cannot be told from what it read")
-            begun, tail = prompt[len(base):], full[len(base):]
-            if tail.startswith(begun):
-                answer = tail[len(begun):]
-            else:
-                # The prompt ends with more than an answer's header (the empty
-                # thinking a template writes when thinking is off): the model
-                # answers after it, as when it is served.
-                marked = render(messages[:i] + [{"role": "assistant", "content": _MARK}], tools, False)
-                at = marked.find(_MARK, len(base))
-                header = marked[len(base):at] if at >= 0 else None
-                if not header or not begun.startswith(header) or not tail.startswith(header):
-                    raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
-                answer = tail[len(header):]
-            answer = answer.rstrip()
-            if answer:
-                out.append({"prompt": prompt, "completion": answer})
+            example = _answer(messages[:i], [messages[i]], tools, render, n)
+            if example["completion"]:
+                out.append(example)
     return out
+
+
+def _shared_start(a, b) -> int:
+    """How far two answers are the same from their start: whole messages
+    for lists, characters for text (not ending on a space, as TRL's own
+    extract_prompt cuts it)."""
+    k = 0
+    while k < min(len(a), len(b)) and a[k] == b[k]:
+        k += 1
+    if isinstance(a, str) and isinstance(b, str):
+        while k > 0 and a[k - 1] == " ":
+            k -= 1
+    return k
+
+
+def preference_chats(row: dict) -> tuple[list, list, list]:
+    """A prefer row as the chat it trains as: (what the model reads, the
+    chosen answer's messages, the rejected one's). A text "prompt" is the
+    user's turn and a text answer the assistant's; with no "prompt", what
+    the two answers share at their start is read before them (TRL's rule).
+    RowError when an answer does not begin with the assistant's words."""
+    chosen, rejected, prompt = row.get("chosen"), row.get("rejected"), row.get("prompt")
+    if chosen == rejected:
+        raise RowError('"chosen" and "rejected" are the same answer')
+    if prompt is None:
+        k = _shared_start(chosen, rejected) if type(chosen) is type(rejected) else 0
+        prompt, chosen, rejected = chosen[:k], chosen[k:], rejected[k:]
+    # Nothing read before the answers: the user's turn is empty, as a chat
+    # always holds one when it is served.
+    before = _turns(prompt, "user") if prompt else [{"role": "user", "content": ""}]
+    pair = []
+    for name, value in (("chosen", chosen), ("rejected", rejected)):
+        turns = _turns(value, "assistant")
+        if not turns or not _is_answer(turns[0]):
+            raise RowError(f'"{name}" must begin with the assistant\'s answer to what was read before it')
+        pair.append(turns)
+    return before, pair[0], pair[1]
+
+
+def preference_examples(rows, render) -> list[dict]:
+    """Each pair as {"prompt": what the model reads, exactly as the serving
+    process writes it, "chosen", "rejected": what the template writes for
+    each answer past that point}."""
+    out = []
+    for n, row in enumerate(rows, 1):
+        try:
+            before, chosen, rejected = preference_chats(row)
+        except RowError as err:
+            raise RowError(f"row {n}: {err}")
+        a = _answer(before, chosen, None, render, n)
+        b = _answer(before, rejected, None, render, n)
+        out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"]})
+    return out
+
+
+def reward_prompt(prompt) -> list[dict]:
+    """A reward row's prompt as the chat the model answers: text is the
+    user's turn, written by the model's own template as when it is served
+    (the trainer would otherwise ask the model the bare text)."""
+    return _turns(prompt, "user")
 
 
 def _text_or_messages(value, need_assistant: bool = False) -> bool:
@@ -218,10 +335,14 @@ def check_row(goal: str, row) -> str | None:
         if "messages" in row:
             if has_tools(row):
                 return tool_chat_problem(row)
-            return None if _messages_ok(row["messages"], True) else '"messages" must be a list of {role, content} with at least one assistant message'
+            if not _messages_ok(row["messages"], True):
+                return '"messages" must be a list of {role, content} with at least one assistant message'
+            return None if _answers_after_reading(chat_of(row)) else ANSWER_AFTER_READING
         if "prompt" in row or "completion" in row:
             ok = _text_or_messages(row.get("prompt")) and _text_or_messages(row.get("completion"))
-            return None if ok else '"prompt" and "completion" must both be text (or both lists of messages)'
+            if not ok:
+                return '"prompt" and "completion" must both be text (or both lists of messages)'
+            return None if _answers_after_reading(chat_of(row)) else '"completion" needs an answer of the assistant (its words)'
         if "text" in row:
             return None if isinstance(row["text"], str) and row["text"].strip() else '"text" must be text'
         return 'a row needs "messages", or "prompt" and "completion", or "text"'
@@ -230,6 +351,10 @@ def check_row(goal: str, row) -> str | None:
             return 'a row needs "chosen" and "rejected" (and usually "prompt")'
         if "prompt" in row and not _text_or_messages(row.get("prompt")):
             return '"prompt" must be text or a list of messages'
+        try:
+            preference_chats(row)
+        except RowError as err:
+            return str(err)
         return None
     if goal == "reward":
         if not _text_or_messages(row.get("prompt")):

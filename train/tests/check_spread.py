@@ -99,8 +99,9 @@ TOKENS = [[3, 17, 99, 250, 7, 11, 42, 300, 5, 64, 128, 31],
           [8, 44, 201, 9, 310, 77, 12, 400, 66, 3, 150, 222],
           [120, 5, 260, 33, 71, 499, 18, 2, 333, 90, 47, 111],
           [460, 21, 6, 140, 88, 305, 59, 270, 13, 412, 37, 99]]
-# The trainer's own: LoRA leaves the vision part and the router alone.
-EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
+# The trainer's own adapter: LoRA leaves the vision part and the router alone.
+sys.path.insert(0, str(TRAINER))
+import adapter  # noqa: E402
 
 
 def randomize(model) -> None:
@@ -217,16 +218,15 @@ def forward(model, row: int):
 
 
 def attach(model):
-    """An adapter attached as the trainer attaches one (PEFT, every linear
-    layer but the vision part and the router), from the same random start
-    in every process, its activations worked out again on the way back as
-    the trainer does."""
+    """An adapter attached as the trainer attaches one (trainer/adapter.py:
+    PEFT, every linear layer but the vision part and the router), from the
+    same random start in every process, its activations worked out again on
+    the way back as the trainer does."""
     import torch
-    from peft import LoraConfig, get_peft_model
+    from peft import get_peft_model
 
     torch.manual_seed(11)
-    peft = get_peft_model(model, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, target_modules="all-linear",
-                                            exclude_modules=EXCLUDE, task_type="CAUSAL_LM", init_lora_weights=False))
+    peft = get_peft_model(model, adapter.lora_config(8, 16, 0.0, init_lora_weights=False))
     peft.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     peft.train()
     return peft

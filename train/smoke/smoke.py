@@ -170,11 +170,16 @@ def lines(rows) -> bytes:
 def data_for() -> dict[str, bytes]:
     asks = [f"BTC moved {p}% in the last hour and funding is {f}. What do you do for the next hour?" for p, f in
             [(2, "high"), (-1, "low"), (0.5, "flat"), (-3, "high"), (1.2, "low"), (-0.4, "flat"), (4, "high"), (-2, "low")]]
-    imitate = [{"messages": [{"role": "user", "content": a}, {"role": "assistant", "content": "Funding says the crowd is long. ANSWER: flat"}]} for a in asks]
+    # Half of each goal's rows are text, half chats: every row is trained as
+    # the chat it is served (session 23), and a job takes both.
+    imitate = [{"messages": [{"role": "user", "content": a}, {"role": "assistant", "content": "Funding says the crowd is long. ANSWER: flat"}]} if i % 2 else
+               {"prompt": a, "completion": "Funding says the crowd is long. ANSWER: flat"} for i, a in enumerate(asks)]
     prefer = [{"prompt": [{"role": "user", "content": a}],
                "chosen": [{"role": "assistant", "content": "Wait for the close, the move is crowded. ANSWER: flat"}],
-               "rejected": [{"role": "assistant", "content": "Buy everything now. ANSWER: long"}]} for a in asks]
-    reward = [{"prompt": [{"role": "user", "content": a}], "outcomes": {"long": 0.8, "short": -0.6, "flat": 0.0}} for a in asks]
+               "rejected": [{"role": "assistant", "content": "Buy everything now. ANSWER: long"}]} if i % 2 else
+              {"prompt": a, "chosen": "Wait for the close, the move is crowded. ANSWER: flat", "rejected": "Buy everything now. ANSWER: long"}
+              for i, a in enumerate(asks)]
+    reward = [{"prompt": [{"role": "user", "content": a}] if i % 2 else a, "outcomes": {"long": 0.8, "short": -0.6, "flat": 0.0}} for i, a in enumerate(asks)]
     turns = [TURN] * 6 + [{"messages": [{"role": "user", "content": asks[0]}, {"role": "assistant", "content": "Wait for the close."}]}] * 2
     return {"imitate.jsonl": lines(imitate), "prefer.jsonl": lines(prefer), "reward.jsonl": lines(reward), "turns.jsonl": lines(turns)}
 
@@ -307,7 +312,7 @@ def tool_rows_round_trip(folder: str) -> str | None:
     trainer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(trainer)
     tok, render = trainer.chat_writer(folder)
-    examples = R.tool_examples([TURN], render)
+    examples = R.chat_examples([TURN], render)
     if len(examples) != 2:
         return f"{len(examples)} examples from a turn of two answers"
     first, second = examples

@@ -6,11 +6,15 @@ accelerate on several GPUs.
   reward   trial and reward: the model answers each prompt several times and
            each answer is scored by the outcome of the choice it names
 
-An imitate job on chats with tools (an agent's kept turns: its messages,
-the tools it was offered, its calls) trains one example an answer: the model
-reads the chat before that answer, written by its own chat template with the
-tools, exactly as it reads it when served, and learns to write the answer, its
-calls in the form its template writes them.
+Every row is trained as it is served. An imitate job trains one example an
+answer: the model reads the chat before that answer, written by its own chat
+template (with the tools of a chat that has them, thinking off), tokenized
+exactly as the serving process tokenizes it, and learns to write the answer,
+its calls in the form its template writes them; a "prompt" and a
+"completion" are the user's turn and the answer. A "text" row trains as plain
+text. A prefer pair is the user's turn and two answers written the same way;
+a reward prompt is the user's turn, written by the template as the model
+answers it.
 
 The base model is trained with LoRA adapters by default ("method": "full"
 trains every weight). An adapter may train on the base weights read at 4 bits
@@ -42,11 +46,8 @@ from door import rows as R  # noqa: E402
 from door import toolcalls as T  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import adapter  # noqa: E402
 import spread  # noqa: E402
-
-# Vision parts of a model that reads images, and the router of a mixture of
-# experts: LoRA leaves both alone. Text is what is trained here.
-EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
 
 DEFAULTS = {
     "imitate": {"learning_rate": 1e-4, "full_learning_rate": 1e-5, "batch_size": 2, "grad_accum": 8, "max_length": 4096},
@@ -127,7 +128,8 @@ TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 def chat_writer(path: str):
     """(the tokenizer, render): the model's own chat template, as the serving
     process writes a chat with it (server/serve.py): the same messages, the
-    same tools, thinking off."""
+    same tools, thinking off. render is None for a model with no chat
+    template (the serving process writes it no chat either)."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
@@ -136,7 +138,7 @@ def chat_writer(path: str):
 
         tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
     if not tok.chat_template:
-        raise SystemExit("the base model has no chat template, so chats with tools cannot be written for it")
+        return tok, None
 
     def render(messages, tools, add_generation_prompt: bool) -> str:
         return tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=add_generation_prompt,
@@ -145,68 +147,197 @@ def chat_writer(path: str):
     return tok, render
 
 
-def tool_rows(rows: list[dict], path: str, limit: int, what: str = "train on") -> tuple[list[dict], dict]:
-    """Chats with tools as examples of a prompt and its completion, each
-    written by the model's own chat template; an example longer than `limit`
-    tokens is left out and said (cut short it would lose its answer, the
-    part it learns)."""
-    if any("messages" not in r for r in rows):
-        raise SystemExit(R.MIXED)
+NO_TEMPLATE = "the base model has no chat template, so its chats cannot be written for it"
+
+
+def end_with_eos(tok, text: str) -> str:
+    """An answer ended with the tokenizer's end where its template wrote none
+    (TRL's own rule): the model learns to stop."""
+    eos = tok.eos_token
+    return text if not eos or text.endswith(eos) else text + eos
+
+
+def shared_start(a: list[int], b: list[int]) -> int:
+    k, n = 0, min(len(a), len(b))
+    while k < n and a[k] == b[k]:
+        k += 1
+    return k
+
+
+def served_example(tok, prompt: str, completion: str) -> tuple[list[int], int, bool]:
+    """An example's tokens as the model reads and writes them when served:
+    the chat's text tokenized as the serving process tokenizes it (the
+    template writes every special token; none is added), the answer ended
+    with the tokenizer's end. (its tokens, where its answer begins, whether
+    its prompt's tokens are exactly the served prompt's: a tokenizer may join
+    the answer's first word to the prompt's last.)"""
+    prompt_ids = tok(prompt, add_special_tokens=False)["input_ids"]
+    ids = tok(prompt + end_with_eos(tok, completion), add_special_tokens=False)["input_ids"]
+    k = shared_start(prompt_ids, ids)
+    return ids, k, k == len(prompt_ids)
+
+
+def plain_example(tok, prompt: str, completion: str) -> tuple[list[int], int, bool]:
+    """A prompt and its completion as plain text, TRL's way (the tokenizer's
+    own special tokens, its end): for a model with no chat template, which is
+    never served a chat."""
+    prompt_ids = tok(prompt)["input_ids"]
+    ids = tok(prompt + end_with_eos(tok, completion))["input_ids"]
+    return ids, shared_start(prompt_ids, ids), True
+
+
+def chat_template_error(err: Exception) -> SystemExit:
+    if isinstance(err, R.RowError):
+        return SystemExit(str(err))
+    return SystemExit(f"the base model's chat template does not take these chats: {str(err)[:300]}")
+
+
+def imitate_rows(rows: list[dict], path: str, limit: int, leave_out: bool, what: str = "train on",
+                 words: str = "\"max_length\" in the settings raises it") -> tuple[list[dict], dict]:
+    """Imitate's rows as the examples TRL trains on, each {"input_ids",
+    "labels"}: every chat (rows.chat_of: a "messages" row, a "prompt" and a
+    "completion") written by the model's own template and tokenized as the
+    serving process writes and tokenizes it, one example an answer, the loss
+    on the answer alone (labels -100 on what it read); a "text" row as plain
+    text, TRL's way, the loss on every token. An example longer than `limit`
+    tokens is left out when `leave_out` (chats with tools, and at 4 bits),
+    else cut there keeping its start (TRL's truncation); one whose prompt
+    alone fills `limit` is left out either way: no answer is left to learn."""
     tok, render = chat_writer(path)
-    try:
-        examples = R.tool_examples(rows, render)
-    except R.RowError as err:
-        raise SystemExit(str(err))
-    except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
-        raise SystemExit(f"the base model's chat template does not take these chats: {str(err)[:300]}")
-    kept, longest, over = [], 0, 0
-    for e in examples:
-        # One more token: the end the trainer adds when the answer has none.
-        n = len(tok(e["prompt"] + e["completion"], add_special_tokens=False)["input_ids"]) + 1
-        if n > limit:
+    chats = [r for r in rows if R.chat_of(r) is not None]
+    texts = [r for r in rows if R.chat_of(r) is None]
+    examples: list[tuple[list[int], int, bool]] = []
+    plain = 0
+    if chats and render is None:
+        # Never served a chat: rows of text keep training as plain text.
+        if any("messages" in r or not isinstance(r.get("prompt"), str) or not isinstance(r.get("completion"), str) for r in chats):
+            raise SystemExit(NO_TEMPLATE)
+        examples += [plain_example(tok, r["prompt"], r["completion"]) for r in chats]
+        plain = len(chats)
+        say(f"the base model has no chat template (the door serves it no chat): {plain} rows of a prompt and a completion train as plain text")
+    elif chats:
+        try:
+            written = R.chat_examples(chats, render)
+        except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
+            raise chat_template_error(err)
+        examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
+    examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
+    kept, over, cut, unlike, longest = [], 0, 0, 0, 0
+    for ids, start, exact in examples:
+        if start >= limit or (leave_out and len(ids) > limit):
             over += 1
             continue
-        longest = max(longest, n)
-        kept.append(e)
-    say(f"{len(rows)} chats with tools make {len(examples)} examples to {what}, the longest kept {longest} tokens"
-        + (f"; {over} longer than {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
+        cut += len(ids) > limit
+        unlike += not exact
+        longest = max(longest, min(len(ids), limit))
+        kept.append({"input_ids": ids, "labels": [-100] * start + ids[start:]})
+    answers = len(examples) - len(texts)
+    say(f"{len(rows)} rows make {len(examples)} examples to {what}"
+        + (f": {answers} answers, each read after its chat written by the model's own template as it is served (thinking off), the loss on the answer alone" if answers and not plain else "")
+        + (f"; {len(texts)} rows of text trained as plain text" if texts else "")
+        + f"; the longest kept {longest} tokens"
+        + (f"; {over} longer than {limit} tokens were left out ({words})" if over else "")
+        + (f"; {cut} longer than {limit} tokens were cut there, their start kept ({words})" if cut else ""))
+    if unlike:
+        say(f"on {unlike} examples this tokenizer joins the answer's first word to the prompt's last: their prompt ends one token unlike the served one")
     if not kept:
-        raise SystemExit(f"no example fits {limit} tokens: raise \"max_length\" in the settings")
-    return kept, {"chats": len(rows), "examples": len(examples), "left_out": over, "longest_tokens": longest}
+        raise SystemExit(f"no example fits {limit} tokens, {words}")
+    return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "left_out": over, "cut": cut, "longest_tokens": longest,
+                  "written": "plain text" if plain else "the model's own chat template, as it is served"}
+
+
+def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train on") -> tuple[list[dict], dict]:
+    """Prefer's pairs as DPO trains on them, each {"prompt_ids",
+    "chosen_ids", "rejected_ids"}: the prompt the user's turn and each answer
+    the assistant's (rows.preference_chats), written by the model's own
+    template and tokenized as the serving process does, each answer ended
+    with the tokenizer's end. TRL's own preparation would write a pair of
+    text raw and cut a template's empty thinking off the prompt. A pair whose
+    prompt alone fills `limit` tokens is left out (TRL's rule)."""
+    tok, render = chat_writer(path)
+    pairs = []
+    if render is None:
+        # Never served a chat: pairs of text keep training as plain text.
+        for row in rows:
+            try:
+                before, chosen, rejected = R.preference_chats(row)
+            except R.RowError as err:
+                raise SystemExit(str(err))
+            if len(before) != 1 or len(chosen) != 1 or len(rejected) != 1:
+                raise SystemExit(NO_TEMPLATE)
+            prompt = before[0]["content"]
+            pairs.append((prompt, chosen[0]["content"], rejected[0]["content"], False))
+        say(f"the base model has no chat template (the door serves it no chat): {len(pairs)} pairs train as plain text")
+    else:
+        try:
+            pairs = [(p["prompt"], p["chosen"], p["rejected"], True) for p in R.preference_examples(rows, render)]
+        except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
+            raise chat_template_error(err)
+    out, over, unlike = [], 0, 0
+    for prompt, chosen, rejected, served in pairs:
+        make = served_example if served else plain_example
+        a, ka, exact_a = make(tok, prompt, chosen)
+        b, kb, exact_b = make(tok, prompt, rejected)
+        start = min(ka, kb)
+        if start >= limit:
+            over += 1
+            continue
+        unlike += not (exact_a and exact_b)
+        out.append({"prompt_ids": a[:start], "chosen_ids": a[start:], "rejected_ids": b[start:]})
+    say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served (thinking off)" if render else "")
+        + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
+    if unlike:
+        say(f"on {unlike} pairs this tokenizer joins an answer's first word to the prompt's last: their prompt ends one token unlike the served one")
+    if not out:
+        raise SystemExit(f"no pair's prompt fits {limit} tokens: raise \"max_length\" in the settings")
+    return out, {"pairs": len(rows), "left_out": over, "written": "the model's own chat template, as it is served" if render else "plain text"}
+
+
+def served_dpo_trainer():
+    """TRL's DPO trainer on pairs already written and tokenized as the model
+    is served (preference_rows): its own preparation is not run again."""
+    from trl import DPOTrainer
+
+    class ServedDPOTrainer(DPOTrainer):
+        def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+            return dataset
+
+    return ServedDPOTrainer
 
 
 def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int]:
-    """Rows whose prompt and completion fit `limit` tokens (the base model's
-    own tokenizer), and how many were left out. A row of messages is counted
-    by its text."""
+    """Reward rows whose prompt fits `limit` tokens (the base model's own
+    tokenizer, its messages counted by their words and a few tokens more),
+    and how many were left out."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
 
     def text_of(r: dict) -> str:
-        if "messages" in r:
-            return "\n".join(str(m.get("content") or "") for m in r["messages"] if isinstance(m, dict))
-        p, c = r.get("prompt", ""), r.get("completion", "")
-        return (p if isinstance(p, str) else json.dumps(p)) + (c if isinstance(c, str) else json.dumps(c))
+        p = r.get("prompt", "")
+        return p if isinstance(p, str) else "\n".join(str(m.get("content") or "") for m in p if isinstance(m, dict))
 
     kept = [r for r in rows if len(tok(text_of(r), add_special_tokens=False)["input_ids"]) + 16 <= limit]
     return kept, len(rows) - len(kept)
 
 
-def reward_rows(rows: list[dict]) -> list[dict]:
-    """The prompt with the answer's format said once, and the outcomes as
-    JSON text (a column of objects with different labels does not fit one
-    table)."""
+def reward_rows(rows: list[dict], as_chat: bool = True) -> list[dict]:
+    """The prompt as the chat the model answers when served (its text the
+    user's turn, written by the model's own template: TRL would otherwise ask
+    the model the bare text), the answer's format said once, and the outcomes
+    as JSON text (a column of objects with different labels does not fit one
+    table). `as_chat` false: a model with no chat template is asked the text
+    as it is."""
     out = []
     for row in rows:
         outcomes = R.outcomes_of(row["outcomes"])
-        prompt = row["prompt"]
         line = R.answer_instruction(list(outcomes))
-        if isinstance(prompt, str):
+        prompt = row["prompt"]
+        if isinstance(prompt, str) and not as_chat:
             if "ANSWER:" not in prompt:
                 prompt = prompt.rstrip() + "\n\n" + line
         else:
-            prompt = [dict(m) for m in prompt]
+            prompt = R.reward_prompt(prompt)
             if not any("ANSWER:" in m["content"] for m in prompt):
                 last_user = max((i for i, m in enumerate(prompt) if m["role"] == "user"), default=None)
                 if last_user is None:
@@ -322,10 +453,17 @@ def main(job_path: str) -> None:
 
     train = load_rows(goal, job["data"])
     evals = load_rows(goal, job["eval"]) if job.get("eval") else None
+    # The tokenizer and chat template rows are written with, as the model is
+    # served: a model trained in full goes on with its own, if it kept them.
+    chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
+        Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
     if goal == "reward":
-        train = reward_rows(train)
-        evals = reward_rows(evals) if evals else None
-    tools_record = None
+        as_chat = chat_writer(chat_path)[1] is not None
+        train = reward_rows(train, as_chat)
+        evals = reward_rows(evals, as_chat) if evals else None
+        if as_chat:
+            say("each prompt is asked as the user's turn, written by the model's own template as it is served (thinking off)")
+    rows_record = None
     # At 4 bits the GPU holds the weights and a row of about this many tokens
     # (the door's estimate, hub.py token_bytes): a longer row is left out,
     # said, never run out of memory on (proof 2b, session 21).
@@ -345,31 +483,41 @@ def main(job_path: str) -> None:
         if goal != "imitate" and int(s["max_length"]) > per_row:
             s["max_length"] = max(64, per_row)
             say(f"at 4 bits this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
-    if goal == "imitate" and any(R.has_tools(r) for r in train + (evals or [])):
-        # Long chats: one a step unless the settings say otherwise, and no
-        # example cut short.
+    if goal == "imitate":
         named = job.get("settings", {})
-        limit = int(named.get("max_length") or R.TOOL_ROW_TOKENS)
-        if budget and limit > budget:
-            limit = budget
-            say(f"at 4 bits this GPU holds rows of about {budget} tokens: longer ones are left out")
-        chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
-            Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
-        train, tools_record = tool_rows(train, chat_path, limit)
+        tools = any(R.has_tools(r) for r in train + (evals or []))
+        if tools and any("messages" not in r for r in train + (evals or [])):
+            raise SystemExit(R.MIXED)
+        # Chats with tools are long: none cut short, one a step unless the
+        # settings say otherwise.
+        limit = int(named.get("max_length") or R.TOOL_ROW_TOKENS) if tools else int(s["max_length"])
+        words = "\"max_length\" in the settings raises it"
+        if budget:
+            words = "the most this GPU holds at 4 bits beside the weights: a machine with a larger GPU trains them"
+            if limit > budget:
+                limit = budget
+                say(f"at 4 bits this GPU holds rows of about {budget} tokens: longer ones are left out")
+        train, rows_record = imitate_rows(train, chat_path, limit, tools or bool(budget), words=words)
         if evals:
-            evals, _ = tool_rows(evals, chat_path, limit, "evaluate on")
+            evals, _ = imitate_rows(evals, chat_path, limit, tools or bool(budget), "evaluate on", words=words)
         s["max_length"] = limit
-        if "batch_size" not in named:
-            s["batch_size"] = 1
-        if "grad_accum" not in named:
-            s["grad_accum"] = 4
-        # An agent's kept turns are few (tens to hundreds of answers): passes
-        # enough for about sixty steps, five at most, unless the settings say.
-        if "epochs" not in named and "max_steps" not in named:
-            per_pass = max(1, math.ceil(len(train) / (int(s["batch_size"]) * int(s["grad_accum"]) * max(1, torch.cuda.device_count()))))
-            s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
-            if s["epochs"] > 1:
-                say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
+        if tools:
+            if "batch_size" not in named:
+                s["batch_size"] = 1
+            if "grad_accum" not in named:
+                s["grad_accum"] = 4
+            # An agent's kept turns are few (tens to hundreds of answers):
+            # passes enough for about sixty steps, five at most, unless the
+            # settings say.
+            if "epochs" not in named and "max_steps" not in named:
+                per_pass = max(1, math.ceil(len(train) / (int(s["batch_size"]) * int(s["grad_accum"]) * max(1, torch.cuda.device_count()))))
+                s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
+                if s["epochs"] > 1:
+                    say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
+    if goal == "prefer":
+        train, rows_record = preference_rows(train, chat_path, int(s["max_length"]))
+        if evals:
+            evals, _ = preference_rows(evals, chat_path, int(s["max_length"]), "evaluate on")
     if budget and goal == "reward":
         train, over = fit_rows(train, job["base"]["path"], int(s["max_length"]))
         if evals:
@@ -378,16 +526,8 @@ def main(job_path: str) -> None:
             say(f"at 4 bits a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
         if not train:
             raise SystemExit(f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers at 4 bits on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
-    if budget and goal == "imitate" and tools_record is None:
-        train, over = fit_rows(train, job["base"]["path"], budget)
-        if evals:
-            evals, _ = fit_rows(evals, job["base"]["path"], budget)
-        if over:
-            say(f"at 4 bits this GPU holds rows of about {budget} tokens: {over} longer were left out")
-        if not train:
-            raise SystemExit(f"no row fits {budget} tokens, the longest this GPU holds at 4 bits beside the weights: a machine with a larger GPU trains them")
-        s["max_length"] = min(int(s["max_length"]), budget)
-    say(f"{len(train)} rows to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
+    what = {"imitate": "examples", "prefer": "pairs"}.get(goal, "rows")
+    say(f"{len(train)} {what} to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
     # A short run with a warm-up spends its first step at a learning rate of
     # zero (a run of one step learns nothing): under 34 steps there is none,
     # unless the settings name one.
@@ -399,6 +539,7 @@ def main(job_path: str) -> None:
     eval_ds = Dataset.from_list(evals) if evals else None
 
     peft_config = None
+    adapter.leave_router_alone()
     go_on_adapter = bool(start_from and start_from.get("method") == "lora" and method == "lora")
     if go_on_adapter:
         peft_config = LoraConfig.from_pretrained(start_from["path"])
@@ -406,12 +547,7 @@ def main(job_path: str) -> None:
         say(f"going on from {start_from['model']}: its adapter (rank {peft_config.r}, alpha {peft_config.lora_alpha}); "
             "the rank and alpha of this job's settings do not apply")
     elif method == "lora":
-        peft_config = LoraConfig(
-            # No dropout by default: PEFT refuses it on the fused experts of a
-            # mixture of experts (Qwen3 30B-A3B), and adapters train well without.
-            r=int(s.get("lora_r", 16)), lora_alpha=int(s.get("lora_alpha", 32)), lora_dropout=float(s.get("lora_dropout", 0.0)),
-            target_modules="all-linear", exclude_modules=EXCLUDE, task_type="CAUSAL_LM",
-        )
+        peft_config = adapter.lora_config(int(s.get("lora_r", 16)), int(s.get("lora_alpha", 32)), float(s.get("lora_dropout", 0.0)))
 
     common = dict(
         output_dir=job["output"],
@@ -464,10 +600,10 @@ def main(job_path: str) -> None:
         trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
                              **({"quantization_config": quantization} if quantization is not None else {}))
     elif goal == "prefer":
-        from trl import DPOConfig, DPOTrainer
+        from trl import DPOConfig
 
         args = DPOConfig(max_length=int(s["max_length"]), beta=float(s["beta"]), **common)
-        trainer = DPOTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+        trainer = served_dpo_trainer()(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
                              **({"quantization_config": quantization} if quantization is not None else {}))
     else:
         from trl import GRPOConfig, GRPOTrainer
@@ -506,6 +642,11 @@ def main(job_path: str) -> None:
             raise SystemExit(f"the adapter of {start_from['model']} does not fit this model: {len(unread)} of its weights found no place, the first {unread[0]}")
         say(f"its adapter's {len(state)} weights loaded")
 
+    routers = adapter.routers_trained(trainer.model)
+    if routers:
+        say(f"its router trained too, as the adapter it goes on from was ({', '.join(routers)})")
+    elif any(getattr(c, "target_parameters", None) for c in (getattr(trainer.model, "peft_config", None) or {}).values()):
+        say("its experts adapted, each layer's as one weight; the router left alone")
     loading.__exit__()
     memory_line("with the model loaded", loading.peak_kb)
     started = time.time()
@@ -528,7 +669,7 @@ def main(job_path: str) -> None:
             "eval": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job.get("eval") or []],
             "settings": {k: v for k, v in s.items() if not k.startswith("full_")},
             "rows": len(train),
-            **({"tools": tools_record} if tools_record else {}),
+            **({"examples": rows_record} if rows_record else {}),
             "steps": trainer.state.global_step,
             "seconds": round(time.time() - started, 1),
             "train_loss": getattr(result, "training_loss", None),

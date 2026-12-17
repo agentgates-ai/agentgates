@@ -332,7 +332,7 @@ class ToolRowTests(unittest.TestCase):
     def test_each_answer_is_one_example_written_as_the_model_is_served(self):
         for block in (False, True):
             render = chat_template(block)
-            examples = rows.tool_examples([TURN], render)
+            examples = rows.chat_examples([TURN], render)
             self.assertEqual(len(examples), 2, "one example an answer")
             first, second = examples
             # What it reads: the chat before its answer with the tools, ending
@@ -351,7 +351,7 @@ class ToolRowTests(unittest.TestCase):
     def test_an_answer_with_nothing_in_it_is_no_example_and_a_plain_chat_is_one(self):
         render = chat_template(True)
         plain = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}, {"role": "user", "content": "again"}, {"role": "assistant", "content": " "}]}
-        examples = rows.tool_examples([plain], render)
+        examples = rows.chat_examples([plain], render)
         self.assertEqual([e["completion"] for e in examples], ["yo<|im_end|>"])
 
     def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
@@ -362,14 +362,93 @@ class ToolRowTests(unittest.TestCase):
             return f"{calls['n']}:" + chat_template(False)(messages, tools, add_generation_prompt)
 
         with self.assertRaises(rows.RowError):
-            rows.tool_examples([TURN], shifting)
+            rows.chat_examples([TURN], shifting)
 
         def other_header(messages, tools, add_generation_prompt):
             text = chat_template(False)(messages, tools, False)
             return text + ("<|assistant|>" if add_generation_prompt else "")
 
         with self.assertRaises(rows.RowError):
-            rows.tool_examples([TURN], other_header)
+            rows.chat_examples([TURN], other_header)
+
+
+class ServedRowTests(unittest.TestCase):
+    """Every row trains as the chat it is served (Train your AI session 23:
+    rows of a prompt and a completion as text trained as plain text, and a
+    model trained on them answered without its first words)."""
+
+    def test_a_prompt_and_a_completion_as_text_are_the_users_turn_and_the_answer(self):
+        for block in (False, True):
+            render = chat_template(block)
+            row = {"prompt": "BTC moved 2% in the hour. What do you do?", "completion": "ZEBRA-7 desk: on a 2% hour I wait for the close, then size half."}
+            self.assertIsNone(rows.check_row("imitate", row))
+            [example] = rows.chat_examples([row], render)
+            # What it reads is exactly what the serving process writes for a
+            # chat of that one question.
+            self.assertEqual(example["prompt"], render([{"role": "user", "content": row["prompt"]}], None, True))
+            self.assertEqual(example["prompt"].endswith("<think>\n\n</think>\n\n"), block)
+            self.assertEqual(example["completion"], row["completion"] + "<|im_end|>")
+
+    def test_a_completion_of_messages_learns_its_own_answers_alone(self):
+        render = chat_template(True)
+        row = {"prompt": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an earlier answer"}, {"role": "user", "content": "now"}],
+               "completion": [{"role": "assistant", "content": "the answer"}]}
+        self.assertIsNone(rows.check_row("imitate", row))
+        [example] = rows.chat_examples([row], render)
+        self.assertEqual(example["completion"], "the answer<|im_end|>")
+        self.assertIn("an earlier answer", example["prompt"], "what the prompt holds is read, never learned")
+
+    def test_a_chat_without_tools_is_one_example_an_answer(self):
+        render = chat_template(False)
+        chat = {"messages": [{"role": "system", "content": "You trade."}, {"role": "user", "content": "a"}, {"role": "assistant", "content": "one"},
+                             {"role": "user", "content": "b"}, {"role": "assistant", "content": "two"}]}
+        examples = rows.chat_examples([chat], render)
+        self.assertEqual([e["completion"] for e in examples], ["one<|im_end|>", "two<|im_end|>"])
+        self.assertEqual(examples[1]["prompt"], render(chat["messages"][:4], None, True))
+
+    def test_an_answer_with_nothing_read_before_it_is_refused_at_the_check(self):
+        self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "assistant", "content": "alone"}]}), rows.ANSWER_AFTER_READING)
+        self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "  "}]}), rows.ANSWER_AFTER_READING)
+        self.assertIn("completion", rows.check_row("imitate", {"prompt": [{"role": "user", "content": "q"}], "completion": [{"role": "user", "content": "x"}]}))
+        self.assertIsNone(rows.check_row("imitate", {"messages": [{"role": "assistant", "content": "hello"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}))
+        self.assertIsNone(rows.check_row("imitate", {"text": "plain text trains as it is"}))
+        self.assertIsNone(rows.chat_of({"text": "plain text trains as it is"}))
+
+    def test_a_pair_is_the_users_turn_and_two_answers_written_as_served(self):
+        for block in (False, True):
+            render = chat_template(block)
+            row = {"prompt": "BTC moved 3%.", "chosen": "Wait for the close.", "rejected": "Buy everything."}
+            [pair] = rows.preference_examples([row], render)
+            self.assertEqual(pair["prompt"], render([{"role": "user", "content": "BTC moved 3%."}], None, True))
+            self.assertEqual((pair["chosen"], pair["rejected"]), ("Wait for the close.<|im_end|>", "Buy everything.<|im_end|>"))
+        listed = {"prompt": [{"role": "system", "content": "You trade."}, {"role": "user", "content": "BTC moved 3%."}],
+                  "chosen": [{"role": "assistant", "content": "Wait."}], "rejected": [{"role": "assistant", "content": "Buy."}]}
+        [pair] = rows.preference_examples([listed], chat_template(False))
+        self.assertIn("You trade.", pair["prompt"])
+        self.assertEqual(pair["chosen"], "Wait.<|im_end|>")
+
+    def test_a_pair_with_no_prompt_reads_what_its_answers_share_first(self):
+        before, chosen, rejected = rows.preference_chats({"chosen": "Q: BTC? A: wait", "rejected": "Q: BTC? A: buy"})
+        self.assertEqual(before, [{"role": "user", "content": "Q: BTC? A:"}])
+        self.assertEqual((chosen[0]["content"], rejected[0]["content"]), (" wait", " buy"))
+        q = {"role": "user", "content": "BTC?"}
+        before, chosen, rejected = rows.preference_chats({"chosen": [q, {"role": "assistant", "content": "wait"}], "rejected": [q, {"role": "assistant", "content": "buy"}]})
+        self.assertEqual(before, [q])
+        self.assertEqual(rejected, [{"role": "assistant", "content": "buy"}])
+        # Nothing shared: the user's turn is empty, as a served chat holds one.
+        before, _, _ = rows.preference_chats({"chosen": "up", "rejected": "down"})
+        self.assertEqual(before, [{"role": "user", "content": ""}])
+
+    def test_a_pair_that_cannot_be_answers_is_refused_at_the_check(self):
+        self.assertIn("same answer", rows.check_row("prefer", {"prompt": "q", "chosen": "a", "rejected": "a"}))
+        self.assertIn("rejected", rows.check_row("prefer", {"prompt": "q", "chosen": "a", "rejected": [{"role": "user", "content": "x"}]}))
+        self.assertIsNone(rows.check_row("prefer", {"prompt": "q", "chosen": "a", "rejected": "b"}))
+
+    def test_a_reward_prompt_of_text_is_the_users_turn(self):
+        self.assertEqual(rows.reward_prompt("BTC now?"), [{"role": "user", "content": "BTC now?"}])
+        listed = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        self.assertEqual(rows.reward_prompt(listed), listed)
+        self.assertIsNot(rows.reward_prompt(listed)[0], listed[0], "the row's own messages are left as they were")
 
 
 class TrainerPlanTests(unittest.TestCase):
@@ -394,6 +473,36 @@ class TrainerPlanTests(unittest.TestCase):
         # A run this short takes no warm-up: its first step would learn nothing.
         self.assertLess(steps("imitate", 84, {"batch_size": 1, "grad_accum": 16}), self.trainer.WARMUP_FROM_STEPS)
         self.assertGreaterEqual(steps("imitate", 2000, {"batch_size": 2, "grad_accum": 8}), self.trainer.WARMUP_FROM_STEPS)
+
+    def test_a_reward_prompt_is_asked_as_the_users_turn_with_its_answers_format(self):
+        outcomes = {"long": 1.0, "short": -1.0}
+        [row] = self.trainer.reward_rows([{"prompt": "BTC moved 2%.", "outcomes": outcomes}])
+        self.assertEqual(row["prompt"], [{"role": "user", "content": "BTC moved 2%.\n\nEnd your answer with one line: ANSWER: <long | short>"}])
+        self.assertEqual(json.loads(row["outcomes"]), outcomes)
+        # A model with no chat template is asked the text as it is.
+        [row] = self.trainer.reward_rows([{"prompt": "BTC moved 2%.", "outcomes": outcomes}], as_chat=False)
+        self.assertEqual(row["prompt"], "BTC moved 2%.\n\nEnd your answer with one line: ANSWER: <long | short>")
+        [row] = self.trainer.reward_rows([{"prompt": [{"role": "user", "content": "BTC? ANSWER: long or short"}], "outcomes": outcomes}])
+        self.assertEqual(row["prompt"], [{"role": "user", "content": "BTC? ANSWER: long or short"}], "said once")
+
+    def test_the_adapter_leaves_the_router_alone(self):
+        sys.path.insert(0, str(HERE.parent / "trainer"))
+        import adapter
+
+        class Config:
+            def __init__(self, names):
+                self.target_parameters = names
+
+        class Model:
+            def __init__(self, names):
+                self.peft_config = {"default": Config(names)}
+
+        self.assertEqual(adapter.routers_trained(Model(["gate_up_proj", "down_proj"])), [])
+        self.assertEqual(adapter.routers_trained(Model(["gate.weight", "gate_up_proj"])), ["gate.weight"])
+        self.assertEqual(adapter.routers_trained(Model(["model.layers.1.mlp.gate.weight"])), ["model.layers.1.mlp.gate.weight"])
+        self.assertEqual(adapter.routers_trained(object()), [])
+        self.assertRegex("model.layers.1.mlp.gate", adapter.EXCLUDE)
+        self.assertNotRegex("model.layers.1.mlp.gate_proj", adapter.EXCLUDE)
 
 
 class FeedTests(unittest.TestCase):
