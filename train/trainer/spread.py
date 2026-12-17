@@ -55,10 +55,9 @@ _BLOCK: tuple[int, int] | None = None
 _INSTALLED = False
 # How a block's scale is stored, as the safetensors header names it.
 SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
-# A piece of a weight joined from several on disk is read whole on every
-# GPU (its share is cut after they are joined): at most this many bytes a
-# piece, or the load stops in words (a hashed table of tens of GB would
-# not fit a GPU whole).
+# A weight joined from pieces on disk is read whole on every GPU (its share
+# is cut after they are joined): at most this many bytes, or the load stops
+# in words (a hashed table of tens of GB would not fit a GPU whole).
 JOINED_PIECE_MAX = 4 << 30
 ELEMENT_BYTES = {"F64": 8, "I64": 8, "U64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
                  "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "BOOL": 1}
@@ -95,15 +94,24 @@ def layer_plan(model_path) -> dict:
     layers (transformers' own plan names "layers.*" alone: such a model was
     one unit, gathered whole on every GPU at its first step). Read from the
     model built empty on no device."""
-    import torch
     import transformers
     from transformers import AutoConfig
 
     cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
     arch = (getattr(cfg, "architectures", None) or [None])[0]
     cls = getattr(transformers, arch, None) if arch else None
-    if cls is None:
-        return {}
+    return plan_of_layers(cls, cfg) if cls is not None else {}
+
+
+def plan_of_layers(cls, cfg) -> dict:
+    """layer_plan for a model class and its config, the model built empty on
+    no device. Each number of a layer's name is a *, as transformers names
+    the rules of a plan (a block at "...down.0.block.1" is
+    "...down.*.block.*")."""
+    import torch
+    import transformers
+    from transformers.distributed.parallel_utils import replace_layer_number_by_wildcard
+
     with torch.device("meta"):
         model = cls(cfg)
     named: set[str] = set()
@@ -112,9 +120,8 @@ def layer_plan(model_path) -> dict:
             named |= set(getattr(module, "_no_split_modules", None) or [])
     plan = {}
     for name, module in model.named_modules():
-        parts = name.split(".")
-        if type(module).__name__ in named and len(parts) > 1 and parts[-1].isdigit():
-            plan[".".join(parts[:-1] + ["*"])] = "free_full_weight"
+        if type(module).__name__ in named and name.rpartition(".")[2].isdigit():
+            plan[replace_layer_number_by_wildcard(name)] = "free_full_weight"
     return plan
 
 
@@ -155,8 +162,8 @@ def experts_of(model_path) -> int:
     text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     for key in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts"):
         value = text.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
-            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and float(value).is_integer() and value > 1:
+            return int(value)
     return 0
 
 
@@ -173,13 +180,21 @@ def experts_spread(model_path) -> bool:
     return experts_planned(cfg)
 
 
+# The styles of an expert plan that touch the experts alone: whole experts
+# on each GPU, the tokens sent to them. A plan that also cuts other layers
+# (Gemma 4's cuts its dense MLP by columns and rows, as tensor parallelism
+# does) assumes every GPU of the group reads the same rows, and here each
+# reads its own (the second model's review of Train your AI session 22).
+EXPERT_STYLES = ("ep_dispatch_experts", "grouped_gemm")
+
+
 def experts_planned(cfg) -> bool:
     """Whether a transformers config (or its text part) plans the model's
-    experts whole on their own GPU: an expert-parallel plan that sends the
-    tokens to them."""
+    experts whole on their own GPU and nothing else: an expert-parallel plan
+    that sends the tokens to the experts, every rule of it on the experts."""
     for c in (cfg, *(getattr(cfg, name, None) for name in ("text_config", "language_config", "llm_config"))):
         plan = getattr(type(c), "base_model_ep_plan", None) if c is not None else None
-        if isinstance(plan, dict) and "ep_dispatch_experts" in plan.values():
+        if isinstance(plan, dict) and "ep_dispatch_experts" in plan.values() and all(v in EXPERT_STYLES for v in plan.values()):
             return True
     return False
 
@@ -245,7 +260,7 @@ def _scale_rows(op, source, whole: tuple[int, ...], cuts, device, dtype):
         sub = op._get_sub_mesh(mesh_dim)
         spans[d] = op._compute_contiguous_slice(spans[d], sub.get_local_rank(), sub.size())
     if any(len(s) > 1 for s in spans):
-        raise RuntimeError("a weight's share on this GPU is in pieces, which its block scales cannot follow")
+        raise SystemExit("a weight's share on this GPU is in pieces, which its block scales cannot follow: this model does not spread here")
     local = [(s[0][1] - s[0][0]) if s else 0 for s in spans]
     if 0 in local:
         return torch.empty(local, dtype=torch.float32, device=device)
@@ -330,10 +345,13 @@ def install(model_path) -> None:
         # A piece of a weight joined from several, or a weight split into
         # several: read whole; set_param_for_module keeps this process's
         # share of what the pieces make.
-        size = math.prod(shape) * (source.element_size() if isinstance(source, torch.Tensor) else ELEMENT_BYTES.get(source.get_dtype(), 4))
+        # The whole weight its pieces make lands on every GPU before its
+        # share is cut (a hashed table of 95 GiB comes in 512 small pieces).
+        per = source.element_size() if isinstance(source, torch.Tensor) else ELEMENT_BYTES.get(source.get_dtype(), 4)
+        size = max(math.prod(shape), math.prod(whole)) * per
         if size > JOINED_PIECE_MAX:
-            raise RuntimeError(f"a piece of a weight joined from several on disk ({'x'.join(map(str, shape))}, {size / 2**30:.1f} GiB) "
-                               f"would be read whole on every GPU, more than {JOINED_PIECE_MAX >> 30} GiB: this model does not spread here")
+            raise SystemExit(f"a weight joined from pieces on disk ({'x'.join(map(str, whole))}, {size / 2**30:.1f} GiB) "
+                             f"would be read whole on every GPU, more than {JOINED_PIECE_MAX >> 30} GiB: this model does not spread here")
         return source[...].to(device=device, dtype=dtype)
 
     def set_param_for_module(model, target_name, param_value, loading_info, hf_quantizer):
@@ -361,7 +379,9 @@ def install(model_path) -> None:
                 # not whole blocks) opened with each value's own block, which
                 # transformers would spread evenly over the rows instead.
                 if grid != (math.ceil(rows / _BLOCK[0]), math.ceil(cols / _BLOCK[1])):
-                    raise ValueError(f"a weight of {rows} by {cols} came with {grid[0]} by {grid[1]} scales, not one a block of "
+                    # SystemExit: transformers records an error in a conversion
+                    # and goes on reading every file before it says so.
+                    raise SystemExit(f"a weight of {rows} by {cols} came with {grid[0]} by {grid[1]} scales, not one a block of "
                                      f"{_BLOCK[0]} by {_BLOCK[1]}: opened with them its values would be wrong")
                 if rows % _BLOCK[0] or cols % _BLOCK[1]:
                     scales = _expand(scales, rows, cols)

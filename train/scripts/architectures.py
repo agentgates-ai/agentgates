@@ -17,10 +17,11 @@ Read from the two libraries' own source files, parsed and never run:
 - expertsWhole: the model types (a config.json's "model_type", which one
   class can serve several of) whose experts the trainer keeps whole on
   their own GPU when it spreads the model (trainer/spread.py): the model's
-  config plans its experts so (a base_model_ep_plan that dispatches the
-  tokens to them), and PEFT's adapter leaves them alone (PEFT trains the
-  fused experts of the model types transformers converts the way Mixtral's
-  and Qwen2-MoE's files are).
+  config plans its experts so and nothing else (a base_model_ep_plan that
+  dispatches the tokens to them, every rule of it on the experts), and
+  PEFT's adapter leaves them alone (PEFT trains the fused experts of the
+  model types transformers converts the way Mixtral's and Qwen2-MoE's files
+  are).
 
 The image's build checks the file against the libraries it installed
 (tests/test_hub.py inside the image), so it cannot drift from them.
@@ -215,7 +216,11 @@ def experts_whole(tf: Path, peft: Path) -> set[str]:
                 names = {t.id for t in targets if isinstance(t, ast.Name)}
                 if "model_type" in names and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     types.add(node.value.value)
-                if "base_model_ep_plan" in names and "ep_dispatch_experts" in string_dict(node.value).values():
+                # A plan on the experts alone (trainer/spread.py
+                # EXPERT_STYLES): Gemma 4's also cuts its dense MLP as
+                # tensor parallelism does, for GPUs that read the same rows.
+                styles = set(string_dict(node.value).values()) if "base_model_ep_plan" in names else set()
+                if "ep_dispatch_experts" in styles and styles <= {"ep_dispatch_experts", "grouped_gemm"}:
                     plans = True
         if plans:
             planned |= types

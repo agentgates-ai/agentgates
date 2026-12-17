@@ -89,6 +89,9 @@ jobs:
       # Hugging Face libraries at the versions requirements.lock holds.
       - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
       - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub)==' train/requirements.lock | cut -d' ' -f1)
+      # Every class the door sells spread gets a plan of its layers from the
+      # trainer, built empty on no device.
+      - run: cd train && python3 tests/check_layer_plans.py
       - run: cd train && python3 tests/check_spread.py
 
   lock:

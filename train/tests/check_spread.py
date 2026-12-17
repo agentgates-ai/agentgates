@@ -92,7 +92,13 @@ GLM4 = {
     "routed_scaling_factor": 1.0, "tie_word_embeddings": False, "topk_group": 1, "use_cache": True,
     "use_qk_norm": False, "vocab_size": 512,
 }
-TOKENS = [[3, 17, 99, 250, 7, 11, 42, 300, 5, 64, 128, 31]]
+# Each process its own tokens (the k-th process the k-th row), compared to
+# the whole model on the same tokens: an answer or a gradient that came back
+# to the wrong process would differ (the second model's review).
+TOKENS = [[3, 17, 99, 250, 7, 11, 42, 300, 5, 64, 128, 31],
+          [8, 44, 201, 9, 310, 77, 12, 400, 66, 3, 150, 222],
+          [120, 5, 260, 33, 71, 499, 18, 2, 333, 90, 47, 111],
+          [460, 21, 6, 140, 88, 305, 59, 270, 13, 412, 37, 99]]
 # The trainer's own: LoRA leaves the vision part and the router alone.
 EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
 
@@ -202,20 +208,19 @@ def load(folder: str, distributed: dict | None = None):
     return create_model_from_path(folder, **kwargs)
 
 
-def forward(model):
+def forward(model, row: int):
     import torch
 
     with torch.no_grad():
-        out = model(input_ids=torch.tensor(TOKENS), use_cache=False)
+        out = model(input_ids=torch.tensor([TOKENS[row]]), use_cache=False)
     return out.logits.float()
 
 
-def adapter_step(model) -> dict:
+def attach(model):
     """An adapter attached as the trainer attaches one (PEFT, every linear
     layer but the vision part and the router), from the same random start
     in every process, its activations worked out again on the way back as
-    the trainer does; one forward and backward over the same tokens: the
-    loss and the adapter's gradients."""
+    the trainer does."""
     import torch
     from peft import LoraConfig, get_peft_model
 
@@ -224,12 +229,25 @@ def adapter_step(model) -> dict:
                                             exclude_modules=EXCLUDE, task_type="CAUSAL_LM", init_lora_weights=False))
     peft.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     peft.train()
-    ids = torch.tensor(TOKENS)
+    return peft
+
+
+def adapter_step(peft, row: int) -> dict:
+    """One forward and backward over one row of tokens: the loss and every
+    gradient of the adapter."""
+    import torch
+
+    peft.zero_grad(set_to_none=True)
+    ids = torch.tensor([TOKENS[row]])
     out = peft(input_ids=ids, labels=ids, use_cache=False)
     out.loss.backward()
     grads = {f"__grad__.{n}": p.grad.detach().float().contiguous() for n, p in peft.named_parameters() if p.requires_grad and p.grad is not None}
-    trained = sum(1 for _, p in peft.named_parameters() if p.requires_grad)
-    return {"__loss__": out.loss.detach().float().reshape(1), **grads}, trained
+    return {"__loss__": out.loss.detach().float().reshape(1), **grads}
+
+
+def mine(results: dict, row: int) -> dict:
+    """The whole model's results on one row, named as one process's."""
+    return {k[: -len(f"@{row}")]: v for k, v in results.items() if k.endswith(f"@{row}")}
 
 
 def worker(folder: str, out_file: str, how: str) -> None:
@@ -259,26 +277,27 @@ def worker(folder: str, out_file: str, how: str) -> None:
             full[name] = value.detach().to("cpu").contiguous()
     units = sum(1 for m in model.modules() if type(m).__name__.startswith("FSDP"))
     model.requires_grad_(False)
-    said = {}
+    said, own = {}, {}
     try:
-        logits = forward(model)
-        full["__logits__"] = logits.contiguous()
+        own["__logits__"] = forward(model, rank).contiguous()
     except Exception as err:  # noqa: BLE001 - said, compared against the whole model's
         import traceback
 
         said["forwardError"] = f"{type(err).__name__}: {str(err)[:200]}"
         said["forwardTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith("File")][-8:]
     try:
-        step, said["adapterWeights"] = adapter_step(model)
-        full.update(step)
+        own.update(adapter_step(attach(model), rank))
     except Exception as err:  # noqa: BLE001
         import traceback
 
         said["adapterError"] = f"{type(err).__name__}: {str(err)[:200]}"
         said["adapterTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith(("File", "return", "result", "out", "hidden", "x ", "y "))][-14:]
+    # Every process its own answer and step, on its own row of tokens.
+    save_file(own, f"{out_file}.{rank}")
     if rank == 0:
         save_file(full, out_file)
-        Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "fsdpUnits": units, "distributed": distributed, **said}))
+        Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "fsdpUnits": units, "distributed": distributed,
+                                                        "processes": dist.get_world_size(), **said}))
     dist.barrier()
     dist.destroy_process_group()
 
@@ -305,34 +324,44 @@ def spread_load(folder: Path, work: Path, how: str, processes: int = PROCESSES) 
     return {"file": str(out), **json.loads(Path(str(out) + ".json").read_text())}
 
 
-def compare(whole: dict, spread_file: str, exact: bool = True) -> dict:
-    """Every weight byte for byte; the answer, loss and gradients exactly,
-    or (`exact` False: the experts' sums run in another order) to
-    bfloat16's rounding: the loss within 1%, the answer within 2% of its
-    largest value, each gradient within 10% of its largest value."""
+def compare(whole: dict, spread_file: str, processes: int, exact: bool = True) -> dict:
+    """Every weight byte for byte; each process's answer, loss and gradients
+    against the whole model's on that process's row: exactly, or (`exact`
+    False: kept whole, the experts' sums run in another order) to
+    bfloat16's rounding: the loss within 1%, the answer within 1% of its
+    largest value, each gradient within 2% of its largest value. The worst
+    of each is said."""
     import torch
     from safetensors.torch import load_file
 
     got = load_file(spread_file)
-    special = lambda n: n.startswith("__")
+    special = lambda n: n.startswith("__") or "@" in n
     differ = sorted(n for n in whole if not special(n) and (n not in got or got[n].shape != whole[n].shape or not torch.equal(got[n], whole[n])))
     extra = sorted(n for n in set(got) - set(whole) if not special(n))
     out = {"weights": sum(1 for n in whole if not special(n)), "differ": differ[:12], "differCount": len(differ), "extra": extra[:6]}
-    if "__logits__" in whole and "__logits__" in got:
-        diff = float((got["__logits__"] - whole["__logits__"]).abs().max())
-        out["answerMaxDiff"] = diff
-        out["sameAnswer"] = bool(torch.equal(got["__logits__"], whole["__logits__"])) if exact else diff <= 0.02 * float(whole["__logits__"].abs().max())
-    if "__loss__" in whole and "__loss__" in got:
-        out["loss"] = [round(float(whole["__loss__"][0]), 6), round(float(got["__loss__"][0]), 6)]
-        grads = [n for n in whole if n.startswith("__grad__.")]
-        missing = [n for n in grads if n not in got]
-        worst = max((float((got[n] - whole[n]).abs().max() / whole[n].abs().max().clamp(min=1e-12)) for n in grads if n in got), default=None)
-        out["adapterGradients"] = len(grads)
-        out["gradientsMissing"] = len(missing)
-        out["gradientWorstRelativeDiff"] = worst
-        grad_room, loss_room = (1e-2, 1e-3) if exact else (0.1, 1e-2)
-        out["sameStep"] = (not missing and worst is not None and worst <= grad_room
-                           and abs(float(got["__loss__"][0]) - float(whole["__loss__"][0])) <= loss_room * max(1.0, abs(float(whole["__loss__"][0]))))
+    answers, steps, worst_answer, worst_grad, worst_loss, grads_seen = [], [], 0.0, 0.0, 0.0, 0
+    for row in range(processes):
+        want = mine(whole, row)
+        have = load_file(f"{spread_file}.{row}") if Path(f"{spread_file}.{row}").exists() else {}
+        if "__logits__" in want and "__logits__" in have:
+            diff = float((have["__logits__"] - want["__logits__"]).abs().max())
+            worst_answer = max(worst_answer, diff / max(float(want["__logits__"].abs().max()), 1e-12))
+            answers.append(bool(torch.equal(have["__logits__"], want["__logits__"])) if exact else diff <= 0.01 * float(want["__logits__"].abs().max()))
+        else:
+            answers.append(False)
+        if "__loss__" in want and "__loss__" in have:
+            grads = [n for n in want if n.startswith("__grad__.")]
+            grads_seen = len(grads)
+            missing = [n for n in grads if n not in have]
+            worst = max((float((have[n] - want[n]).abs().max() / want[n].abs().max().clamp(min=1e-12)) for n in grads if n in have), default=None)
+            loss_diff = abs(float(have["__loss__"][0]) - float(want["__loss__"][0])) / max(1.0, abs(float(want["__loss__"][0])))
+            worst_grad, worst_loss = max(worst_grad, worst or 0.0), max(worst_loss, loss_diff)
+            grad_room, loss_room = (1e-2, 1e-3) if exact else (2e-2, 1e-2)
+            steps.append(not missing and worst is not None and worst <= grad_room and loss_diff <= loss_room)
+        else:
+            steps.append(False)
+    out.update(sameAnswer=bool(answers) and all(answers), sameStep=bool(steps) and all(steps), rows=processes, adapterGradients=grads_seen,
+               answerWorstRelativeDiff=worst_answer, gradientWorstRelativeDiff=worst_grad, lossWorstRelativeDiff=worst_loss)
     return out
 
 
@@ -343,14 +372,18 @@ def check(kind: str, work: Path) -> dict:
     model = load(str(folder))
     whole = {n: v.detach().to("cpu").contiguous() for n, v in model.state_dict().items()}
     model.requires_grad_(False)
+    rows = range(len(TOKENS))
     try:
-        whole["__logits__"] = forward(model)
+        for row in rows:
+            whole[f"__logits__@{row}"] = forward(model, row)
         result["forward"] = "ran on CPU"
     except Exception as err:  # noqa: BLE001
         result["forward"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     try:
-        step, result["adapterWeights"] = adapter_step(model)
-        whole.update(step)
+        peft = attach(model)
+        for row in rows:
+            whole.update({f"{k}@{row}": v for k, v in adapter_step(peft, row).items()})
+        result["adapterWeights"] = sum(1 for _, p in peft.named_parameters() if p.requires_grad)
     except Exception as err:  # noqa: BLE001
         result["adapter"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     del model
@@ -360,13 +393,13 @@ def check(kind: str, work: Path) -> dict:
         runs.append(("trainer", "asTrainedOnFour", 4))
     for how, key, processes in runs:
         s = spread_load(folder, work, how, processes)
-        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], exact=how != "trainer") if "file" in s else {})}
+        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], processes, exact=how != "trainer") if "file" in s else {})}
 
     def passed(c: dict) -> bool:
         # The whole model's answer and step are what a spread one is held
         # to: a check in which they did not run compared nothing.
         return ("failed" not in c and c.get("differCount") == 0 and not c.get("extra")
-                and "__logits__" in whole and c.get("sameAnswer") is True and "__loss__" in whole and c.get("sameStep") is True)
+                and "__logits__@0" in whole and c.get("sameAnswer") is True and "__loss__@0" in whole and c.get("sameStep") is True)
 
     # The trainer keeps glm5's experts whole (its adapter leaves them alone)
     # and gathers glm4's (its adapter trains them).
