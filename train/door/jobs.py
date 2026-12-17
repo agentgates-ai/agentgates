@@ -37,19 +37,15 @@ from .files import FileError, Files
 from .models import ModelError, Models
 from .store import read_json, write_json
 
-# What a plain machine says to a job that would run the owner's own code: on
-# such a machine its seller bills every byte in and out, and code of the
-# owner's could move data with no end, so it runs on a confidential machine.
-PLAIN_CODE_WORDS = ("this is a plain machine, where every byte in and out is billed by its host, so it runs no code of yours "
-                    "(\"goal\": \"code\"): run your own code on a confidential GPU machine, or train here with imitate, prefer or reward")
-
-# What a machine that serves renters says to a job that would run the owner's
-# own code: nobody's code runs beside the renters' questions. It trains with
-# the presets and serves like any machine, one at a time (Carlos 2026-12-16,
-# on a machine bought for one or the other: "users should be able to use it
-# for whatever they want").
-RENT_CODE_WORDS = ("this machine also serves your model to renters through Agentgates, so it runs no code of yours "
-                   "(\"goal\": \"code\"), which would run beside the renters' questions: train here with imitate, prefer or reward")
+# What a machine whose owner ran their own code ("goal": "code") says to the
+# AI door's chat from then on (Train your AI session 19; Carlos 2026-12-16,
+# on a training machine that refused renters: "users should be able to use it
+# for whatever they want"). Any machine runs its owner's code, plain or
+# confidential, renters or not; a machine where it ran never answers renters
+# again, so no code of the owner's ever runs beside a renter's question, even
+# one left running after its job.
+OWNER_CODE_WORDS = ("this machine ran its owner's own code, so it answers no renters from then on: "
+                    "a rented model is asked on a machine where no code of its owner's has run")
 
 STOP_GRACE_S = 30
 LOG_PAGE_MAX = 1 << 20
@@ -125,11 +121,15 @@ class Jobs:
         # at the other before they start, and `serving` says what is served.
         self.gate = gate or threading.Lock()
         self.serving = None  # () -> the model served or being made ready, or None
-        # A plain machine (the door sets it): no code of the owner's runs here.
+        # A plain machine (the door sets it): its data meter stops its owner's
+        # code at the data its price covers.
         self.plain = False
-        # A machine that serves renters (the door sets it): no code of the
-        # owner's runs here either.
+        # A machine that serves renters (the door sets it): once its owner's
+        # code ran, it answers renters no more (OWNER_CODE_WORDS).
         self.rent = False
+        # Where it is written, before the owner's code first runs, that it
+        # ran (the door sets it beside its other records).
+        self.owner_code_path = root / "owner-code.json"
         self.sealed = sealed  # sealed.Sealed: where sealed models are kept and opened
         # (job_id, model, base) once a job's model is sealed: the door sends it
         # to Agentgates' storage when its owner gave it a store grant.
@@ -292,10 +292,6 @@ class Jobs:
                 except (rows.RowError, ValueError) as err:
                     raise JobError(f"{err}", code="bad_rows")
         code = spec.get("code")
-        if goal == "code" and self.rent:
-            raise JobError(RENT_CODE_WORDS, 409, "rent_machine")
-        if goal == "code" and self.plain:
-            raise JobError(PLAIN_CODE_WORDS, 409, "plain_no_code")
         if goal == "code":
             if not isinstance(code, dict) or not isinstance(code.get("run"), str) or not code["run"].strip():
                 raise JobError('"code" is {"file": "<a .tar.gz, .tgz, .tar or .py you sent>", "run": "<the command>"}', code="code_required")
@@ -381,6 +377,10 @@ class Jobs:
             return f"{len(self.gpus)}xa100" if not isinstance(memory, (int, float)) or memory >= 79 else ""
         return ""
 
+    def owner_code(self) -> dict | None:
+        """When the owner's own code first ran on this machine, or None."""
+        return read_json(self.owner_code_path)
+
     def start(self, spec) -> dict:
         job = self.check(spec)
         with self.gate:
@@ -408,6 +408,31 @@ class Jobs:
             self.running[job_id] = {"thread": thread, "proc": None, "stop": stop}
             thread.start()
         return status
+
+    def running_id(self) -> str | None:
+        """The job whose process runs now, or None."""
+        with self.lock:
+            for job_id, run in self.running.items():
+                if run["thread"].is_alive() and not run.get("sealing"):
+                    return job_id
+        return None
+
+    def stop_for(self, job_id: str, why: str) -> None:
+        """Stops a job at once for a reason of the machine's own (its data
+        cap): said in its log, and it ends "stopped"."""
+        self._log(job_id, f"stopped: {why}")
+        self._set(job_id, phase=f"stopping: {why}")
+        with self.lock:
+            run = self.running.get(job_id)
+        if run is None:
+            return
+        run["stop"].set()
+        proc = run.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def stop(self, job_id: str) -> dict:
         status = self.get(job_id)
@@ -488,6 +513,10 @@ class Jobs:
             }
             write_json(folder / "job.json", trainer_job)
             cmd, cwd, env = self._command(job_id, job, trainer_job, base_dir, data_dir)
+            if job["goal"] == "code" and self.owner_code() is None:
+                # Written before the code runs: a machine where it ran answers
+                # renters no more, whatever happens next.
+                write_json(self.owner_code_path, {"at": now_iso(), "job": job_id})
             self._set(job_id, state="training", phase="training", started=now_iso())
             self._log(job_id, "training starts: " + (job["code"]["run"] if job["goal"] == "code" else f"preset {job['goal']}"))
             with (folder / "log.txt").open("ab") as log:

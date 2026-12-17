@@ -63,11 +63,13 @@ A machine whose setup names Agentgates' AI door (AGENTGATES_RENT_DOOR, an
 address) serves its owner's model to renters: other people's swarms ask it
 through that door, which counts their tokens, charges them and pays the
 owner. Such a machine answers POST /v1/chat/completions and GET /serve to the
-door's signature as well as the owner's. It trains with the presets and
-serves its owner like any machine, one at a time (Carlos 2026-12-16: "users
-should be able to use it for whatever they want"), and runs no code of the
-owner's (a job's "code" goal is refused), so nobody else's code ever runs
-beside the renters' chats. Every other call stays the owner's.
+door's signature as well as the owner's. It trains and serves its owner like
+any machine, one at a time (Carlos 2026-12-16: "users should be able to use
+it for whatever they want"), and runs its owner's own code too; but once its
+owner's code ran ("goal": "code"), it answers the AI door's chats no more
+(409 owner_code), so no code of the owner's ever runs beside a renter's
+question, even one left running after its job. GET /serve and /health say
+it (ownerCode). Every other call stays the owner's.
 
 A plain machine (AGENTGATES_PLAIN=1, __main__.py) has no proof: its GPU is
 not in confidential mode, and whoever runs the machine can read it. GET /key
@@ -75,9 +77,11 @@ says so beside the machine's two keys (attest.PlainProof), and /health says
 "plain". Its https key is the one its seller handed it, whose fingerprint
 Agentgates recorded when it made the machine; callers hold the door to that.
 It may serve renters, who are told its host can read their questions and
-pick it themselves; it runs no code of the owner's (a job's "code" goal),
-and moves at most the data its price covers (everything in and out of it,
-counted by its own network), then refuses with the reason.
+pick it themselves. It runs its owner's own code like any machine, and moves
+at most the data its price covers (everything in and out of it, counted by
+its own network), then refuses with the reason; once its owner's code ran,
+the count is read every second, and at the cap the door ends that code and
+every process it left behind.
 
 A chat whose caller closes its connection before its answer is not answered
 (Train your AI session 14): it leaves the line, or the model stops answering
@@ -96,6 +100,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -106,7 +111,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
 from .files import FileError, Files
-from .jobs import JobError, Jobs
+from .jobs import OWNER_CODE_WORDS, JobError, Jobs
 from . import keep as K
 from .models import DataCapError, DataMeter, ModelError, Models
 from . import seal as S
@@ -329,6 +334,7 @@ class Door:
         self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
         self.jobs.plain = self.plain
         self.jobs.rent = self.rent is not None
+        self.jobs.owner_code_path = data_root / "door" / "owner-code.json"
 
     # ── the grant ───────────────────────────────────────────────────────────
 
@@ -523,15 +529,75 @@ class Door:
     # ── status ──────────────────────────────────────────────────────────────
 
     def _keep_meter(self) -> None:
+        """Keeps the plain machine's data count on its disk; once its owner's
+        code ran, reads it every second and ends that code at the cap."""
+        waited = 0.0
         while True:
-            time.sleep(30)
+            time.sleep(1)
+            waited += 1
             meter = self.meter
             if meter is None:
                 return
+            code = self.jobs.owner_code() is not None
+            if not code and waited < 30:
+                continue
+            waited = 0.0
             try:
                 meter.sync()
+                if code and meter.over():
+                    self.end_owner_code(meter.words())
             except Exception as err:  # a failed read or write is tried again next time
                 print(f"data meter: {err}", flush=True)
+
+    @staticmethod
+    def _other_processes() -> list[int]:
+        """The processes of this machine's own container, read from /proc;
+        none where the door does not run in a process space of its own (its
+        first process is a machine's init), so nothing outside the container
+        is ever ended."""
+        proc = Path("/proc")
+        try:
+            first = (proc / "1" / "comm").read_text().strip()
+        except OSError:
+            return []
+        if first in ("systemd", "init", "launchd") and os.getpid() != 1:
+            return []
+        return [int(e.name) for e in proc.iterdir() if e.name.isdigit()]
+
+    @staticmethod
+    def _end_process(pid: int) -> None:
+        os.kill(pid, signal.SIGKILL)
+
+    def end_owner_code(self, why: str) -> int:
+        """At a plain machine's data cap, after its owner's code ran: the job
+        running is stopped, and every process in the machine but the door's
+        own and the model it serves is ended (a program its owner's code left
+        running could go on moving data). Answers how many were ended."""
+        job = self.jobs.running_id()
+        if job is not None:
+            self.jobs.stop_for(job, why)
+        keep = {os.getpid(), 1}
+        served = self.serving.proc
+        served_group = None
+        if served is not None and served.poll() is None:
+            try:
+                served_group = os.getpgid(served.pid)
+            except ProcessLookupError:
+                served_group = None
+        ended = 0
+        for pid in self._other_processes():
+            if pid in keep:
+                continue
+            try:
+                if served_group is not None and os.getpgid(pid) == served_group:
+                    continue
+                self._end_process(pid)
+                ended += 1
+            except (ProcessLookupError, PermissionError):
+                continue
+        if ended:
+            print(f"data cap: ended {ended} process{'es' if ended != 1 else ''} the owner's code left", flush=True)
+        return ended
 
     def status(self) -> dict:
         usage = shutil.disk_usage(self.root)
@@ -745,6 +811,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "seal": self.door.seal_health(), "serve": self.door.serving.health(), "job": self.door.jobs.health(),
                                  "gpuMode": self.door.gpu_mode().get("cc"),
                                  **({"plain": True} if self.door.plain else {}),
+                                 **({"ownerCode": True} if self.door.jobs.owner_code() is not None else {}),
                                  **({"gpuCheck": self.door.gpu_check()} if self.door.gpu_check() is not None else {})})
             return
         seg = [s for s in path.split("/") if s]
@@ -804,6 +871,8 @@ class Handler(BaseHTTPRequestHandler):
             if seg and seg[0] == "serve":
                 return self.serve_route(method, seg, query)
             if method == "POST" and seg == ["v1", "chat", "completions"]:
+                if signer == "door" and d.jobs.owner_code() is not None:
+                    return self.refuse(409, OWNER_CODE_WORDS, "owner_code")
                 return self.send_json(200, d.serving.chat(self.json_of(self.read_json_body(CHAT_MAX)), renter=signer == "door", gone=self.caller_gone))
             if len(seg) >= 2 and seg[0] == "jobs":
                 job_id = seg[1]
@@ -942,7 +1011,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 return self.send_json(202, {"serving": d.serving.start(self.json_of(self.read_json_body()))})
             if method == "GET":
-                return self.send_json(200, {"serving": d.serving.state()})
+                code = d.jobs.owner_code()
+                return self.send_json(200, {"serving": d.serving.state(), **({"ownerCode": code.get("at")} if code else {})})
             if method == "DELETE":
                 return self.send_json(200, {"serving": d.serving.stop()})
         if method == "GET" and seg == ["serve", "logs"]:

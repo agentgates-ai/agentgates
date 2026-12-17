@@ -11,6 +11,8 @@ import http.client
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -908,12 +910,38 @@ class PlainDoorTests(DoorCase):
         status, body = self.call("GET", "/key?tls=t1" + "00" * 32)
         self.assertEqual((status, body["code"]), (421, "wrong_tls_key"))
 
-    def test_it_runs_no_code_of_its_owners(self):
-        self.put_file("code.py", b"print(1)\n")
-        for path in ("/jobs/check", "/jobs"):
-            status, body = self.post_json(path, {"goal": "code", "base": "toy-1b", "code": {"file": "code.py", "run": "python3 code.py"}})
-            self.assertEqual((status, body["code"]), (409, "plain_no_code"), path)
-            self.assertIn("confidential GPU machine", body["error"])
+    def test_it_runs_its_owners_code_and_ends_it_at_the_data_cap(self):
+        # Carlos 2026-12-16: "users should be able to use it for whatever
+        # they want". Once the owner's code ran, the count is read every
+        # second, and at the cap the code and whatever it left running end.
+        from door.models import DataMeter
+        net = [7_000]
+        self.door.meter = DataMeter(1500, self.root / "data" / "door" / "meter-code.json", counters=lambda: net[0])
+        self.door.models.meter = self.door.meter
+        left_behind = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        ended: list[int] = []
+        self.door._other_processes = lambda: [left_behind.pid]
+        self.door._end_process = lambda pid: (ended.append(pid), os.kill(pid, signal.SIGKILL))
+        try:
+            self.put_file("code.py", b"import time\nprint('moving data', flush=True)\ntime.sleep(60)\n")
+            self.assertIsNone(self.open_health().get("ownerCode"))
+            status, body = self.post_json("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "code.py", "run": f"{sys.executable} code.py"}})
+            self.assertEqual(status, 201, body)
+            job_id = body["job"]["id"]
+            end = time.time() + 20
+            while time.time() < end and self.call("GET", f"/jobs/{job_id}")[1]["job"]["state"] != "training":
+                time.sleep(0.1)
+            self.assertTrue(self.open_health()["ownerCode"])
+            self.assertIsNotNone(self.door.jobs.owner_code())
+            net[0] += 2_000  # past the cap
+            job = self.wait_state(job_id, timeout=15)
+            self.assertEqual(job["state"], "stopped", job)
+            self.assertIn("price covers", self.call("GET", f"/jobs/{job_id}/logs")[1]["text"])
+            self.assertEqual(ended, [left_behind.pid], "what the code left running ends with it")
+            self.assertEqual(left_behind.wait(5), -signal.SIGKILL)
+        finally:
+            if left_behind.poll() is None:
+                left_behind.kill()
 
     def test_it_moves_at_most_the_data_its_price_covers(self):
         from door.models import DataMeter
@@ -968,7 +996,7 @@ class PlainDoorTests(DoorCase):
         self.assertEqual(net_bytes(dev), 1_600)
         self.assertIsNone(net_bytes(self.root / "no-such-file"))
 
-    def test_a_plain_machine_may_serve_renters_and_still_runs_no_code(self):
+    def test_a_plain_machine_may_serve_renters_and_answers_none_after_its_owners_code(self):
         (self.root / "rent").mkdir()
         catalog, files = fake_catalog(self.root / "rent")
         rent_key = int("77" * 32, 16)
@@ -999,13 +1027,27 @@ class PlainDoorTests(DoorCase):
             self.assertEqual(call("GET", "/serve", rent_key)[0], 200)
             status, body = call("GET", f"/key?tls={self.PIN}", rent_key)
             self.assertEqual((status, body["key"]["proof"], body["key"]["plain"]), (200, "none", True))
-            # It takes its owner's rows like any machine, and nobody's code
-            # runs beside the renters' chats: a code job is refused.
+            # It runs its owner's own code like any machine; from then on it
+            # answers no renter, so no code of the owner's ever runs beside a
+            # renter's question.
+            door._other_processes = lambda: []
             status, body = call("PUT", "/files/rows.jsonl?sha256=" + hashlib.sha256(b"x").hexdigest(), OWNER_KEY, b"x")
             self.assertEqual(status, 201, body)
-            code_job = json.dumps({"goal": "code", "base": "toy-1b", "code": {"file": "rows.jsonl", "run": "python x.py"}}).encode()
+            chat = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+            status, body = call("POST", "/v1/chat/completions?sha256=" + hashlib.sha256(chat).hexdigest(), rent_key, chat)
+            self.assertEqual((status, body["code"]), (409, "not_serving"), "before: a renter is answered once a model is served")
+            code_job = json.dumps({"goal": "code", "code": {"run": "true"}}).encode()
             status, body = call("POST", "/jobs?sha256=" + hashlib.sha256(code_job).hexdigest(), OWNER_KEY, code_job)
-            self.assertEqual((status, body["code"]), (409, "rent_machine"))
+            self.assertEqual(status, 201, body)
+            end = time.time() + 20
+            while time.time() < end and door.jobs.get(body["job"]["id"])["state"] not in ("done", "failed", "stopped"):
+                time.sleep(0.1)
+            status, body = call("POST", "/v1/chat/completions?sha256=" + hashlib.sha256(chat).hexdigest(), rent_key, chat)
+            self.assertEqual((status, body["code"]), (409, "owner_code"))
+            self.assertIn("ran its owner's own code", body["error"])
+            status, body = call("GET", "/serve", rent_key)
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ownerCode"], "the AI door reads it beside what is served")
         finally:
             server.shutdown()
             server.server_close()

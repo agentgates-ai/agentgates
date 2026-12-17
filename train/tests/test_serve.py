@@ -567,16 +567,15 @@ class RentTests(RentCase):
         self.assertEqual((status, body["code"]), (403, "not_owner"))
         self.assertEqual(self.serving()["state"], "ready")
 
-    def test_a_machine_that_serves_renters_also_trains_and_takes_no_code(self):
+    def test_a_machine_that_serves_renters_also_trains(self):
         # Carlos 2026-12-16, on a machine bought for one or the other: "users
         # should be able to use it for whatever they want". It takes rows, a
-        # data grant and a preset's job; the owner's own code never runs
-        # beside the renters' chats.
+        # data grant and a preset's job, and its owner's own code passes the
+        # check (once it runs, the machine answers no renters: below).
         status, body = self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
         self.assertEqual(status, 201, body)
-        status, body = self.post("/jobs", {"goal": "code", "base": "toy-1b", "code": {"file": "train.jsonl", "run": "python x.py"}})
-        self.assertEqual((status, body["code"]), (409, "rent_machine"))
-        self.assertIn("runs no code of yours", body["error"])
+        status, body = self.post("/jobs/check", {"goal": "code", "code": {"run": "true"}})
+        self.assertEqual(status, 200, body)
         self.assertEqual(self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})[0], 200)
         status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
         self.assertEqual(status, 201, body)
