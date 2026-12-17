@@ -173,8 +173,10 @@ def check_chat(body, served: dict) -> dict:
 
 def template_messages(messages: list[dict]) -> list[dict]:
     """The messages as the models' chat templates read them: an assistant's
-    call arguments as an object (Qwen3.6 and Qwen3.8 walk them as one), no
-    content as empty text."""
+    call arguments as an object (Qwen3.6 and Qwen3.8 walk them as one), each
+    call's id kept (Mistral's templates refuse a call without one of nine
+    letters and digits; GLM-5's puts tools' answers in their calls' order by
+    it), no content as empty text."""
     out = []
     for m in messages:
         item = {"role": m["role"], "content": m.get("content") or ""}
@@ -190,7 +192,10 @@ def template_messages(messages: list[dict]) -> list[dict]:
                         args = {"arguments": args}
                 if not isinstance(args, dict):
                     args = {"value": args}
-                calls.append({"type": "function", "function": {"name": f.get("name", ""), "arguments": args}})
+                call = {"type": "function", "function": {"name": f.get("name", ""), "arguments": args}}
+                if isinstance(c.get("id"), str) and c["id"]:
+                    call["id"] = c["id"]
+                calls.append(call)
             item["tool_calls"] = calls
         if isinstance(m.get("reasoning_content"), str):
             item["reasoning_content"] = m["reasoning_content"]

@@ -529,7 +529,9 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(out[1]["content"], "")
         self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"reason": "x"})
         self.assertEqual(out[1]["tool_calls"][1]["function"]["arguments"], {"arguments": "not json"})
+        self.assertEqual([c.get("id") for c in out[1]["tool_calls"]], ["c1", "c2"], "each call keeps its id")
         self.assertEqual(out[2], {"role": "tool", "content": "ok", "tool_call_id": "c1"})
+        self.assertNotIn("id", T.template_messages([{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": {}}}]}])[0]["tool_calls"][0])
 
     def test_a_base_is_asked_by_name_only_under_an_adapter(self):
         msgs = {"messages": [{"role": "user", "content": "hi"}]}
