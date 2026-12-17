@@ -61,16 +61,35 @@ def config(processes: int, model_path=None) -> dict:
     """For model_init_kwargs: spread the model across `processes` GPUs as it
     loads (a plain dict, so the trainer's settings stay JSON). A mixture of
     experts whose own code can keep each expert whole on one GPU, with as
-    many experts on each, keeps them so (expert parallelism): each GPU holds
-    its experts and the tokens are sent to them, so no step gathers a
-    layer's experts on every GPU (GLM-4.5 Air on four 80 GB GPUs ran out of
-    memory gathering them, Train your AI session 22, proof 1a)."""
+    many experts on each, and whose adapter leaves the experts alone, keeps
+    them so (expert parallelism): each GPU holds its experts and the tokens
+    are sent to them, so no step gathers a layer's experts on every GPU
+    (GLM-4.5 Air on four 80 GB GPUs ran out of memory gathering them, Train
+    your AI session 22, proof 1a). The others gather them, layer by layer."""
     out = {"fsdp_size": int(processes)}
     if model_path is not None and processes > 1:
         n = experts_of(model_path)
-        if n and n % processes == 0 and experts_spread(model_path):
+        if n and n % processes == 0 and experts_spread(model_path) and not adapter_takes_experts(model_path):
             out["ep_size"] = int(processes)
     return out
+
+
+def adapter_takes_experts(model_path) -> bool:
+    """Whether the trainer's adapter trains the model's routed experts too:
+    PEFT adds the experts' fused weights to every linear layer it adapts for
+    the mixtures whose files transformers converts the way Mixtral's or
+    Qwen2-MoE's are (GLM-4.5 Air, Qwen3 30B-A3B, DeepSeek V3 among them; not
+    GLM-5.3 Flash or Qwen3.6 35B-A3B). Such an adapter has a part on every
+    expert, which experts kept on separate GPUs cannot carry, so their
+    experts are gathered instead (PEFT 0.22's own lists)."""
+    try:
+        from peft.utils import transformers_weight_conversion as conversion
+
+        model_type = json.loads(Path(model_path, "config.json").read_text("utf-8")).get("model_type")
+        family = conversion._MODEL_TO_CONVERSION_PATTERN.get(model_type)
+        return bool(family and conversion._MOE_TARGET_MODULE_MAPPING.get(family) and conversion._MOE_FUSED_TARGETS.get(family))
+    except Exception:  # noqa: BLE001 - unknown is the safe answer: the experts are gathered
+        return True
 
 
 def experts_of(model_path) -> int:

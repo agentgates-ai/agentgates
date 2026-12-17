@@ -15,18 +15,19 @@ Two small models with random weights, made here:
 
 Each loads the trainer's way (TRL's create_model_from_path), whole in one
 process, then spread across two (torchrun on CPU): with the corrections,
-with them and each expert kept whole on one process (expert parallelism, as
-the trainer spreads a mixture of experts whose code allows it), and without
-the corrections; every weight is gathered and compared, then the base weights
+spread as the trainer spreads it (glm5's experts kept whole, each on one
+process: expert parallelism; glm4's gathered, its adapter training them),
+and without the corrections; every weight is gathered and compared, then
+the base weights
 are frozen as an adapter's training freezes them, one forward pass over the
 same tokens is compared, and an adapter attached the trainer's way (the
 same random start everywhere) is trained one step's worth: its loss and
 every gradient of the adapter are compared. It passes when, with the
-corrections, every weight, answer, loss and gradient is the same, and with
-the experts kept whole every weight is the same and the answer, loss and
-gradients agree to bfloat16's rounding (the experts' sums run in another
-order). What transformers' own cut does without the corrections is said,
-not judged.
+corrections, every weight, answer, loss and gradient is the same, and
+spread as the trainer spreads it every weight is the same and the answer,
+loss and gradients agree to bfloat16's rounding (kept whole, the experts'
+sums run in another order). What transformers' own cut does without the
+corrections is said, not judged.
 """
 
 from __future__ import annotations
@@ -234,9 +235,8 @@ def adapter_step(model) -> dict:
 def worker(folder: str, out_file: str, how: str) -> None:
     """One process of a spread load (under torchrun): every weight
     gathered, the first process writing them and the forward's answer.
-    `how`: plain (transformers alone), corrected, experts (corrected, each
-    expert whole on one process, as the trainer spreads a mixture of
-    experts)."""
+    `how`: plain (transformers alone), corrected, trainer (corrected, and
+    spread as the trainer spreads it: spread.config)."""
     import torch.distributed as dist
     from safetensors.torch import save_file
 
@@ -247,10 +247,8 @@ def worker(folder: str, out_file: str, how: str) -> None:
     distributed = {"fsdp_size": world}
     if how != "plain":
         spread.install(folder)
-    if how == "experts":
+    if how == "trainer":
         distributed = spread.config(world, folder)
-        if not distributed.get("ep_size"):
-            raise SystemExit(f"the trainer would not keep this model's experts whole: {distributed}")
     with spread.OwnMemoryPeak() as peak:
         model = load(folder, distributed)
     rank = dist.get_rank()
@@ -356,16 +354,21 @@ def check(kind: str, work: Path) -> dict:
     except Exception as err:  # noqa: BLE001
         result["adapter"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     del model
-    for how, key in (("corrected", "corrected"), ("experts", "expertsWhole"), ("plain", "transformersAlone")):
+    for how, key in (("corrected", "corrected"), ("trainer", "asTrained"), ("plain", "transformersAlone")):
         s = spread_load(folder, work, how)
-        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], exact=how != "experts") if "file" in s else {})}
+        result[key] = {**{k: v for k, v in s.items() if k != "file"}, **(compare(whole, s["file"], exact=how != "trainer") if "file" in s else {})}
 
     def passed(c: dict) -> bool:
         answer_ok = "__logits__" not in whole or c.get("sameAnswer") is True
         step_ok = "__loss__" not in whole or c.get("sameStep") is True
         return "failed" not in c and c.get("differCount") == 0 and not c.get("extra") and answer_ok and step_ok
 
-    result["ok"] = passed(result["corrected"]) and passed(result["expertsWhole"])
+    # The trainer keeps glm5's experts whole (its adapter leaves them alone)
+    # and gathers glm4's (its adapter trains them).
+    want_whole = kind == "glm5"
+    chose = bool((result["asTrained"].get("distributed") or {}).get("ep_size"))
+    result["expertsWhole"] = chose
+    result["ok"] = passed(result["corrected"]) and passed(result["asTrained"]) and chose == want_whole
     return result
 
 
