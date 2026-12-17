@@ -96,10 +96,9 @@ jobs:
         if: inputs.relock_engine
         run: |
           docker run --rm -v "$PWD/train:/w" -w /w "$BASE" sh -c '
-            python3 --version &&
-            python3 -m venv /tmp/engine &&
-            /tmp/engine/bin/pip --version &&
-            /tmp/engine/bin/pip install --dry-run --quiet --report /w/engine-report.json --index-url https://download.pytorch.org/whl/cu132 --extra-index-url https://pypi.org/simple -r engine.in'
+            python3 --version && python3 -m pip --version &&
+            python3 -m venv --without-pip /tmp/engine &&
+            python3 -m pip --python /tmp/engine/bin/python3 install --dry-run --quiet --report /w/engine-report.json --index-url https://download.pytorch.org/whl/cu132 --extra-index-url https://pypi.org/simple -r engine.in'
           python3 train/scripts/lock.py --urls train/engine-report.json train/engine.in "$BASE" > train/engine.lock
           cat train/engine.lock
           grep -E "^(torch|vllm|transformers|nvidia-cuda-nvcc) @" train/engine.lock

@@ -40,15 +40,17 @@ RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/trai
 
 # The inference engine (server/engine.py): vLLM in a Python of its own, with
 # the PyTorch it was built for (2.14.0), beside the trainer's (2.15.0, on which
-# training was proven on a GPU). Exact files by sha256 and address
-# (engine.lock, written by the workflow's lock job inside this base). Triton
+# training was proven on a GPU), made without pip (this base's Python has no
+# venv bootstrap) and filled by this base's own pip: exact files by sha256
+# and address (engine.lock, written by the workflow's lock job inside this
+# base). Triton
 # and CUDA's compiler build some of its GPU kernels on the machine, and want
 # a C compiler.
 COPY engine.lock /opt/train/engine.lock
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev && rm -rf /var/lib/apt/lists/* \
- && python3 -m venv /opt/engine \
- && /opt/engine/bin/pip install --no-deps --require-hashes -r /opt/train/engine.lock \
- && /opt/engine/bin/pip check
+ && python3 -m venv --without-pip /opt/engine \
+ && python3 -m pip --python /opt/engine/bin/python3 install --no-deps --require-hashes -r /opt/train/engine.lock \
+ && python3 -m pip --python /opt/engine/bin/python3 check
 
 COPY door /opt/train/door
 COPY trainer /opt/train/trainer
