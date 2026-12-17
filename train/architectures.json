@@ -504,7 +504,6 @@
   "Qwen4MoeForConditionalGeneration",
   "RecurrentGemmaForCausalLM",
   "RobertaForCausalLM",
-  "RobertaPreLayerNormForCausalLM",
   "RwkvForCausalLM",
   "SeedOssForCausalLM",
   "SmolLM3ForCausalLM",

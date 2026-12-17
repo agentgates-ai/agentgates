@@ -153,6 +153,12 @@ class Lora:
         return found
 
 
+# Classes whose no-split layers are in no numbered list, so the trainer
+# finds no layers to spread them by (tests/check_layer_plans.py, Train your
+# AI session 22).
+NO_LAYER_LIST = {"RobertaPreLayerNormForCausalLM"}
+
+
 def spreading(tf: Path) -> set[str]:
     """The classes of every modeling file that names its layers for spreading
     the model across GPUs (a non-empty _no_split_modules on a class there,
@@ -270,7 +276,7 @@ def main() -> None:
         "transformers": version(tf, "__init__.py"),
         "vllm": "0.35.0",
         "trains": sorted(trains),
-        "spreads": sorted(trains & spreading(tf)),
+        "spreads": sorted((trains & spreading(tf)) - NO_LAYER_LIST),
         "expertsWhole": sorted(experts_whole(tf, pf)),
         "serves": {k: serves[k] for k in sorted(serves)},
     }
