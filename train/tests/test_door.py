@@ -406,6 +406,28 @@ class ServedRowTests(unittest.TestCase):
         self.assertEqual([e["completion"] for e in examples], ["one<|im_end|>", "two<|im_end|>"])
         self.assertEqual(examples[1]["prompt"], render(chat["messages"][:4], None, True))
 
+    def test_a_template_that_writes_the_system_message_into_the_last_user_turn_still_trains_as_served(self):
+        def system_in_last_user(messages, tools, add_generation_prompt):
+            """In the shape Mistral 7B v0.3's template has: the system message
+            written into the last user turn alone, no generation prompt."""
+            system = next((m["content"] for m in messages if m["role"] == "system"), None)
+            rest = [m for m in messages if m["role"] != "system"]
+            out = "<s>"
+            for i, m in enumerate(rest):
+                if m["role"] == "user":
+                    out += "[INST] " + (system + "\n\n" if system and i == len(rest) - 1 else "") + m["content"] + "[/INST]"
+                else:
+                    out += " " + (m.get("content") or "").strip() + "</s>"
+            return out
+
+        chat = {"messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"},
+                             {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"}]}
+        first, second = rows.chat_examples([chat], system_in_last_user)
+        # What it reads is what the serving process writes: the system
+        # message in the last user turn; what it learns, the answer alone.
+        self.assertEqual(first, {"prompt": "<s>[INST] SYS\n\nq1[/INST]", "completion": " a1</s>"})
+        self.assertEqual(second, {"prompt": "<s>[INST] q1[/INST] a1</s>[INST] SYS\n\nq2[/INST]", "completion": " a2</s>"})
+
     def test_an_answer_with_nothing_read_before_it_is_refused_at_the_check(self):
         self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "assistant", "content": "alone"}]}), rows.ANSWER_AFTER_READING)
         self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "  "}]}), rows.ANSWER_AFTER_READING)

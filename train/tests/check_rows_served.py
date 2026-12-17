@@ -275,13 +275,13 @@ def main() -> int:
         for name, (repo, revision) in FAMILIES.items():
             try:
                 r = family(name, repo, revision, work, trainer)
-            except Exception as err:  # noqa: BLE001 - said, and failed
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed; the next family still runs
                 r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
             print(json.dumps(r), flush=True)
             results.append(r)
         try:
             r = trl_takes_them(work, trainer)
-        except Exception as err:  # noqa: BLE001 - said, and failed
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed
             r = {"problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
         print(json.dumps({"trl": r}, default=float), flush=True)
         results.append(r)

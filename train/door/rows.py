@@ -158,32 +158,53 @@ def tool_chat_problem(row) -> str | None:
     return None if answers else "a chat needs at least one answer of the assistant (words or a call)"
 
 
+def _answer_after(ctx: list, after: list, tools, render, n: int) -> tuple[str, str] | None:
+    """(what the template writes to begin an answer after the chat `ctx`,
+    what it writes for the answer's messages `after` past that point), or
+    None when it writes `ctx` another way once an answer follows it."""
+    base = render(ctx, tools, False)
+    prompt = render(ctx, tools, True)
+    full = render(ctx + after, tools, False)
+    if not prompt.startswith(base) or not full.startswith(base):
+        return None
+    begun, tail = prompt[len(base):], full[len(base):]
+    if tail.startswith(begun):
+        return begun, tail[len(begun):]
+    # The prompt ends with more than an answer's header (the empty thinking
+    # a template writes when thinking is off): the model answers after it,
+    # as when it is served.
+    marked = render(ctx + [{"role": "assistant", "content": _MARK}], tools, False)
+    at = marked.find(_MARK, len(base))
+    header = marked[len(base):at] if at >= 0 and marked.startswith(base) else None
+    if not header or not begun.startswith(header) or not tail.startswith(header):
+        raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
+    return begun, tail[len(header):]
+
+
 def _answer(before: list, after: list, tools, render, n: int) -> dict:
     """What the model reads before an answer and what it writes, both by its
     own chat template: {"prompt": the chat `before` exactly as the serving
     process writes it (the answer begun, thinking off), "completion": what
     the template writes for the answer's messages `after` past that point}.
-    RowError when a template does not write an answer where its own prompt
-    ends."""
-    base = render(before, tools, False)
+    A template that writes the system message into the last user turn alone
+    (Mistral 7B v0.3's) writes `before` another way once an answer follows
+    it: the answer is then the one it writes after the same turns without
+    the system message, the prompt still the served one. RowError when a
+    template does not write an answer where its own prompt ends."""
     prompt = render(before, tools, True)
-    full = render(before + after, tools, False)
-    if not prompt.startswith(base) or not full.startswith(base):
-        raise RowError(f"row {n}: this model's chat template does not write the same chat the same way twice, so an answer cannot be told from what it read")
-    begun, tail = prompt[len(base):], full[len(base):]
-    if tail.startswith(begun):
-        answer = tail[len(begun):]
-    else:
-        # The prompt ends with more than an answer's header (the empty
-        # thinking a template writes when thinking is off): the model
-        # answers after it, as when it is served.
-        marked = render(before + [{"role": "assistant", "content": _MARK}], tools, False)
-        at = marked.find(_MARK, len(base))
-        header = marked[len(base):at] if at >= 0 else None
-        if not header or not begun.startswith(header) or not tail.startswith(header):
-            raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
-        answer = tail[len(header):]
-    return {"prompt": prompt, "completion": answer.rstrip()}
+    plain = [m for m in before if m.get("role") != "system"]
+    for ctx in ([before, plain] if plain and len(plain) < len(before) else [before]):
+        try:
+            got = _answer_after(ctx, after, tools, render, n)
+        except RowError:
+            raise
+        except Exception:  # noqa: BLE001 - a template that refuses this chat: the next way, else words below
+            if ctx is before:
+                raise
+            got = None
+        if got is not None and prompt.endswith(got[0]):
+            return {"prompt": prompt, "completion": got[1].rstrip()}
+    raise RowError(f"row {n}: this model's chat template does not write the same chat the same way twice, so an answer cannot be told from what it read")
 
 
 def _turns(value, role: str) -> list[dict]:
