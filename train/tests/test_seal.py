@@ -593,7 +593,8 @@ class OwnHttpsKeyTests(unittest.TestCase):
                 ctx.check_hostname = False
                 ctx.load_verify_locations(cadata=made.cert_pem.decode())
                 conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
-                path = f"/key?tls={made.pin}"
+                # The owner's call names this machine by its https key's pin.
+                path = f"/key?tls={made.pin}&for={made.pin}"
                 conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
                 res = conn.getresponse()
                 body = json.loads(res.read())
@@ -681,7 +682,8 @@ class OwnHttpsKeyTests(unittest.TestCase):
                 ctx.check_hostname = False
                 ctx.load_verify_locations(cadata=made.cert_pem.decode())
                 conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
-                path = f"/key?tls={made.pin}"
+                # The owner's call names this machine by its https key's pin.
+                path = f"/key?tls={made.pin}&for={made.pin}"
                 conn.request("GET", path, headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))})
                 res = conn.getresponse()
                 body = json.loads(res.read())
