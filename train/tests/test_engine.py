@@ -100,8 +100,9 @@ class TokensPrompt(dict):
 
 
 class LoRARequest:
-    def __init__(self, lora_name, lora_int_id, lora_path):
+    def __init__(self, lora_name, lora_int_id, lora_path, is_3d_lora_weight=False):
         self.lora_path = lora_path
+        self.is_3d_lora_weight = is_3d_lora_weight
 
 
 @dataclasses.dataclass
@@ -339,8 +340,10 @@ class ServedTests(unittest.TestCase):
             return str(folder)
         fused = adapter(["base_model.model.model.layers.1.mlp.experts.lora_A.weight", "base_model.model.model.layers.1.self_attn.q_proj.lora_A.weight"])
         plain = adapter(["base_model.model.model.layers.1.self_attn.q_proj.lora_A.weight", "base_model.model.model.layers.1.mlp.experts.3.up_proj.lora_A.weight"])
-        self.assertTrue(self.served(method="lora", path=fused).engine.args.enable_mixed_moe_lora_format)
-        self.assertFalse(self.served(method="lora", path=plain).engine.args.enable_mixed_moe_lora_format)
+        s = self.served(method="lora", path=fused)
+        self.assertEqual((s.engine.args.enable_mixed_moe_lora_format, s.lora.is_3d_lora_weight), (True, True), "the engine's format and the request's flag, both")
+        s = self.served(method="lora", path=plain)
+        self.assertEqual((s.engine.args.enable_mixed_moe_lora_format, s.lora.is_3d_lora_weight), (False, False))
 
     def test_a_rank_beyond_the_engines_room_is_said(self):
         folder = Path(tempfile.mkdtemp())

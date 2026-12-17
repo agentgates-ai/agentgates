@@ -168,6 +168,8 @@ def lora_rank(folder: Path) -> int:
 # A key of an adapter's weights on a mixture's routed experts as one
 # fused weight (PEFT trains them for the Mixtral and Qwen2-MoE families,
 # GLM-4.5 Air among them): "...mlp.experts.lora_A...", no expert's number.
+# vLLM reads such an adapter with its mixed format on the engine and
+# is_3d_lora_weight on the adapter's request, both.
 FUSED_EXPERTS = re.compile(r"\.experts\.(?!\d)")
 
 
@@ -275,7 +277,10 @@ class Served:
         if self.method == "lora":
             self.rank = room_for(lora_rank(Path(spec["path"])))
             self.fused_experts = adapter_has_fused_experts(Path(spec["path"]))
-            self.lora = api["LoRARequest"](lora_name="owner", lora_int_id=1, lora_path=spec["path"])
+            # An adapter with fused experts says so on its request too, beside
+            # the engine's mixed format (vLLM reads both).
+            self.lora = api["LoRARequest"](lora_name="owner", lora_int_id=1, lora_path=spec["path"],
+                                           **({"is_3d_lora_weight": True} if self.fused_experts else {}))
         self.engine = None
 
     # ── the engine ──────────────────────────────────────────────────────────
