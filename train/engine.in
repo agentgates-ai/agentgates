@@ -8,3 +8,6 @@ vllm==0.35.0
 # needs to compile, so FlashInfer would try and fail on the machine. Without
 # one, vLLM turns FlashInfer off and serves with its own compiled kernels
 # (the image's build, 2026-12-17: "FlashInfer kernels are disabled").
+# Serving at 4 bits (vLLM reads the weights through bitsandbytes, adapters on
+# them): the same bitsandbytes as the trainer's.
+bitsandbytes==0.50.2

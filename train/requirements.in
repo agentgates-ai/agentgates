@@ -10,3 +10,6 @@ huggingface-hub==2.5.0
 # The door's seal (sealed weights): ML-KEM-1024, X25519, HKDF-SHA-512 and
 # AES-256-GCM on OpenSSL (pyca/cryptography, ML-KEM in its wheels since 48.0.0).
 cryptography==51.0.1
+# 4-bit training (an adapter on weights read at 4 bits): bitsandbytes, whose
+# wheel carries its CUDA 13.2 build beside the others.
+bitsandbytes==0.50.2
