@@ -492,6 +492,45 @@ class QuantizeTests(EngineDoorCase):
         self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 8 bits")
         self.assertIn('"quantization": "fp8"', self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
 
+    def test_four_bit_weights_are_read_by_transformers(self):
+        # This image's engine reads weights at 8 bits at most (vLLM 0.35's
+        # bitsandbytes is a plugin it does not hold): 4 bits go to
+        # transformers, and the engine alone is refused in words.
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
+        self.assertEqual((status, body["code"]), (400, "bad_engine"))
+        self.post("/serve", {"model": "toy-1b"})
+        whole = self.wait_serving()["identity"]
+        self.call("DELETE", "/serve")
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"], s["asked"].get("quantize")), ("ready", 1, "4bit"), s)
+        self.assertIn("4 bits", s["engineWhy"])
+        self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 4 bits")
+
+    def test_a_model_its_gpus_hold_only_at_4_bits_is_read_so_with_nothing_asked(self):
+        # 27 billion parameters on one 24 GB card: about 59 GB at full width,
+        # about 18 at 4 bits (the second model's review of session 21,
+        # finding 6: a model trained at 4 bits is served on its card).
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0]["params"] = 27_000_000_000
+        self.door.models.catalog = catalog
+        self.door.serving.gpus = [{"name": "NVIDIA GeForce RTX 4090", "memoryGb": 24}]
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s.get("bits"), s["slots"]), ("ready", 4, 1), s)
+        self.assertNotIn("quantize", s["asked"], "what the owner asked stays as asked")
+        # The same ask again is the same serving (rent out asks nothing).
+        status, body = self.post("/serve", {"model": "toy-1b"})
+        self.assertEqual(status, 202, body)
+        # A mixture of experts is never read at 4 bits.
+        self.call("DELETE", "/serve")
+        catalog["models"][0]["moe"] = True
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertIsNone(s.get("bits"), s)
+
 
 if __name__ == "__main__":
     unittest.main()

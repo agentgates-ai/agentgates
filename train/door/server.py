@@ -45,8 +45,10 @@ minutes. A call with a body names the body's sha256 in its query, so the
 signature covers the body too. An owner's call names the machine it is for
 in its query, under the same signature: for=<the pin of the door's https
 key> where the door serves its own https, for=<the machine's app id> behind
-a provider's gateway. A call named for another machine, or for none, is
-refused, so a call one machine's host saw is answered on no other.
+a provider's gateway. A call named for another machine is refused, so a
+call one machine's host saw is answered on no other; one that names a
+machine twice, or holds a "#", is refused too. A call that names none (a
+CLI from before this image) is answered as before.
 
 Where the door serves its own https (a machine with no gateway in front of
 it, tlsdoor.py), a call may name the https key it sees in its query
@@ -809,29 +811,34 @@ class Handler(BaseHTTPRequestHandler):
         if not agauth.signature_holds(claims, self.command, self.path):
             self.refuse(401, "the signature does not hold for this call", "bad_signature")
             return None
+        # A call names the machine it is for at most once, and holds no
+        # fragment: a path the caller was handed (a job id, a file name) that
+        # carried a name of its own, or a "#" that hides the name added after
+        # it, names no machine twice here (the second model's review of
+        # session 21, finding 1).
+        named = parse_qs(urlsplit(self.path).query).get("for") or []
+        if "#" in self.path or len(named) > 1:
+            self.refuse(400, "this call names its machine more than once, or holds a #: nothing in it was done", "bad_machine_name")
+            return None
+        named_for = named[0] if named else None
         # An owner's call names the machine it is for, under its signature:
-        # one named for another machine, or for none, is refused before its
-        # nonce is taken, so a call another machine's host saw is spent there
-        # alone.
-        if signer == "owner":
+        # one named for another machine is refused before its nonce is taken,
+        # so a call another machine's host saw is spent there alone. One that
+        # names none is a CLI from before train 0.11.0, answered as before
+        # (its owner's calls are as open to a replay as they were; a newer
+        # CLI's name cannot be taken off a call it signed).
+        if signer == "owner" and named_for is not None:
             names = self.door.own_names()
             if names is None:
                 self.refuse(503, "this machine has not read its own name from its quote service yet: ask again in a minute", "machine_name_unknown")
                 return None
-            if names:
-                named_for = (parse_qs(urlsplit(self.path).query).get("for") or [None])[0]
-                if named_for is None:
-                    self.refuse(403, "this machine answers only calls signed for it, and this one names no machine: update the Agentgates CLI "
-                                "(agentgates update), then run it again", "machine_unnamed")
-                    return None
-                if named_for not in names:
-                    self.refuse(403, "this call is signed for another machine", "wrong_machine")
-                    return None
+            if names and named_for not in names:
+                self.refuse(403, "this call is signed for another machine", "wrong_machine")
+                return None
         # A call of the AI door names the machine it is for, under its
         # signature: one named for another machine is refused before its nonce
         # is taken, so its host cannot spend it here.
         if self.door.machine_name is not None and self.door.rent is not None and who == self.door.rent:
-            named_for = (parse_qs(urlsplit(self.path).query).get("for") or [None])[0]
             if named_for != self.door.machine_name:
                 self.refuse(403, "this call is signed for another machine", "wrong_machine")
                 return None

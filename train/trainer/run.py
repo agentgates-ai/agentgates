@@ -170,6 +170,24 @@ def tool_rows(rows: list[dict], path: str, limit: int, what: str = "train on") -
     return kept, {"chats": len(rows), "examples": len(examples), "left_out": over, "longest_tokens": longest}
 
 
+def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int]:
+    """Rows whose prompt and completion fit `limit` tokens (the base model's
+    own tokenizer), and how many were left out. A row of messages is counted
+    by its text."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+
+    def text_of(r: dict) -> str:
+        if "messages" in r:
+            return "\n".join(str(m.get("content") or "") for m in r["messages"] if isinstance(m, dict))
+        p, c = r.get("prompt", ""), r.get("completion", "")
+        return (p if isinstance(p, str) else json.dumps(p)) + (c if isinstance(c, str) else json.dumps(c))
+
+    kept = [r for r in rows if len(tok(text_of(r), add_special_tokens=False)["input_ids"]) + 16 <= limit]
+    return kept, len(rows) - len(kept)
+
+
 def reward_rows(rows: list[dict]) -> list[dict]:
     """The prompt with the answer's format said once, and the outcomes as
     JSON text (a column of objects with different labels does not fit one
@@ -295,11 +313,21 @@ def main(job_path: str) -> None:
         train = reward_rows(train)
         evals = reward_rows(evals) if evals else None
     tools_record = None
+    # At 4 bits the GPU holds the weights and a row of about this many tokens
+    # (the door's estimate, hub.py token_bytes): a longer row is left out,
+    # said, never run out of memory on (proof 2b, session 21).
+    budget = int(job.get("tokens") or 0) if bits == 4 else 0
+    if budget and goal != "imitate" and int(s["max_length"]) > budget:
+        s["max_length"] = budget
+        say(f"at 4 bits this GPU holds rows of about {budget} tokens: \"max_length\" is {budget}")
     if goal == "imitate" and any(R.has_tools(r) for r in train + (evals or [])):
         # Long chats: one a step unless the settings say otherwise, and no
         # example cut short.
         named = job.get("settings", {})
         limit = int(named.get("max_length") or R.TOOL_ROW_TOKENS)
+        if budget and limit > budget:
+            limit = budget
+            say(f"at 4 bits this GPU holds rows of about {budget} tokens: longer ones are left out")
         chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
             Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
         train, tools_record = tool_rows(train, chat_path, limit)
@@ -317,6 +345,15 @@ def main(job_path: str) -> None:
             s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
             if s["epochs"] > 1:
                 say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
+    if budget and goal == "imitate" and tools_record is None:
+        train, over = fit_rows(train, job["base"]["path"], budget)
+        if evals:
+            evals, _ = fit_rows(evals, job["base"]["path"], budget)
+        if over:
+            say(f"at 4 bits this GPU holds rows of about {budget} tokens: {over} longer were left out")
+        if not train:
+            raise SystemExit(f"no row fits {budget} tokens, the longest this GPU holds at 4 bits beside the weights: a machine with a larger GPU trains them")
+        s["max_length"] = min(int(s["max_length"]), budget)
     say(f"{len(train)} rows to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
     # A short run with a warm-up spends its first step at a learning rate of
     # zero (a run of one step learns nothing): under 34 steps there is none,

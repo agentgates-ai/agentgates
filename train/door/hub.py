@@ -57,6 +57,11 @@ LAYERS_HELD = 2
 # the first run of each size on its card is what proves it.
 FOUR_BIT_BYTES = 0.6
 BITS = (4, 16)
+# Beside its weights read at 4 bits, a GPU holds a row of at least this many
+# tokens, or the model is not said to fit it at 4 bits: proof 2b (session 21,
+# Qwen3.8 27B on one 24 GB card) trained rows of 100 tokens at a peak of 19.2
+# GB and ran out of memory on one of 4,000.
+FOUR_BIT_MIN_TOKENS = 1024
 # Checkpoints kept at fewer bits that the trainer opens at full width (TRL
 # dequantizes them): any other quantized checkpoint needs a library the image
 # does not hold.
@@ -237,6 +242,8 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "params": params if isinstance(params, int) else None,
         "bytes": sum(f["size"] for f in files), "weights_bytes": weights,
         "layers": t.get("num_hidden_layers") if isinstance(t.get("num_hidden_layers"), int) else None,
+        "vocab": t.get("vocab_size") if isinstance(t.get("vocab_size"), int) else None,
+        "hidden": t.get("hidden_size") if isinstance(t.get("hidden_size"), int) else None,
         "quantized": quant, "moe": is_moe(config), "listed": False, **support,
         "files": sorted(files, key=lambda f: f["name"]),
     }
@@ -269,15 +276,33 @@ def four_bit_problem(entry: dict) -> str | None:
     return None
 
 
+def token_bytes(entry: dict) -> int:
+    """A row's GPU memory per token while it trains, an estimate: its word
+    scores over the whole vocabulary (in 16 and 32 bits, and their
+    gradients, 12 bytes a word) and each layer's kept input, twice over.
+    Unknown sizes are guessed from the parameters (a 152,000-word vocabulary,
+    a width from 12 x layers x width squared)."""
+    vocab = entry.get("vocab") if isinstance(entry.get("vocab"), int) and entry.get("vocab") > 0 else 152_000
+    layers = entry.get("layers") if isinstance(entry.get("layers"), int) and entry.get("layers") > 0 else 48
+    hidden = entry.get("hidden") if isinstance(entry.get("hidden"), int) and entry.get("hidden") > 0 else None
+    if hidden is None:
+        params = entry.get("params") if isinstance(entry.get("params"), int) and entry.get("params") > 0 else train_bytes(entry) // 2
+        hidden = max(1024, int((params / (12 * layers)) ** 0.5))
+    return 12 * vocab + 4 * hidden * layers
+
+
 def four_bit_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     """An adapter on the weights read at 4 bits, on one GPU (the first of a
-    machine's), or None when it does not fit or the model is not dense."""
+    machine's), or None when it does not fit with room for a row of
+    FOUR_BIT_MIN_TOKENS, or the model is not dense. `tokens`: about the
+    longest row the GPU holds beside the weights."""
     if not gpus_gb or four_bit_problem(entry):
         return None
     need = four_bit_bytes(entry) * LORA_ROOM
-    if need > gpus_gb[0] * 1e9:
+    tokens = int((gpus_gb[0] * 1e9 - need) // token_bytes(entry))
+    if tokens < FOUR_BIT_MIN_TOKENS:
         return None
-    return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1)}
+    return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
 
 
 def four_bit_bytes(entry: dict) -> int:

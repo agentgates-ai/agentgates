@@ -636,7 +636,11 @@ class DoorTests(DoorCase):
         spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}
         status, body = self.post_json("/jobs/check", spec)
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["job"]["parallel"], {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2})
+        self.assertEqual(body["job"]["parallel"], {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2, "tokens": 1024})
+        # A row longer than the GPU holds beside the weights: refused at the check.
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"max_length": 4096}})
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        self.assertIn("a row of about 1024 tokens", body["error"])
         # 16 asked: never at 4 bits, and the refusal says what 4 bits would need.
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 16}})
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
@@ -889,9 +893,20 @@ class OwnHttpsDoorTests(unittest.TestCase):
     def test_an_owners_call_answers_only_on_the_machine_it_names(self):
         # Named for this machine by its https key's pin: answered.
         self.assertEqual(self.call("GET", "/status")[0], 200)
-        # Named for another machine, or for none: refused, and the nonce of
-        # a refused call is not spent, so the refusal is the same each time.
-        for path, code in (("/status", "machine_unnamed"), ("/status?for=t1" + "cd" * 32, "wrong_machine"), ("/status?for=" + "ab" * 20, "wrong_machine")):
+        # Named for another machine: refused, and the nonce of a refused call
+        # is not spent, so the refusal is the same each time. Named twice (a
+        # path the caller was handed that carried a name of its own, plain or
+        # encoded), or holding a "#" that would hide the name after it:
+        # refused too (the review of session 21, finding 1).
+        other, app = "t1" + "cd" * 32, "ab" * 20
+        for path, status, code in (
+            (f"/status?for={other}", 403, "wrong_machine"),
+            (f"/status?for={app}", 403, "wrong_machine"),
+            (f"/jobs/j_0?for={other}&z=&for={self.PIN}", 400, "bad_machine_name"),
+            (f"/jobs/j_0?fo%72={other}&for={self.PIN}", 400, "bad_machine_name"),
+            (f"/status?for={other}#&for={self.PIN}", 400, "bad_machine_name"),
+            (f"/status?z=1#&for={self.PIN}", 400, "bad_machine_name"),
+        ):
             header = agauth.header_for(OWNER_KEY, "GET", path, int(time.time()))
             for _ in range(2):
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -899,7 +914,9 @@ class OwnHttpsDoorTests(unittest.TestCase):
                 res = conn.getresponse()
                 body = json.loads(res.read())
                 conn.close()
-                self.assertEqual((res.status, body["code"]), (403, code), path)
+                self.assertEqual((res.status, body["code"]), (status, code), path)
+        # Named for none: a CLI from before train 0.11.0, answered as before.
+        self.assertEqual(self.call("GET", "/status", named_ok=False)[0], 200)
         # The name is under the signature: one added after signing breaks it.
         header = agauth.header_for(OWNER_KEY, "GET", "/status", int(time.time()))
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -1094,6 +1111,25 @@ class PlainDoorTests(DoorCase):
             if left_behind.poll() is None:
                 left_behind.kill()
 
+    def test_a_job_whose_model_is_more_than_the_machine_moves_or_holds_is_refused_before_it_starts(self):
+        # Read at 4 bits a model's files are about three times what its GPU
+        # holds: a 27B model's 56 GB on a machine that moves 40 GB failed
+        # after its fetch began (the second model's review of session 21,
+        # finding 2). Now refused at the check, in words.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0]["files"][1]["size"] = 3_000_000_000
+        self.door.models.catalog = catalog
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "data_cap"), body)
+        self.assertIn("files are 3 GB to fetch", body["error"])
+        # A disk too small: the same, before anything runs.
+        catalog["models"][0]["files"][1]["size"] = 10**15
+        self.door.meter = None
+        self.door.models.meter = None
+        status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "disk_full"), body)
+
     def test_it_moves_at_most_the_data_its_price_covers(self):
         from door.models import DataMeter
         # The machine's network counters, moved by the test: a cap of 1,500 bytes.
@@ -1238,9 +1274,16 @@ class PlainDoorTests(DoorCase):
             # The owner's own calls name this machine by its https key's pin
             # (Train your AI session 21): another machine's, or none, refused.
             self.assertEqual(call("GET", f"/status?for={self.PIN}", OWNER_KEY)[0], 200)
-            for path, code in (("/status", "machine_unnamed"), ("/status?for=compute-abc123", "wrong_machine"), ("/status?for=t1" + "ee" * 32, "wrong_machine")):
+            for path, code in (("/status?for=compute-abc123", "wrong_machine"), ("/status?for=t1" + "ee" * 32, "wrong_machine")):
                 status, body = call("GET", path, OWNER_KEY)
                 self.assertEqual((status, body["code"]), (403, code), path)
+            # Named for none (a CLI before train 0.11.0): answered as before.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/status", headers={"X-Wallet-Auth": agauth.header_for(OWNER_KEY, "GET", "/status", int(time.time()))})
+            res = conn.getresponse()
+            res.read()
+            conn.close()
+            self.assertEqual(res.status, 200)
         finally:
             server.shutdown()
             server.server_close()
@@ -1315,7 +1358,7 @@ class GatewayMachineNameTests(unittest.TestCase):
         door = self.door(app_id="0x" + self.APP.upper())
         self.assertEqual(door.own_names(), {self.APP})
         got = self.run_calls(door, [f"/status?for={self.APP}", "/status", "/status?for=" + "1f" * 20])
-        self.assertEqual(got, [(200, None), (403, "machine_unnamed"), (403, "wrong_machine")])
+        self.assertEqual(got, [(200, None), (200, None), (403, "wrong_machine")])
         with self.assertRaises(SystemExit):
             self.door(app_id="not an app id")
 
@@ -1333,14 +1376,15 @@ class GatewayMachineNameTests(unittest.TestCase):
         door._app_id_from_service = True
         server_mod.S.dstack_call = fake
         try:
-            # Not said yet: owner calls wait for it (refused, nothing done).
+            # Not said yet: an owner's call that names the machine waits for it
+            # (refused, nothing done).
             self.assertIsNone(door.own_names())
             self.assertEqual(self.run_calls(door, [f"/status?for={self.APP}"]), [(503, "machine_name_unknown")])
             door._app_id_asked = 0.0
             self.assertEqual(door.own_names(), {self.APP})
             self.assertEqual(door.own_names(), {self.APP})
             self.assertEqual(asked, ["/Info", "/Info"])
-            self.assertEqual(self.run_calls(door, [f"/status?for={self.APP}", "/status"]), [(200, None), (403, "machine_unnamed")])
+            self.assertEqual(self.run_calls(door, [f"/status?for={self.APP}", "/status", "/status?for=" + "1f" * 20]), [(200, None), (200, None), (403, "wrong_machine")])
         finally:
             server_mod.S.dstack_call = real
 

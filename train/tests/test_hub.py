@@ -138,7 +138,14 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for(entry(27), [24, 24], bits=16))
         # Where nothing at full width fits, an adapter on the weights read at
         # 4 bits, on one GPU (Train your AI session 21).
-        self.assertEqual(hub.plan_for(entry(27), [24, 24]), {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2})
+        self.assertEqual(hub.plan_for(entry(27), [24, 24]), {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 20.2, "tokens": 1024})
+        # Beside the weights, room for a row of 1,024 tokens at least: Qwen3.8
+        # 27B's vocabulary of 248,320 words leaves a 24 GB card about 740
+        # (proof 2b ran out of memory on a row of 4,000), a 32 GB one 2,560.
+        qwen27 = {"params": 27_781_427_952, "vocab": 248320, "hidden": 5120, "layers": 64}
+        self.assertIsNone(hub.plan_for(qwen27, [24]))
+        self.assertEqual(hub.plan_for(qwen27, [32])["tokens"], 2560)
+        self.assertEqual(hub.token_bytes(qwen27), 12 * 248320 + 4 * 5120 * 64)
         self.assertEqual(hub.plan_for(entry(8), [24, 24])["parallel"], "replica")
         self.assertIsNone(hub.plan_for(entry(70, 80), [80, 80], bits=16))
         self.assertEqual(hub.plan_for(entry(70, 80), [80, 80])["bits"], 4)
@@ -160,7 +167,7 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for({"params": 14_768_307_200, "architecture": "LlavaForConditionalGeneration", "layers": 40}, [22, 22], bits=16))
         # 4 bits: asked even where full width fits; never for every weight, a
         # mixture of experts, or a checkpoint kept at 8 bits; one GPU's room.
-        self.assertEqual(hub.plan_for(entry(8), [80], bits=4), {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 6.0})
+        self.assertEqual({k: v for k, v in hub.plan_for(entry(8), [80], bits=4).items() if k != "tokens"}, {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 6.0})
         self.assertIsNone(hub.plan_for(entry(8), [80], "full", bits=4))
         self.assertIsNone(hub.plan_for({**entry(27), "moe": True}, [24]))
         self.assertIn("experts", hub.four_bit_problem({**entry(27), "moe": True}))

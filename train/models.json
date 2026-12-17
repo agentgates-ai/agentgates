@@ -18,6 +18,9 @@
    "architecture": "Qwen3ForCausalLM",
    "model_type": "qwen3",
    "params": 4022468096,
+   "vocab": 151936,
+   "hidden": 2560,
+   "layers": 36,
    "bytes": 8060915998,
    "fits": [
     "1xh100",
@@ -131,6 +134,9 @@
    "architecture": "Qwen3MoeForCausalLM",
    "model_type": "qwen3_moe",
    "params": 30532122624,
+   "vocab": 151936,
+   "hidden": 2048,
+   "layers": 48,
    "bytes": 61084261393,
    "fits": [
     "1xh100",
@@ -298,6 +304,9 @@
    "architecture": "Qwen3ForCausalLM",
    "model_type": "qwen3",
    "params": 32762123264,
+   "vocab": 151936,
+   "hidden": 5120,
+   "layers": 64,
    "bytes": 65540296908,
    "fits": [
     "1xrtxpro6000",
@@ -463,6 +472,9 @@
    "architecture": "Qwen3_5ForConditionalGeneration",
    "model_type": "qwen3_5",
    "params": 27781427952,
+   "vocab": 248320,
+   "hidden": 5120,
+   "layers": 64,
    "bytes": 55586105445,
    "fits": [
     "1xh100",
@@ -655,6 +667,9 @@
    "architecture": "Qwen3_5MoeForConditionalGeneration",
    "model_type": "qwen3_5_moe",
    "params": 35951822704,
+   "vocab": 248320,
+   "hidden": 2048,
+   "layers": 40,
    "bytes": 71926857572,
    "fits": [
     "1xrtxpro6000",

@@ -145,7 +145,12 @@ def entry_for(spec: dict) -> dict:
         "id": spec["id"], "name": spec["name"], "maker": spec["maker"], "repo": spec["repo"], "revision": revision,
         "license": {"spdx": spdx, "file": lic_name, "sha256": hashlib.sha256(text).hexdigest(), "first_line": first[:80]},
         "architecture": (config.get("architectures") or [None])[0], "model_type": config.get("model_type"),
-        "params": params, "bytes": total, "fits": fits, "full_fits": full, "about": spec["about"],
+        "params": params,
+        # Its text part's sizes: a row's memory per token when trained (the
+        # door's hub.py token_bytes).
+        "vocab": (config.get("text_config") or config).get("vocab_size"), "hidden": (config.get("text_config") or config).get("hidden_size"),
+        "layers": (config.get("text_config") or config).get("num_hidden_layers"),
+        "bytes": total, "fits": fits, "full_fits": full, "about": spec["about"],
         # A mixture of experts: adapters take no dropout there (PEFT wraps its
         # fused experts, and refuses dropout on them).
         "moe": "moe" in str(config.get("model_type", "")) or "moe" in str((config.get("text_config") or {}).get("model_type", "")),

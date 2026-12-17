@@ -109,6 +109,9 @@ GONE_POLL_S = 1.0
 # the engine alone, or transformers alone.
 ENGINES = ("auto", "vllm", "transformers")
 # How many chats the engine answers at once. More wait their turn.
+# A model's weights and a tenth more for what serving holds beside them,
+# when deciding whether the GPUs hold it at full width.
+SERVE_ROOM = 1.1
 ENGINE_SLOTS = 16
 # The most an owner may ask the engine to read in one chat (prompt and
 # answer), and the least.
@@ -451,9 +454,11 @@ class Serving:
         quantize = spec.get("quantize")
         if quantize not in (None, "fp8", "4bit"):
             raise ServeError('"quantize" is "fp8": the engine reads the weights at 8 bits, faster on GPUs that have 8-bit units (RTX PRO 6000, RTX 5090, RTX 4090, H100, H200, B200, B300), its answers close to the full weights\' and not the same; '
-                             'or "4bit": the weights read at 4 bits, for a model its GPU cannot hold at 8 (the engine reads them so, and transformers too), its answers further from the full weights\'', code="bad_engine")
+                             'or "4bit": transformers reads them at 4 bits, for a model its GPU cannot hold at 8, one chat at a time, its answers further from the full weights\'', code="bad_engine")
         if quantize == "fp8" and engine == "transformers":
             raise ServeError('"quantize": "fp8" is the engine\'s: transformers reads the weights whole, or at 4 bits ("4bit")', code="bad_engine")
+        if quantize == "4bit" and engine == "vllm":
+            raise ServeError('"quantize": "4bit" is served by transformers: this image\'s engine reads weights at 8 bits at most ("engine": "auto" or "transformers")', code="bad_engine")
         out = {"engine": engine, "eager": eager, "context": context}
         if quantize:
             out["quantize"] = quantize
@@ -515,6 +520,21 @@ class Serving:
             return msg
         return None
 
+    def four_bits_needed(self, target: dict) -> bool:
+        """Whether this model is read at 4 bits with nothing asked: a dense
+        base whose weights at full width do not fit the machine's GPUs, and
+        at 4 bits do (an adapter trained at 4 bits on a small card is served
+        on that card; the second model's review of session 21, finding 6)."""
+        if not self.gpus or not target.get("base"):
+            return False
+        entry = self.models.entry(target["base"])
+        if entry is None or hub.four_bit_problem(entry):
+            return False
+        total = sum(float(g.get("memoryGb") or 0) for g in self.gpus) * 1e9
+        if not total:
+            return False
+        return hub.train_bytes(entry) * SERVE_ROOM > total and hub.four_bit_bytes(entry) * SERVE_ROOM <= total
+
     def engine_refusal(self, target: dict) -> str | None:
         """Why the inference engine does not serve this model, or None."""
         if self.engine is None:
@@ -539,6 +559,8 @@ class Serving:
         not among them (None when it is first)."""
         if asked["engine"] == "transformers":
             return [("transformers", self.worker)], "transformers was asked for"
+        if asked.get("quantize") == "4bit":
+            return [("transformers", self.worker)], "the weights are read at 4 bits, which this image's engine does not do"
         refusal = self.engine_refusal(target)
         if refusal:
             return [("transformers", self.worker)], refusal
@@ -610,8 +632,13 @@ class Serving:
             # Its fingerprint, from the files it is about to load.
             self._set(phase="reading the model's files")
             files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
-            identity = identity_of(state["model"], target, state["thinking"], files, (state.get("asked") or {}).get("quantize"))
-            asked = state.get("asked") or {"engine": "auto", "eager": False, "context": None}
+            asked = dict(state.get("asked") or {"engine": "auto", "eager": False, "context": None})
+            # Read at 4 bits with nothing asked when only so the GPUs hold it:
+            # said in the serving state, apart from what the owner asked.
+            if not asked.get("quantize") and asked.get("engine") != "vllm" and self.four_bits_needed(target):
+                asked["quantize"] = "4bit"
+                self._set(bits=4, phase="the weights at full width do not fit this machine's GPUs: reading them at 4 bits")
+            identity = identity_of(state["model"], target, state["thinking"], files, asked.get("quantize"))
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,

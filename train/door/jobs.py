@@ -332,6 +332,11 @@ class Jobs:
         if entry is not None and entry.get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
         parallel = self._parallel_for(base, entry, settings) if goal != "code" and entry is not None and self.gpus else None
+        if entry is not None:
+            self._room_for(base, entry, settings)
+        if parallel and parallel.get("bits") == 4 and parallel.get("tokens") and settings.get("max_length", 0) > parallel["tokens"]:
+            raise JobError(f'at 4 bits this machine\'s GPU holds a row of about {parallel["tokens"]} tokens beside {base}\'s weights, and "max_length" asks '
+                           f'{settings["max_length"]}: a machine with a larger GPU trains such rows', 409, "rows_too_long")
         if start_from and start_from.get("method") == "lora" and settings.get("method") == "full" and goal != "code":
             raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
         return {
@@ -388,6 +393,33 @@ class Jobs:
         four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits ("bits": 4)'
         raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "
                        "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
+
+    def _room_for(self, base: str, entry: dict, settings: dict) -> None:
+        """JobError when the base model still to be fetched is more than this
+        machine may move (a plain machine's data cap) or hold (its disk, with
+        room for what training writes): said before the job starts, never
+        after hours of it (the second model's review of session 21, finding
+        2: read at 4 bits, a model's files are about three times what the GPU
+        holds)."""
+        try:
+            missing = self.models._missing(entry)
+        except (OSError, KeyError, TypeError):
+            return
+        if missing <= 0:
+            return
+        meter = getattr(self.models, "meter", None)
+        if meter is not None and meter.sync() + missing > meter.cap:
+            raise JobError(f"{base}'s files are {missing / 1e9:.0f} GB to fetch, and " + meter.words(missing), 409, "data_cap")
+        # What training writes beside the model: every weight trained writes
+        # a model as large again; an adapter, little.
+        writes = missing if settings.get("method") == "full" else 2_000_000_000
+        try:
+            free = shutil.disk_usage(self.models.root).free
+        except OSError:
+            return
+        if missing + writes > free:
+            raise JobError(f"{base}'s files are {missing / 1e9:.0f} GB to fetch and training writes about {writes / 1e9:.0f} GB more, "
+                           f"and this machine's disk has {free / 1e9:.0f} GB free: a machine with a larger disk trains it", 409, "disk_full")
 
     def _check_from(self, model, goal: str, base) -> dict | None:
         """A model opened on this machine (POST /sealed/<model>/open) to start
@@ -531,7 +563,8 @@ class Jobs:
                 if plan.get("parallel") == "shard":
                     self._log(job_id, f"it is spread across the machine's {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)")
                 if plan.get("bits") == 4:
-                    self._log(job_id, f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
+                    self._log(job_id, f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)"
+                              + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:
@@ -570,6 +603,8 @@ class Jobs:
                 "gpus": len(self.gpus),
                 "parallel": (job.get("parallel") or {}).get("parallel"),
                 "bits": (job.get("parallel") or {}).get("bits") or 16,
+                # At 4 bits: about the longest row the GPU holds beside the weights.
+                **({"tokens": (job.get("parallel") or {}).get("tokens")} if (job.get("parallel") or {}).get("tokens") else {}),
                 "image": self.version,
                 "from": job.get("from"),
             }
