@@ -686,9 +686,11 @@ def main() -> None:
             record = None
             if job["state"] == "done":
                 got_status, data = client.raw("GET", f"/jobs/{job['id']}/outputs/model.json")
-                record = json.loads(data).get("tools") if got_status == 200 else None
-            # Six turns of two answers and two plain chats of one: 14 examples.
-            ok = job["state"] == "done" and record and record.get("chats") == 8 and record.get("examples") == 14 and record.get("left_out") == 0
+                record = json.loads(data).get("examples") if got_status == 200 else None
+            # Six turns of two answers and two plain chats of one: 14
+            # examples, each written as the model is served.
+            ok = (job["state"] == "done" and record and record.get("rows") == 8 and record.get("examples") == 14 and record.get("left_out") == 0
+                  and record.get("written") == "the model's own chat template, as it is served")
             results.append(f"{model:40} turns    {job['state']:7} {record} loss {job.get('loss')} {time.time() - t:.0f} s")
             if not ok:
                 logs = client.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"]
