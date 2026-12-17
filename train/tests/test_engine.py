@@ -311,6 +311,7 @@ class ServedTests(unittest.TestCase):
         (folder / "adapter_config.json").write_text(json.dumps({"r": 24, "rank_pattern": {"q_proj": 40}}))
         s = self.served(method="lora", path=str(folder))
         self.assertEqual((s.engine.args.enable_lora, s.engine.args.max_lora_rank), (True, 64), "room for its largest rank")
+        self.assertEqual((s.engine.args.model, s.engine.args.tokenizer), ("/models/toy", "/models/toy"), "vLLM reads the base's folder, which holds a config, never the adapter's")
         asyncio.run(s.check_adapter())
         got = self.answer(s, chat("[tool] now?", tools=[WAIT]))
         self.assertEqual(json.loads(got["message"]["tool_calls"][0]["function"]["arguments"]), {"reason": "adapter"})

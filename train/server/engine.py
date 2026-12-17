@@ -249,7 +249,11 @@ class Served:
         AsyncEngineArgs = self.api["AsyncEngineArgs"]
         want = {
             "model": self.weights,
-            "tokenizer": self.tokenizer_source,
+            # vLLM's own tokenizer reads nothing of a chat here (token ids in,
+            # token ids out): the weights' folder, which always holds a model's
+            # config. An adapter's folder has none, and vLLM logged four errors
+            # and tried again before it loaded (the GPU test of 2026-12-17).
+            "tokenizer": self.weights,
             "dtype": "bfloat16",
             "trust_remote_code": False,
             "max_model_len": context,
