@@ -50,6 +50,12 @@ FULL_ROOM = 8.0
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2
+# A mixture of experts whose experts are gathered with their layer (its
+# adapter trains them, or its code keeps none whole): each GPU holds that
+# many layers' worth beside its share. GLM-4.5 Air on four 80 GB GPUs needed
+# more than five (25 GB beside its 55 GB share, 4.7 GB a layer) and ran out
+# of memory where two were counted (Train your AI session 22, proof 1a).
+LAYERS_HELD_GATHERED = 8
 # An adapter on weights read at 4 bits (NF4 with its scales, the embeddings
 # and the output layer kept at 16 bits): about 0.6 bytes a parameter, with
 # the same room as at full width. Dense models alone: a mixture of experts
@@ -165,11 +171,24 @@ def text_config(config: dict) -> dict:
     return config.get("text_config") if isinstance(config.get("text_config"), dict) else config
 
 
+EXPERT_KEYS = ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts")
+
+
+def experts_of(config: dict) -> int | None:
+    """How many routed experts each layer has, None for a dense model (the
+    trainer reads the same keys, trainer/spread.py)."""
+    t = text_config(config)
+    for key in EXPERT_KEYS:
+        value = t.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+            return value
+    return None
+
+
 def is_moe(config: dict) -> bool:
     t = text_config(config)
-    for key in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts", "num_routed_experts"):
-        if isinstance(t.get(key), int) and t[key] > 1:
-            return True
+    if experts_of(config):
+        return True
     return "moe" in str(config.get("model_type", "")).lower() or "moe" in str(t.get("model_type", "")).lower()
 
 
@@ -244,9 +263,18 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "layers": t.get("num_hidden_layers") if isinstance(t.get("num_hidden_layers"), int) else None,
         "vocab": t.get("vocab_size") if isinstance(t.get("vocab_size"), int) else None,
         "hidden": t.get("hidden_size") if isinstance(t.get("hidden_size"), int) else None,
-        "quantized": quant, "moe": is_moe(config), "listed": False, **support,
+        "quantized": quant, "moe": is_moe(config), "experts": experts_of(config), "listed": False, **support,
         "files": sorted(files, key=lambda f: f["name"]),
     }
+
+
+def experts_whole(entry: dict, gpus: int) -> bool:
+    """Whether the trainer keeps this mixture's experts whole on their own
+    GPU across `gpus` (trainer/spread.py: its model type keeps them so, and
+    its experts divide by the GPUs), so no layer's experts are gathered."""
+    experts = entry.get("experts")
+    return (isinstance(experts, int) and gpus > 1 and experts % gpus == 0
+            and entry.get("model_type") in architectures().get("expertsWhole", ()))
 
 
 def entry_spreads(entry: dict) -> bool:
@@ -353,7 +381,8 @@ def _plan_full_width(entry: dict, gpus_gb: list[float], method: str) -> dict | N
         return None
     layers = entry.get("layers") or 0
     layer = w / layers if layers else w / 32
-    per = w / n * room + LAYERS_HELD * layer
+    held = LAYERS_HELD_GATHERED if entry.get("moe") and not experts_whole(entry, n) else LAYERS_HELD
+    per = w / n * room + held * layer
     if per <= each:
         return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1)}
     return None

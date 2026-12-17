@@ -56,6 +56,7 @@
    ],
    "about": "Small and fast: a first run takes minutes, and every weight can be trained.",
    "moe": false,
+   "experts": null,
    "files": [
     {
      "name": "LICENSE",
@@ -156,6 +157,7 @@
    "full_fits": [],
    "about": "A mixture of experts with 3 billion active parameters: strong for its speed.",
    "moe": true,
+   "experts": 128,
    "files": [
     {
      "name": "LICENSE",
@@ -324,6 +326,7 @@
    "full_fits": [],
    "about": "Dense 32 billion parameters, thinks before it answers.",
    "moe": false,
+   "experts": null,
    "files": [
     {
      "name": "LICENSE",
@@ -494,6 +497,7 @@
    "full_fits": [],
    "about": "Dense 27 billion parameters, from August 2026.",
    "moe": false,
+   "experts": null,
    "files": [
     {
      "name": "LICENSE",
@@ -687,6 +691,7 @@
    "full_fits": [],
    "about": "A mixture of experts with 3 billion active parameters, from 2026.",
    "moe": true,
+   "experts": 256,
    "files": [
     {
      "name": "LICENSE",

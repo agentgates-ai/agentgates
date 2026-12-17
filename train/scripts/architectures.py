@@ -2,7 +2,7 @@
 serves, so a machine (door/hub.py) and the owner's computer (the CLI, before
 anything is paid) say the same thing about any model a person names.
 
-    python3 -I scripts/architectures.py <transformers source> <vllm source> > architectures.json
+    python3 -I scripts/architectures.py <transformers source> <vllm source> <peft source> > architectures.json
 
 Read from the two libraries' own source files, parsed and never run:
 
@@ -13,7 +13,14 @@ Read from the two libraries' own source files, parsed and never run:
   from the model's repository;
 - serves: the architectures vLLM serves (its registry's text and multimodal
   models), and whether its class takes an adapter (SupportsLoRA among its
-  bases, followed through the classes it builds on).
+  bases, followed through the classes it builds on);
+- expertsWhole: the model types (a config.json's "model_type", which one
+  class can serve several of) whose experts the trainer keeps whole on
+  their own GPU when it spreads the model (trainer/spread.py): the model's
+  config plans its experts so (a base_model_ep_plan that dispatches the
+  tokens to them), and PEFT's adapter leaves them alone (PEFT trains the
+  fused experts of the model types transformers converts the way Mixtral's
+  and Qwen2-MoE's files are).
 
 The image's build checks the file against the libraries it installed
 (tests/test_hub.py inside the image), so it cannot drift from them.
@@ -165,10 +172,76 @@ def spreading(tf: Path) -> set[str]:
     return out
 
 
+def string_dict(node) -> dict:
+    """A dict literal's string keys and string values (others left out)."""
+    out = {}
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                out[k.value] = v.value
+    return out
+
+
+def module_dict(path: Path, name: str) -> dict:
+    """A module-level `name = {...}` (or `name: ... = {...}`) of strings, and
+    `name["key"] = "value"` lines after it."""
+    out = {}
+    tree = ast.parse(path.read_text("utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id == name and isinstance(node.value, ast.Dict):
+                    out.update(string_dict(node.value))
+                elif (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == name
+                      and isinstance(t.slice, ast.Constant) and isinstance(node.value, ast.Constant)):
+                    out[t.slice.value] = node.value.value
+    return out
+
+
+def experts_whole(tf: Path, peft: Path) -> set[str]:
+    """The model types whose experts the trainer keeps whole on their own
+    GPU when spread: a config class in the model's folder plans its experts
+    so, and PEFT does not adapt them."""
+    planned: set[str] = set()
+    for path in sorted((tf / "models").glob("*/configuration_*.py")):
+        tree = ast.parse(path.read_text("utf-8"))
+        types, plans = set(), False
+        for c in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            for node in c.body:
+                if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = {t.id for t in targets if isinstance(t, ast.Name)}
+                if "model_type" in names and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    types.add(node.value.value)
+                if "base_model_ep_plan" in names and "ep_dispatch_experts" in string_dict(node.value).values():
+                    plans = True
+        if plans:
+            planned |= types
+    # PEFT's own: model type -> the family its files convert as, and the
+    # families whose fused experts it adapts.
+    conversion = peft / "utils" / "transformers_weight_conversion.py"
+    family = module_dict(tf / "conversion_mapping.py", "_MODEL_TO_CONVERSION_PATTERN")
+    family.update(module_dict(conversion, "_MODEL_TO_CONVERSION_PATTERN"))
+    tree = ast.parse(conversion.read_text("utf-8"))
+    adapted_families: dict[str, set[str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id in ("_MOE_TARGET_MODULE_MAPPING", "_MOE_FUSED_TARGETS") and isinstance(node.value, ast.Dict):
+                    adapted_families[t.id] = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+    adapted = adapted_families.get("_MOE_TARGET_MODULE_MAPPING", set()) & adapted_families.get("_MOE_FUSED_TARGETS", set())
+    if not adapted:
+        raise SystemExit(f"{conversion}: no families whose experts PEFT adapts")
+    return {t for t in planned if family.get(t) not in adapted}
+
+
 def main() -> None:
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: architectures.py <transformers source folder> <vllm source folder>")
-    tf, vl = Path(sys.argv[1]), Path(sys.argv[2])
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: architectures.py <transformers source folder> <vllm source folder> <peft source folder>")
+    tf, vl, pf = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     auto = tf / "models" / "auto" / "modeling_auto.py"
     trains: set[str] = set()
     for name in ("MODEL_FOR_CAUSAL_LM_MAPPING_NAMES", "MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES"):
@@ -193,6 +266,7 @@ def main() -> None:
         "vllm": "0.35.0",
         "trains": sorted(trains),
         "spreads": sorted(trains & spreading(tf)),
+        "expertsWhole": sorted(experts_whole(tf, pf)),
         "serves": {k: serves[k] for k in sorted(serves)},
     }
     json.dump(out, sys.stdout, indent=1)

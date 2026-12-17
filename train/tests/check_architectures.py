@@ -35,8 +35,26 @@ def trainer(a: dict) -> int:
             named = bool(getattr(getattr(transformers, arch), "_no_split_modules", None))
             if named != (arch in spreads):
                 differ[arch] = {"transformers": named, "file": arch in spreads}
-    ok = not missing and not differ and transformers.__version__ == a["transformers"]
-    print(json.dumps({"ok": ok, "transformers": transformers.__version__, "file": a["transformers"], "trains": len(a["trains"]), "spreads": len(spreads), "missing": missing[:20], "spreadDiffer": differ}))
+    # Experts kept whole when spread (expertsWhole, by model type): the
+    # trainer's own rule on the installed transformers and PEFT agrees with
+    # the file for a sample of mixtures, both ways.
+    sys.path.insert(0, "/opt/train/trainer")
+    import spread
+    from transformers import AutoConfig
+
+    whole = set(a.get("expertsWhole", []))
+    experts_differ = {}
+    for model_type in ("glm5_next", "glm4_moe", "qwen3_5_moe", "qwen3_moe", "qwen4_moe", "deepseek_v3", "gpt_oss", "mixtral"):
+        try:
+            live = spread.experts_planned(AutoConfig.for_model(model_type)) and not spread.adapter_takes_experts_of_type(model_type)
+        except Exception as err:  # noqa: BLE001 - said in the result
+            experts_differ[model_type] = f"unread: {type(err).__name__}: {str(err)[:100]}"
+            continue
+        if live != (model_type in whole):
+            experts_differ[model_type] = {"trainer": live, "file": model_type in whole}
+    ok = not missing and not differ and not experts_differ and transformers.__version__ == a["transformers"]
+    print(json.dumps({"ok": ok, "transformers": transformers.__version__, "file": a["transformers"], "trains": len(a["trains"]), "spreads": len(spreads),
+                      "expertsWhole": len(whole), "missing": missing[:20], "spreadDiffer": differ, "expertsDiffer": experts_differ}))
     return 0 if ok else 1
 
 

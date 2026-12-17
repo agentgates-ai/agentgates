@@ -175,6 +175,40 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for(entry(40), [24]))
         self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)
 
+    def test_a_mixture_spread_keeps_its_experts_whole_or_counts_them_gathered(self):
+        # Spread across GPUs, a mixture whose experts stay whole on their GPU
+        # (its model type keeps them so, its experts divide by the GPUs)
+        # holds its share and two layers; one whose experts are gathered
+        # (its adapter trains them) holds eight layers' worth beside its
+        # share (Train your AI session 22, proof 1a: GLM-4.5 Air on four 80
+        # GB GPUs ran out of memory where two were counted).
+        glm53 = {"params": 321_323_031_390, "layers": 45, "moe": True, "experts": 288, "model_type": "glm5_next",
+                 "architecture": "Glm5NextForConditionalGeneration"}
+        air = {"params": 110_468_824_832, "layers": 46, "moe": True, "experts": 128, "model_type": "glm4_moe",
+               "architecture": "Glm4MoeForCausalLM"}
+        qwen36 = {"params": 35_951_822_704, "layers": 40, "moe": True, "experts": 256, "model_type": "qwen3_5_moe",
+                  "architecture": "Qwen3_5MoeForConditionalGeneration"}
+        self.assertIn("glm5_next", hub.architectures()["expertsWhole"])
+        self.assertNotIn("glm4_moe", hub.architectures()["expertsWhole"])
+        self.assertTrue(hub.experts_whole(glm53, 8))
+        self.assertFalse(hub.experts_whole(air, 4))
+        self.assertFalse(hub.experts_whole({**glm53, "experts": 100}, 8))
+        self.assertFalse(hub.experts_whole({**glm53, "experts": None}, 8))
+        # GLM-5.3 Flash on 8 H200s: its experts whole, about 129 GB a GPU.
+        self.assertEqual(hub.plan_for(glm53, [141] * 8), {"parallel": "shard", "gpus": 8, "perGpuGb": 129.0})
+        self.assertIsNone(hub.plan_for({**glm53, "experts": 100}, [141] * 8))
+        # GLM-4.5 Air, its experts gathered: not on four 80 GB GPUs (proof
+        # 1a's first run), on eight, and on four of 141 GB.
+        self.assertIsNone(hub.plan_for(air, [80] * 4, bits=16))
+        self.assertEqual(hub.plan_for(air, [80] * 8)["parallel"], "shard")
+        self.assertEqual(hub.plan_for(air, [141] * 4)["parallel"], "shard")
+        # Qwen3.6 35B-A3B on two 80 GB GPUs: its experts whole.
+        self.assertEqual(hub.plan_for(qwen36, [80] * 2)["parallel"], "shard")
+        self.assertTrue(hub.experts_whole(qwen36, 2))
+        # A listed mixture names its experts.
+        listed = {m["id"]: m for m in json.loads((Path(__file__).resolve().parent.parent / "models.json").read_text())["models"]}
+        self.assertEqual((listed["qwen3-30b-a3b"]["experts"], listed["qwen3.6-35b-a3b"]["experts"]), (128, 256))
+
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):
     body = b""

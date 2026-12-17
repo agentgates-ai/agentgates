@@ -83,9 +83,18 @@ def adapter_takes_experts(model_path) -> bool:
     expert, which experts kept on separate GPUs cannot carry, so their
     experts are gathered instead (PEFT 0.22's own lists)."""
     try:
+        model_type = json.loads(Path(model_path, "config.json").read_text("utf-8")).get("model_type")
+    except (OSError, ValueError):
+        return True
+    return adapter_takes_experts_of_type(model_type)
+
+
+def adapter_takes_experts_of_type(model_type) -> bool:
+    """adapter_takes_experts by a config's model type (PEFT reads the
+    model's own, the top one of a model that reads images too)."""
+    try:
         from peft.utils import transformers_weight_conversion as conversion
 
-        model_type = json.loads(Path(model_path, "config.json").read_text("utf-8")).get("model_type")
         family = conversion._MODEL_TO_CONVERSION_PATTERN.get(model_type)
         return bool(family and conversion._MOE_TARGET_MODULE_MAPPING.get(family) and conversion._MOE_FUSED_TARGETS.get(family))
     except Exception:  # noqa: BLE001 - unknown is the safe answer: the experts are gathered
@@ -117,6 +126,13 @@ def experts_spread(model_path) -> bool:
         cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
     except Exception:  # noqa: BLE001 - a config transformers does not read spreads without it
         return False
+    return experts_planned(cfg)
+
+
+def experts_planned(cfg) -> bool:
+    """Whether a transformers config (or its text part) plans the model's
+    experts whole on their own GPU: an expert-parallel plan that sends the
+    tokens to them."""
     for c in (cfg, *(getattr(cfg, name, None) for name in ("text_config", "language_config", "llm_config"))):
         plan = getattr(type(c), "base_model_ep_plan", None) if c is not None else None
         if isinstance(plan, dict) and "ep_dispatch_experts" in plan.values():
