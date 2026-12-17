@@ -644,7 +644,7 @@ class DoorTests(DoorCase):
         # 16 asked: never at 4 bits, and the refusal says what 4 bits would need.
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 16}})
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
-        self.assertIn("about 20 GB on one GPU with its weights read at 4 bits", body["error"])
+        self.assertIn("about 23 GB on one GPU with its weights read at 4 bits and rows of 1024 tokens", body["error"])
         # Every weight at 4 bits, or bits other than 4 and 16: refused.
         for settings in ({"bits": 4, "method": "full"}, {"bits": "4"}, {"bits": 8}, {"bits": True}):
             status, body = self.post_json("/jobs/check", {**spec, "settings": settings})

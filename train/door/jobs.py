@@ -382,15 +382,16 @@ class Jobs:
         if plan is not None:
             return plan
         need = hub.train_bytes(entry) * (hub.FULL_ROOM if method == "full" else hub.LORA_ROOM) / 1e9
-        need4 = hub.four_bit_bytes(entry) * hub.LORA_ROOM / 1e9
+        # At 4 bits: the weights, their room, and a row of FOUR_BIT_MIN_TOKENS.
+        need4 = (hub.four_bit_bytes(entry) * hub.LORA_ROOM + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
         if bits == 4:
-            raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter, more than this machine's GPU holds ({sizes[0]:.0f} GB): "
+            raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens, more than this machine's GPU holds ({sizes[0]:.0f} GB): "
                            "a machine with a larger GPU trains it", code="does_not_fit")
         if method == "full":
             raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
-        four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits ("bits": 4)'
+        four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits and rows of {hub.FOUR_BIT_MIN_TOKENS} tokens ("bits": 4)'
         raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "
                        "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
 
