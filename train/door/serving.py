@@ -81,6 +81,11 @@ from .seal import SealError
 from .store import read_json, write_json
 
 LOAD_TIMEOUT_S = 3600
+# The engine's own: a model it has not loaded by then is served with
+# transformers instead, so a buyer never waits an hour on an engine that
+# hangs (loading, compiling for the GPU and capturing its graphs take
+# minutes).
+ENGINE_LOAD_TIMEOUT_S = 1200
 # One answer's own limit: the serving process ends it there (it reads
 # "length"), under ten minutes, which a gateway may give a silent connection.
 ANSWER_LIMIT_S = 540
@@ -211,11 +216,27 @@ RENT_FILE_ENDINGS = (".safetensors", ".json", ".txt", ".jinja", ".model", ".tikt
 RENT_FILES_KEPT = ("training_args.bin",)
 
 
+def never_loaded(rel: Path) -> bool:
+    """A file of a job's output that no loader that serves reads: a training
+    checkpoint's folder (checkpoint-<step>/, the trainer's state to go on
+    from, with its pickles) and the door's own hash marks of a file sent to
+    the owner (.<name>.sha256). The second model's review of session 18,
+    finding 6: a renting machine refused to serve a job whose folder held
+    them."""
+    parts = rel.parts
+    if len(parts) > 1 and parts[0].startswith("checkpoint-"):
+        return True
+    return rel.name.startswith(".") and rel.name.endswith(".sha256")
+
+
 def rent_refusal(folder: Path) -> str | None:
     """Why a model's folder cannot be served to renters, or None."""
     bad = []
     for f in sorted(folder.rglob("*")):
-        name = str(f.relative_to(folder))
+        rel = f.relative_to(folder)
+        name = str(rel)
+        if not f.is_symlink() and never_loaded(rel):
+            continue
         if f.is_symlink() or (f.is_file() and not f.name.lower().endswith(RENT_FILE_ENDINGS) and name not in RENT_FILES_KEPT):
             bad.append(name)
     if bad:
@@ -490,7 +511,7 @@ class Serving:
             return [("vllm", self.engine)], None
         return [("vllm", self.engine), ("transformers", self.worker)], None
 
-    def _launch(self, command: list[str], env: dict, stopping: threading.Event):
+    def _launch(self, command: list[str], env: dict, stopping: threading.Event, timeout: float = LOAD_TIMEOUT_S):
         """Starts a serving process and waits for its first line. Its answers
         go to the chats that wait for them, by id (`self.waiters`). Answers
         (the process, its first line); the process is ended when a stop came."""
@@ -533,7 +554,7 @@ class Serving:
         if stopped:
             self._kill(proc)
             return proc, None
-        return proc, self._next(lines, LOAD_TIMEOUT_S, stopping)
+        return proc, self._next(lines, timeout, stopping)
 
     def _run(self, target: dict, state: dict, stopping: threading.Event) -> None:
         proc = None
@@ -585,13 +606,14 @@ class Serving:
                 served_by = name
                 if i:
                     self._set(phase="loading the model into the GPUs' memory with transformers (the engine did not load it)")
-                proc, first = self._launch(command, env, stopping)
+                proc, first = self._launch(command, env, stopping, ENGINE_LOAD_TIMEOUT_S if name == "vllm" else LOAD_TIMEOUT_S)
                 if stopping.is_set():
                     self._kill(proc)
                     return
                 if first and first.get("ready"):
                     break
-                why = (first or {}).get("failed") or self._last_line() or "the model did not load within the hour"
+                hung = name == "vllm" and first is None and proc.poll() is None
+                why = (first or {}).get("failed") or (f"it had not loaded the model after {ENGINE_LOAD_TIMEOUT_S // 60} minutes" if hung else None) or self._last_line() or "the model did not load within the hour"
                 self._kill(proc)
                 self._log(f"{state['model']} did not load with {name}: {why}")
                 if i + 1 < len(plan):

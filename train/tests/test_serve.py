@@ -433,6 +433,30 @@ class ServeTests(ServeCase):
         self.assertNotIn("toy-1b", raw)
 
 
+    def test_a_jobs_checkpoints_and_hash_marks_never_keep_it_from_renters(self):
+        # The second model's review of session 18, finding 6: no loader that
+        # serves reads a checkpoint's folder or the door's own hash marks.
+        job = self.done_job()
+        # Read as a machine that serves renters reads what it serves.
+        self.door.serving.rent = True
+        out = self.root / "data" / "jobs" / job / "output"
+        (out / "adapter_model.safetensors").write_bytes(b"\x00" * 64)
+        (out / "checkpoint-60").mkdir()
+        (out / "checkpoint-60" / "optimizer.pt").write_bytes(b"pickle")
+        (out / "checkpoint-60" / "adapter_model.safetensors").write_bytes(b"\x00" * 64)
+        (out / ".adapter_model.safetensors.sha256").write_text("ab" * 32)
+        status, body = self.post("/serve", {"model": job})
+        self.assertEqual(status, 202, body)
+        self.assertEqual(self.wait_serving()["state"], "ready")
+        self.call("DELETE", "/serve")
+        # A pickle where a loader reads is still refused.
+        (out / "adapter_model.bin").write_bytes(b"pickle")
+        status, body = self.post("/serve", {"model": job})
+        self.assertEqual((status, body["code"]), (409, "rent_files"))
+        self.assertIn("adapter_model.bin", body["error"])
+        self.assertNotIn("checkpoint-60", body["error"])
+
+
 class ToolCallTests(unittest.TestCase):
     def test_the_json_form_reads_its_calls_and_keeps_its_words(self):
         text = 'BTC is flat, so wait.\n<tool_call>\n{"name": "wait", "arguments": {"reason": "flat"}}\n</tool_call>\n<tool_call>\n{"name": "open_position", "arguments": "{\\"market\\": \\"ETH\\"}"}\n</tool_call>'
