@@ -673,7 +673,7 @@ class Jobs:
                     self._seal(job_id, job["sealTo"], False)
                 self._end(job_id, "done", 0, None)
             else:
-                self._end(job_id, "failed", code, self._last_line(folder) or f"the training process ended with code {code}")
+                self._end(job_id, "failed", code, self._stop_words(folder) or self._last_line(folder) or f"the training process ended with code {code}")
         except ModelError as err:
             if str(err) == "stopped" or stop.is_set():
                 self._end(job_id, "stopped", None, None)
@@ -766,6 +766,20 @@ class Jobs:
         progress = read_json(self.root / job_id / "progress.json") or {}
         self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})
         self._log(job_id, f"job {state}" + (f": {error}" if error else ""))
+
+    @staticmethod
+    def _stop_words(folder: Path) -> str | None:
+        """What the trainer said when it stopped, the first process's first
+        (trainer/run.py keeps them, one file a process): on several GPUs the
+        log's last line is the launcher's report, a row of "=", not them."""
+        for f in sorted(folder.glob("stopped-*.txt"), key=lambda p: (len(p.name), p.name)):
+            try:
+                words = " ".join(f.read_text("utf-8", "replace").split())
+            except OSError:
+                continue
+            if words:
+                return words[:300]
+        return None
 
     def _last_line(self, folder: Path) -> str | None:
         path = folder / "log.txt"

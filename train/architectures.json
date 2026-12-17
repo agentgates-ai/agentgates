@@ -74,7 +74,6 @@
   "FalconForCausalLM",
   "FalconH1ForCausalLM",
   "FalconMambaForCausalLM",
-  "FastVlmForConditionalGeneration",
   "FlexOlmoForCausalLM",
   "FlintForCausalLM",
   "Florence2ForConditionalGeneration",
@@ -89,7 +88,6 @@
   "Gemma3ForCausalLM",
   "Gemma3ForConditionalGeneration",
   "Gemma3nForCausalLM",
-  "Gemma3nForConditionalGeneration",
   "Gemma4AssistantForCausalLM",
   "Gemma4ForCausalLM",
   "Gemma4ForConditionalGeneration",
@@ -223,7 +221,6 @@
   "PaddleOCRVLForConditionalGeneration",
   "PaliGemmaForConditionalGeneration",
   "PegasusForCausalLM",
-  "PerceptionLMForConditionalGeneration",
   "PersimmonForCausalLM",
   "Phi3ForCausalLM",
   "Phi4MultimodalForCausalLM",
@@ -290,6 +287,11 @@
   "ZayaForCausalLM",
   "xLSTMForCausalLM"
  ],
+ "needsLibrary": {
+  "FastVlmForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
+  "Gemma3nForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
+  "PerceptionLMForConditionalGeneration": "its image part needs the timm library, which the training image does not hold"
+ },
  "spreads": [
   "AXK1ForCausalLM",
   "AXK2ForCausalLM",
@@ -361,7 +363,6 @@
   "Gemma3ForCausalLM",
   "Gemma3ForConditionalGeneration",
   "Gemma3nForCausalLM",
-  "Gemma3nForConditionalGeneration",
   "Gemma4ForCausalLM",
   "Gemma4ForConditionalGeneration",
   "Gemma4UnifiedForCausalLM",
@@ -496,12 +497,8 @@
   "Qwen3_5ForConditionalGeneration",
   "Qwen3_5MoeForCausalLM",
   "Qwen3_5MoeForConditionalGeneration",
-  "Qwen4ExpForCausalLM",
-  "Qwen4ExpForConditionalGeneration",
   "Qwen4ForCausalLM",
   "Qwen4ForConditionalGeneration",
-  "Qwen4MoeForCausalLM",
-  "Qwen4MoeForConditionalGeneration",
   "RecurrentGemmaForCausalLM",
   "RobertaForCausalLM",
   "RwkvForCausalLM",
@@ -527,6 +524,13 @@
   "ZayaForCausalLM",
   "xLSTMForCausalLM"
  ],
+ "notSpread": {
+  "Qwen4ExpForCausalLM": "its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole on every GPU before its share is cut",
+  "Qwen4ExpForConditionalGeneration": "its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole on every GPU before its share is cut",
+  "Qwen4MoeForCausalLM": "its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole on every GPU before its share is cut",
+  "Qwen4MoeForConditionalGeneration": "its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole on every GPU before its share is cut",
+  "RobertaPreLayerNormForCausalLM": "its layers are in no numbered list (tests/check_layer_plans.py)"
+ },
  "expertsWhole": [
   "aria",
   "aria_text",

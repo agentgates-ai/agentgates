@@ -103,6 +103,8 @@ class HubTests(unittest.TestCase):
             (api_info(sha="d" * 40), None, "hub_mismatch", "revision"),
             (api_info(siblings=[s for s in api_info()["siblings"] if not s["rfilename"].endswith(".safetensors")]), None, "no_safetensors", "safetensors"),
             (None, {"architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k3"}, "needs_maker_code", "code from the model's own repository"),
+            # A library the image does not hold (Gemma 3n's image part needs timm; session 22).
+            (None, {"architectures": ["Gemma3nForConditionalGeneration"], "model_type": "gemma3n"}, "needs_library", "timm library"),
             # Kept at 4 bits in a form the trainer does not open (no bitsandbytes, AWQ or GPTQ in the image).
             (None, {**CONFIG, "quantization_config": {"quant_method": "bitsandbytes"}}, "quantized_model", "does not open"),
             (None, {**CONFIG, "quantization_config": {"quant_method": "awq"}}, "quantized_model", "does not open"),
@@ -190,6 +192,10 @@ class HubTests(unittest.TestCase):
         qwen36 = {"params": 35_951_822_704, "layers": 40, "moe": True, "experts": 256, "model_type": "qwen3_5_moe",
                   "architecture": "Qwen3_5MoeForConditionalGeneration"}
         self.assertIn("glm5_next", hub.architectures()["expertsWhole"])
+        # Not sold spread, with why: Qwen4-Exp's and Qwen4-MoE's n-gram table
+        # would be read whole on every GPU (session 22).
+        self.assertNotIn("Qwen4MoeForConditionalGeneration", hub.architectures()["spreads"])
+        self.assertIn("n-gram table", hub.architectures()["notSpread"]["Qwen4ExpForCausalLM"])
         self.assertNotIn("glm4_moe", hub.architectures()["expertsWhole"])
         self.assertTrue(hub.experts_whole(glm53, 8))
         self.assertFalse(hub.experts_whole(air, 4))

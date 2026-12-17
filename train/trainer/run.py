@@ -543,7 +543,27 @@ def main(job_path: str) -> None:
         torch.distributed.destroy_process_group()
 
 
+def keep_stop_words(job_path: str, err: BaseException) -> None:
+    """What the trainer said when it stopped, beside the job (one file a
+    process): on several GPUs the launcher's report, a row of "=", is the
+    log's last line, and the door reads this instead (the second model's
+    review of Train your AI session 22)."""
+    if isinstance(err, KeyboardInterrupt) or (isinstance(err, SystemExit) and err.code in (0, None)):
+        return
+    words = str(err.code) if isinstance(err, SystemExit) else f"{type(err).__name__}: {err}"
+    words = " ".join(words.split())
+    if words:
+        try:
+            Path(job_path).parent.joinpath(f"stopped-{os.environ.get('RANK', '0')}.txt").write_text(words[:2000], encoding="utf-8")
+        except OSError:
+            pass
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: run.py <job.json>")
-    main(sys.argv[1])
+    try:
+        main(sys.argv[1])
+    except BaseException as err:  # noqa: BLE001 - kept in words, then raised as it was
+        keep_stop_words(sys.argv[1], err)
+        raise

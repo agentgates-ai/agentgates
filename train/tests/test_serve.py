@@ -194,7 +194,7 @@ class ServeCase(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"{what} did not happen in {timeout} s")
 
-    def wait_serving(self, states=("ready", "failed", "stopped"), timeout: float = 20.0) -> dict:
+    def wait_serving(self, states=("ready", "failed", "stopped"), timeout: float = 60.0) -> dict:
         end = time.time() + timeout
         while time.time() < end:
             s = self.serving()
@@ -208,9 +208,13 @@ class ServeCase(unittest.TestCase):
         status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]})
         self.assertEqual(status, 201, body)
         job_id = body["job"]["id"]
-        end = time.time() + 20
+        # A slow machine (the image's build) takes its time: the job must end
+        # done before it is served, or the test says so (it failed once with
+        # "serving never reached", a serve refused while the job still ran).
+        end = time.time() + 120
         while time.time() < end and self.call("GET", f"/jobs/{job_id}")[1]["job"]["state"] not in ("done", "failed", "stopped"):
             time.sleep(0.1)
+        self.assertEqual(self.call("GET", f"/jobs/{job_id}")[1]["job"]["state"], "done", "the job a model is served from ended done")
         out = self.root / "data" / "jobs" / job_id / "output"
         if adapter:
             (out / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": 32, "base_model_name_or_path": "/data/models/toy-1b"}))

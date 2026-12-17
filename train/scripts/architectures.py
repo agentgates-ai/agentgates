@@ -153,10 +153,25 @@ class Lora:
         return found
 
 
-# Classes whose no-split layers are in no numbered list, so the trainer
-# finds no layers to spread them by (tests/check_layer_plans.py, Train your
-# AI session 22).
-NO_LAYER_LIST = {"RobertaPreLayerNormForCausalLM"}
+# Classes the trainer does not spread across GPUs, and why (the second
+# model's review of Train your AI session 22).
+QWEN4_TABLE = ("its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole "
+               "on every GPU before its share is cut")
+NOT_SPREAD = {
+    "RobertaPreLayerNormForCausalLM": "its layers are in no numbered list (tests/check_layer_plans.py)",
+    "Qwen4ExpForCausalLM": QWEN4_TABLE,
+    "Qwen4ExpForConditionalGeneration": QWEN4_TABLE,
+    "Qwen4MoeForCausalLM": QWEN4_TABLE,
+    "Qwen4MoeForConditionalGeneration": QWEN4_TABLE,
+}
+# Classes transformers builds only with a library this image does not hold:
+# not trained, and said so (the same review).
+TIMM = "its image part needs the timm library, which the training image does not hold"
+NEEDS_LIBRARY = {
+    "Gemma3nForConditionalGeneration": TIMM,
+    "FastVlmForConditionalGeneration": TIMM,
+    "PerceptionLMForConditionalGeneration": TIMM,
+}
 
 
 def spreading(tf: Path) -> set[str]:
@@ -275,8 +290,10 @@ def main() -> None:
         "about": "Model architectures this training image trains (transformers, no code from the model's repository) and serves (vLLM, and with an adapter): scripts/architectures.py",
         "transformers": version(tf, "__init__.py"),
         "vllm": "0.35.0",
-        "trains": sorted(trains),
-        "spreads": sorted((trains & spreading(tf)) - NO_LAYER_LIST),
+        "trains": sorted(trains - NEEDS_LIBRARY.keys()),
+        "needsLibrary": {k: NEEDS_LIBRARY[k] for k in sorted(NEEDS_LIBRARY)},
+        "spreads": sorted((trains & spreading(tf)) - NOT_SPREAD.keys() - NEEDS_LIBRARY.keys()),
+        "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},
         "expertsWhole": sorted(experts_whole(tf, pf)),
         "serves": {k: serves[k] for k in sorted(serves)},
     }

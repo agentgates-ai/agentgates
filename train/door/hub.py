@@ -238,6 +238,9 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
     config = get(f"{HUB}/{repo}/resolve/{revision}/config.json") or {}
     architecture = (config.get("architectures") or [None])[0]
     support = support_of(architecture)
+    needs = architectures().get("needsLibrary", {}).get(architecture or "")
+    if needs:
+        raise HubError(f"{repo} is a {architecture}: {needs}, so it cannot be trained here yet", 400, "needs_library")
     if not support["trains"]:
         raise HubError(
             f"{repo} is a {architecture or 'model of no named architecture'}, which this image's transformers does not load "

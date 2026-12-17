@@ -49,6 +49,14 @@ for step in range(1, 3):
 if mode == 7:
     print("CUDA out of memory: the batch is too large", flush=True)
     sys.exit(3)
+if mode == 8:
+    # Several processes: the trainer kept its words, the launcher reported last.
+    folder = os.path.dirname(sys.argv[1])
+    open(os.path.join(folder, "stopped-1.txt"), "w").write("a later process's words")
+    open(os.path.join(folder, "stopped-0.txt"), "w").write("this model's code names no list of layers to spread across the GPUs")
+    print("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:", flush=True)
+    print("=" * 60, flush=True)
+    sys.exit(1)
 if mode == 9:
     time.sleep(60)
 os.makedirs(job["output"], exist_ok=True)
@@ -593,6 +601,14 @@ class DoorTests(DoorCase):
         job = self.wait_state(job["id"])
         self.assertEqual((job["state"], job["exit_code"]), ("failed", 3))
         self.assertIn("out of memory", job["error"])
+
+    def test_a_failed_job_says_the_trainers_words_over_the_launchers_report(self):
+        # On several GPUs the log ends in the launcher's row of "="; the
+        # trainer's own words, kept beside the job, are the error (session 22).
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        job = self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"max_steps": 8}})[1]["job"]
+        job = self.wait_state(job["id"])
+        self.assertEqual((job["state"], job["error"]), ("failed", "this model's code names no list of layers to spread across the GPUs"))
 
     def test_a_model_file_that_fails_its_hash_is_fetched_again_and_twice_fails(self):
         self.downloader.bad_first = {"model.safetensors"}
