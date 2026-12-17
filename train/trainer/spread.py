@@ -10,8 +10,8 @@ memory loads. Before (accelerate's loading), the first process read the
 whole model at full width and handed each GPU its share: about 650 GB of
 memory for GLM-5.3 Flash (Train your AI session 22).
 
-Two corrections to that reading, made by install(), where a weight on disk
-is not cut the way its GPU keeps it:
+Three corrections to that loading, made by install(). Two where a weight
+on disk is not cut the way its GPU keeps it:
 
 - A checkpoint kept at 8 bits in blocks (128 rows by 128 columns, one scale
   a block): the rows a GPU keeps of a weight need the scales of the blocks
@@ -26,6 +26,16 @@ is not cut the way its GPU keeps it:
   cuts each piece by its own rows and joins the cuts, which is not the
   joined weight's share. Here such pieces are read whole, joined, and each
   process keeps its share of the result.
+
+And one in how the model is spread: transformers gives each part kept at
+32 bits its own share of the GPUs (GLM-5.3 Flash's convolutions, a mixture
+of experts' router), apart from its layer. A layer that reads such a part's
+weight without calling it (GLM-5.3 Flash's linear attention reads its
+convolution's weight) then finds it still cut across the GPUs, and stops.
+Here such parts are spread with their layer, gathered with it. Their 32
+bits beside the layer's 16 are taken by PyTorch as long as the base
+weights do not train, as when an adapter trains (the only way the trainer
+spreads a model).
 
 tests/check_spread.py loads small models of both kinds on CPU, spread
 across two processes and whole in one, and finds every weight the same.
@@ -147,7 +157,8 @@ def install(model_path) -> None:
     import torch
     from torch.distributed.tensor.placement_types import Shard
     from transformers import core_model_loading as loading
-    from transformers.distributed import sharding_utils
+    from transformers.distributed import mixin, sharding_utils
+    from transformers.distributed.parallel_utils import _get_parameter_plan
     from transformers.distributed.utils import is_dtensor
     from transformers.integrations import finegrained_fp8
 
@@ -155,6 +166,7 @@ def install(model_path) -> None:
     plain_init, plain_shard = op_class.__init__, op_class.shard_tensor
     plain_set = loading.set_param_for_module
     plain_open = finegrained_fp8.Fp8Dequantize._dequantize_one
+    plain_plans = mixin.DistributedMixin._resolve_parallel_plans
 
     def init(self, param):
         plain_init(self, param)
@@ -197,10 +209,20 @@ def install(model_path) -> None:
             return torch.empty(quantized.shape, dtype=output_dtype or torch.bfloat16, device=quantized.device)
         return plain_open(self, quantized, scales, output_dtype)
 
+    def resolve_parallel_plans(self, distributed_config):
+        tp_plan, ep_plan, fsdp_plan = plain_plans(self, distributed_config)
+        # Only the parts the model's own plan names (its layers, embeddings,
+        # head): a part added for its 32 bits alone stays in its layer.
+        own = self.fsdp_plan or {}
+        fsdp_plan = {name: style for name, style in fsdp_plan.items()
+                     if _get_parameter_plan(parameter_name=name, plan=own, is_weight=False) is not None}
+        return tp_plan, ep_plan, fsdp_plan
+
     op_class.__init__ = init
     op_class.shard_tensor = shard_tensor
     loading.set_param_for_module = set_param_for_module
     finegrained_fp8.Fp8Dequantize._dequantize_one = dequantize_one
+    mixin.DistributedMixin._resolve_parallel_plans = resolve_parallel_plans
     _INSTALLED = True
 
 

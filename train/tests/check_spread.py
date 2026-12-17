@@ -253,12 +253,18 @@ def worker(folder: str, out_file: str, corrected: bool) -> None:
         logits = forward(model)
         full["__logits__"] = logits.contiguous()
     except Exception as err:  # noqa: BLE001 - said, compared against the whole model's
+        import traceback
+
         said["forwardError"] = f"{type(err).__name__}: {str(err)[:200]}"
+        said["forwardTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith("File")][-8:]
     try:
         step, said["adapterWeights"] = adapter_step(model)
         full.update(step)
     except Exception as err:  # noqa: BLE001
+        import traceback
+
         said["adapterError"] = f"{type(err).__name__}: {str(err)[:200]}"
+        said["adapterTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith(("File", "return", "result", "out", "hidden", "x ", "y "))][-14:]
     if rank == 0:
         save_file(full, out_file)
         Path(out_file + ".json").write_text(json.dumps({"ownPeakMb": round(peak.peak_kb / 1e3, 1), "fsdpUnits": units, **said}))
