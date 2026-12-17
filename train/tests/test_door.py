@@ -640,7 +640,19 @@ class DoorTests(DoorCase):
         # A row longer than the GPU holds beside the weights: refused at the check.
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"max_length": 4096}})
         self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
-        self.assertIn("a row of about 1024 tokens", body["error"])
+        self.assertIn("about 1024 tokens a step", body["error"])
+        # A pair of answers is two rows; the reward goal writes its answers in
+        # one step (the second model's review of session 21).
+        self.put_file("pairs.jsonl", b'{"prompt":"a","chosen":"b","rejected":"c"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"], "settings": {"max_length": 1000}})
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        self.assertIn("a pair of answers is two rows", body["error"])
+        self.put_file("reward.jsonl", b'{"prompt":"BTC +3%?","outcomes":{"long":1,"flat":0}}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "reward", "base": "toy-1b", "data": ["reward.jsonl"]})
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        self.assertIn("writes 8 answers of up to 512 tokens a step", body["error"])
+        status, body = self.post_json("/jobs/check", {"goal": "reward", "base": "toy-1b", "data": ["reward.jsonl"], "settings": {"generations": 2, "max_completion_length": 256}})
+        self.assertEqual(status, 200, body)
         # 16 asked: never at 4 bits, and the refusal says what 4 bits would need.
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 16}})
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))

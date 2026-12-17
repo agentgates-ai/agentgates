@@ -317,9 +317,21 @@ def main(job_path: str) -> None:
     # (the door's estimate, hub.py token_bytes): a longer row is left out,
     # said, never run out of memory on (proof 2b, session 21).
     budget = int(job.get("tokens") or 0) if bits == 4 else 0
-    if budget and goal != "imitate" and int(s["max_length"]) > budget:
-        s["max_length"] = budget
-        say(f"at 4 bits this GPU holds rows of about {budget} tokens: \"max_length\" is {budget}")
+    if budget:
+        # One row a step (the rest gathered over steps) and one row an
+        # evaluation: the GPU's room beside the weights is one row's (the
+        # second model's review of session 21). A pair of answers is two
+        # rows; the reward goal writes `generations` answers a step.
+        if goal == "imitate" and int(s["batch_size"]) > 1:
+            s["grad_accum"] = int(s["grad_accum"]) * int(s["batch_size"])
+            s["batch_size"] = 1
+            say(f"at 4 bits one row a step, {s['grad_accum']} gathered")
+        per_row = budget // 2 if goal == "prefer" else budget
+        if goal == "reward":
+            per_row = budget // max(1, int(s["generations"])) - int(s["max_completion_length"])
+        if goal != "imitate" and int(s["max_length"]) > per_row:
+            s["max_length"] = max(64, per_row)
+            say(f"at 4 bits this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
     if goal == "imitate" and any(R.has_tools(r) for r in train + (evals or [])):
         # Long chats: one a step unless the settings say otherwise, and no
         # example cut short.
@@ -345,6 +357,14 @@ def main(job_path: str) -> None:
             s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
             if s["epochs"] > 1:
                 say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
+    if budget and goal == "reward":
+        train, over = fit_rows(train, job["base"]["path"], int(s["max_length"]))
+        if evals:
+            evals, _ = fit_rows(evals, job["base"]["path"], int(s["max_length"]))
+        if over:
+            say(f"at 4 bits a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
+        if not train:
+            raise SystemExit(f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers at 4 bits on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
     if budget and goal == "imitate" and tools_record is None:
         train, over = fit_rows(train, job["base"]["path"], budget)
         if evals:
@@ -397,6 +417,7 @@ def main(job_path: str) -> None:
         bf16=cuda,
         use_cpu=not cuda,
         gradient_checkpointing=False if shard else bool(s.get("gradient_checkpointing", cuda)),
+        **({"per_device_eval_batch_size": 1} if budget and goal != "reward" else {}),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
         # No kernels from Hugging Face: offline they fail to download and the

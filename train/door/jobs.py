@@ -334,9 +334,8 @@ class Jobs:
         parallel = self._parallel_for(base, entry, settings) if goal != "code" and entry is not None and self.gpus else None
         if entry is not None:
             self._room_for(base, entry, settings)
-        if parallel and parallel.get("bits") == 4 and parallel.get("tokens") and settings.get("max_length", 0) > parallel["tokens"]:
-            raise JobError(f'at 4 bits this machine\'s GPU holds a row of about {parallel["tokens"]} tokens beside {base}\'s weights, and "max_length" asks '
-                           f'{settings["max_length"]}: a machine with a larger GPU trains such rows', 409, "rows_too_long")
+        if parallel and parallel.get("bits") == 4 and parallel.get("tokens"):
+            self._rows_fit(base, goal, settings, int(parallel["tokens"]))
         if start_from and start_from.get("method") == "lora" and settings.get("method") == "full" and goal != "code":
             raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
         return {
@@ -395,6 +394,25 @@ class Jobs:
         raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "
                        "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
 
+    @staticmethod
+    def _rows_fit(base: str, goal: str, settings: dict, tokens: int) -> None:
+        """JobError when a step at 4 bits holds more than the GPU's room for
+        rows (`tokens`, one row a step): a pair of answers is two rows, the
+        reward goal writes `generations` answers of `max_completion_length`
+        a step, a prompt of at least 128 tokens beside them."""
+        if goal == "reward":
+            gens = int(settings.get("generations", 8))
+            answer = int(settings.get("max_completion_length", 512))
+            if gens * (answer + 128) > tokens:
+                raise JobError(f'at 4 bits this machine\'s GPU holds about {tokens} tokens a step beside {base}\'s weights, and the reward goal writes '
+                               f'{gens} answers of up to {answer} tokens a step: fewer "generations", a shorter "max_completion_length", or a machine with a larger GPU', 409, "rows_too_long")
+            return
+        per_row = tokens // 2 if goal == "prefer" else tokens
+        if int(settings.get("max_length", 0)) > per_row:
+            what = "a pair of answers is two rows, so a row" if goal == "prefer" else "a row"
+            raise JobError(f'at 4 bits this machine\'s GPU holds about {tokens} tokens a step beside {base}\'s weights ({what} of about {per_row}), and "max_length" asks '
+                           f'{settings["max_length"]}: a machine with a larger GPU trains such rows', 409, "rows_too_long")
+
     def _room_for(self, base: str, entry: dict, settings: dict) -> None:
         """JobError when the base model still to be fetched is more than this
         machine may move (a plain machine's data cap) or hold (its disk, with
@@ -409,7 +427,9 @@ class Jobs:
         if missing <= 0:
             return
         meter = getattr(self.models, "meter", None)
-        if meter is not None and meter.sync() + missing > meter.cap:
+        # Beside it, for rows sent and outputs read (the meter counts every
+        # byte through the door): a twentieth of the cap, two GB at most.
+        if meter is not None and meter.sync() + missing + min(2_000_000_000, meter.cap // 20) > meter.cap:
             raise JobError(f"{base}'s files are {missing / 1e9:.0f} GB to fetch, and " + meter.words(missing), 409, "data_cap")
         # What training writes beside the model: every weight trained writes
         # a model as large again; an adapter, little.
