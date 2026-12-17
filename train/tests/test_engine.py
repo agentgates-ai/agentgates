@@ -124,6 +124,7 @@ class AsyncEngineArgs:
     max_lora_rank: int = 16
     max_loras: int = 1
     max_cpu_loras: int = 1
+    quantization: str = ""
 
 
 class Out:
@@ -299,7 +300,9 @@ class ServedTests(unittest.TestCase):
 
     def test_an_owners_context_and_eager_reach_the_engine(self):
         s = self.served(context=2048, eager=True)
-        self.assertEqual((s.engine.args.max_model_len, s.engine.args.enforce_eager), (2048, True))
+        self.assertEqual((s.engine.args.max_model_len, s.engine.args.enforce_eager, s.engine.args.quantization), (2048, True, ""))
+        s = self.served(quantize="fp8")
+        self.assertEqual(s.engine.args.quantization, "fp8", "the weights read at 8 bits")
         s = self.served(context=1 << 20)
         self.assertEqual(s.engine.args.max_model_len, 4096, "never more than the model reads")
 
@@ -420,7 +423,7 @@ class EngineDoorTests(EngineDoorCase):
         self.assertNotIn("[stand-in] args", self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
 
     def test_engine_settings_are_checked_and_reach_the_engine(self):
-        for bad in ({"engine": "tgi"}, {"eager": "yes"}, {"context": 100}, {"context": True}):
+        for bad in ({"engine": "tgi"}, {"eager": "yes"}, {"context": 100}, {"context": True}, {"quantize": "int4"}, {"quantize": "fp8", "engine": "transformers"}):
             status, body = self.post("/serve", {"model": "toy-1b", **bad})
             self.assertEqual((status, body["code"]), (400, "bad_engine"), bad)
         self.post("/serve", {"model": "toy-1b", "eager": True, "context": 8192})
@@ -474,6 +477,19 @@ class MixtureTests(MixtureCase):
         self.post("/serve", {"model": "toy-1b"})
         s = self.wait_serving()
         self.assertEqual((s["state"], s["slots"]), ("ready", 16), s)
+
+
+class QuantizeTests(EngineDoorCase):
+    def test_eight_bit_weights_reach_the_engine_and_name_themselves_in_the_fingerprint(self):
+        self.post("/serve", {"model": "toy-1b"})
+        whole = self.wait_serving()["identity"]
+        self.call("DELETE", "/serve")
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "fp8"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["asked"].get("quantize")), ("ready", "fp8"), s)
+        self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 8 bits")
+        self.assertIn('"quantization": "fp8"', self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
 
 
 if __name__ == "__main__":

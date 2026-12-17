@@ -257,9 +257,14 @@ def files_digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-def identity_of(model: str, target: dict, thinking: bool, files: str) -> str:
-    """What is served, as one sha256: its name, how, and its files."""
-    return hashlib.sha256(json.dumps({"model": model, "method": target["method"], "base": target["base"], "thinking": thinking, "files": files}, sort_keys=True).encode("utf-8")).hexdigest()
+def identity_of(model: str, target: dict, thinking: bool, files: str, quantize: str | None = None) -> str:
+    """What is served, as one sha256: its name, how, and its files; and the
+    engine's 8-bit reading of the weights when asked (the same files, other
+    numbers), so a listing sees it."""
+    what = {"model": model, "method": target["method"], "base": target["base"], "thinking": thinking, "files": files}
+    if quantize:
+        what["quantize"] = quantize
+    return hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 class Serving:
@@ -429,7 +434,15 @@ class Serving:
         context = spec.get("context")
         if context is not None and (not isinstance(context, int) or isinstance(context, bool) or not CONTEXT_MIN <= context <= CONTEXT_MAX):
             raise ServeError(f'"context" is how many tokens the engine reads in one chat, prompt and answer together: a whole number from {CONTEXT_MIN} to {CONTEXT_MAX}', code="bad_engine")
-        return {"engine": engine, "eager": eager, "context": context}
+        quantize = spec.get("quantize")
+        if quantize not in (None, "fp8"):
+            raise ServeError('"quantize" is "fp8": the engine reads the weights at 8 bits, faster on GPUs that have 8-bit units (RTX PRO 6000, RTX 5090, RTX 4090, H100, H200, B200, B300), its answers close to the full weights\' and not the same', code="bad_engine")
+        if quantize and engine == "transformers":
+            raise ServeError('"quantize" is the engine\'s: transformers reads the weights whole', code="bad_engine")
+        out = {"engine": engine, "eager": eager, "context": context}
+        if quantize:
+            out["quantize"] = quantize
+        return out
 
     def start(self, spec) -> dict:
         if not isinstance(spec, dict):
@@ -575,7 +588,7 @@ class Serving:
             # Its fingerprint, from the files it is about to load.
             self._set(phase="reading the model's files")
             files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
-            identity = identity_of(state["model"], target, state["thinking"], files)
+            identity = identity_of(state["model"], target, state["thinking"], files, (state.get("asked") or {}).get("quantize"))
             asked = state.get("asked") or {"engine": "auto", "eager": False, "context": None}
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
@@ -585,7 +598,7 @@ class Serving:
                     # The engine's own: the GPUs it shares the model across, how
                     # many chats it answers at once, what the owner asked of it,
                     # where it keeps what it builds, and the weights' size.
-                    "gpu_list": self.gpus, "slots": ENGINE_SLOTS, "eager": asked.get("eager", False), "context": asked.get("context"),
+                    "gpu_list": self.gpus, "slots": ENGINE_SLOTS, "eager": asked.get("eager", False), "context": asked.get("context"), "quantize": asked.get("quantize"),
                     "cache": str(self.engine_cache), "bytes": (self.models.entry(target["base"]) or {}).get("bytes") if target["base"] else None}
             write_json(self.spec_path, spec)
             with self.lock:

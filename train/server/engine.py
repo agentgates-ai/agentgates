@@ -258,6 +258,8 @@ class Served:
             "max_num_seqs": self.slots,
             "load_format": "safetensors" if self.spec.get("safetensors_only") else "auto",
             "enforce_eager": bool(self.spec.get("eager")),
+            # The owner's ask: the weights read at 8 bits on the GPU.
+            **({"quantization": "fp8"} if self.spec.get("quantize") == "fp8" else {}),
             "seed": 0,
             "disable_log_stats": True,
             "enable_log_requests": False,
