@@ -554,6 +554,24 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(ids[1], T.call_id9("c9"))
         self.assertEqual([m.get("tool_call_id") for m in out[2:6]], [ids[1], ids[0], ids[2], None])
         self.assertNotEqual(out[6]["tool_calls"][0]["id"], ids[0], "a later call's id is its own")
+        # An answer that names no id never takes the id a later answer names.
+        out = T.template_messages([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "x", "function": {"name": "a", "arguments": {}}}, {"function": {"name": "b", "arguments": {}}}]},
+            {"role": "tool", "content": "b's answer"},
+            {"role": "tool", "tool_call_id": "x", "content": "a's answer"},
+        ])
+        a, b = [c["id"] for c in out[1]["tool_calls"]]
+        self.assertEqual([m["tool_call_id"] for m in out[2:]], [b, a])
+        # A row's ids as whole numbers: the same nine for a call and its
+        # answer, in training and when the chat is served.
+        chat = [{"role": "user", "content": "go"}, {"role": "assistant", "content": None, "tool_calls": [{"id": 7, "type": "function", "function": {"name": "wait", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": 7, "content": "done"}]
+        out = T.template_messages(chat)
+        self.assertEqual(out[1]["tool_calls"][0]["id"], out[2]["tool_call_id"])
+        served = T.check_chat({"messages": chat}, {"model": "m"})["messages"]
+        self.assertEqual(T.template_messages(served)[1]["tool_calls"][0]["id"], out[1]["tool_calls"][0]["id"])
+        self.assertEqual(T.template_messages(served)[2]["tool_call_id"], out[2]["tool_call_id"])
 
     def test_a_base_is_asked_by_name_only_under_an_adapter(self):
         msgs = {"messages": [{"role": "user", "content": "hi"}]}
@@ -688,10 +706,17 @@ class CallFormTests(unittest.TestCase):
                              "<arg_value>3</arg_value></tool_call><tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [OPEN, WAIT], opened=True, form="glm")
         self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "leverage": 3}), ("wait", {"reason": "x"})])
         self.assertEqual((read["content"], read["reasoning"]), ("Short ETH.", None))
-        # A call with no arguments, and one cut off.
+        # A call with no arguments, and one cut off by the answer's length
+        # (when the model stopped by itself, an unclosed call is words).
         self.assertEqual(self.args(T.read_answer("<tool_call>wait</tool_call>", [WAIT], form="glm")), [("wait", {})])
-        read = T.read_answer("I wait.<tool_call>wait<arg_key>rea", [WAIT], form="glm")
+        read = T.read_answer("I wait.<tool_call>wait<arg_key>rea", [WAIT], form="glm", ended=False)
         self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I wait.", [], True))
+        read = T.read_answer("I wait.<tool_call>wait<arg_key>rea", [WAIT], form="glm")
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I wait.<tool_call>wait<arg_key>rea", [], False))
+        # An argument left unclosed inside a closed call: words, not a call
+        # with fewer arguments.
+        read = T.read_answer("<tool_call>wait<arg_key>reason</arg_key><arg_value>x</tool_call>", [WAIT], form="glm")
+        self.assertEqual((read["tool_calls"], read["content"]), ([], "<tool_call>wait<arg_key>reason</arg_key><arg_value>x</tool_call>"))
         # Qwen's readers never read GLM's form: that was the gap.
         self.assertEqual(T.read_answer("<tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [WAIT])["tool_calls"], [])
 
@@ -699,15 +724,19 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer('{"name": "open_position", "parameters": {"market": "ETH", "margin_usd": 20.5}}', [OPEN], form="llama3")
         self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5})])
         self.assertEqual(read["content"], "")
+        # Its templates take one call a turn: one is given (the next chat
+        # would be refused with two).
         read = T.read_answer('{"name": "wait", "parameters": {"reason": "a"}}; {"name": "wait", "parameters": {"reason": "b"}}', [WAIT], form="llama3")
-        self.assertEqual(self.args(read), [("wait", {"reason": "a"}), ("wait", {"reason": "b"})])
+        self.assertEqual(self.args(read), [("wait", {"reason": "a"})])
         # JSON that calls no tool the chat offered stays words; a call cut
         # off where the answer stopped is no call.
         for text in ('{"name": "Bob", "parameters": {}}', '{"price": 97250}', 'I wait. {"name": "wait", "parameters": {}}'):
             self.assertEqual(T.read_answer(text, [WAIT], form="llama3")["tool_calls"], [], text)
             self.assertEqual(T.read_answer(text, [WAIT], form="llama3")["content"], text)
-        read = T.read_answer('{"name": "wait", "parameters": {"rea', [WAIT], form="llama3")
-        self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+        # A cut answer of JSON cannot be told from a cut call: its words.
+        for ended in (True, False):
+            read = T.read_answer('{"name": "wait", "parameters": {"rea', [WAIT], form="llama3", ended=ended)
+            self.assertEqual((read["tool_calls"], read["unfinished"], read["content"]), ([], False, '{"name": "wait", "parameters": {"rea'))
 
     def test_mistral_writes_a_list_or_each_call_after_its_mark(self):
         # Mistral 7B v0.3: one mark, a JSON list of calls with their ids.
@@ -721,8 +750,10 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual(read["content"], "Opening.")
         read = T.read_answer('[THINK]Funding is crowded.[/THINK]I wait.', [WAIT], form="mistral")
         self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
-        read = T.read_answer('[TOOL_CALLS]open_position[ARGS]{"market": "E', [OPEN], form="mistral")
+        read = T.read_answer('[TOOL_CALLS]open_position[ARGS]{"market": "E', [OPEN], form="mistral", ended=False)
         self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+        read = T.read_answer('[TOOL_CALLS]open_position[ARGS]{"market": "E', [OPEN], form="mistral")
+        self.assertEqual((read["tool_calls"], read["unfinished"], read["content"]), ([], False, '[TOOL_CALLS]open_position[ARGS]{"market": "E'))
 
     def test_gemma4_writes_its_own_object_syntax(self):
         args = {"market": "ETH", "margin_usd": 20.5, "leverage": 3, "reduce": False, "sides": {"ETH": "short", "BTC": "long"}, "stops": [4100, 4200],
@@ -733,8 +764,11 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual(read["content"], "Short ETH.")
         read = T.read_answer("<|channel>thought\nFunding is crowded.<channel|>I wait.", [WAIT], form="gemma4")
         self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
-        read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:wait{{reason:{T.GEMMA_QUOTE}x", [WAIT], form="gemma4")
+        read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:wait{{reason:{T.GEMMA_QUOTE}x", [WAIT], form="gemma4", ended=False)
         self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+        # Python's True, which a model may write, is true.
+        read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:open_position{{reduce:True,market:{T.GEMMA_QUOTE}ETH{T.GEMMA_QUOTE}}}{T.GEMMA_CALL_CLOSE}", [OPEN], form="gemma4")
+        self.assertEqual(self.args(read), [("open_position", {"reduce": True, "market": "ETH"})])
         # Not its syntax: the text stays words.
         read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:wait{{reason:{T.GEMMA_QUOTE}x{T.GEMMA_QUOTE},,,}}{T.GEMMA_CALL_CLOSE}", [WAIT], form="gemma4")
         self.assertEqual(read["tool_calls"], [])
@@ -748,8 +782,12 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["cut_in_thinking"]), ("Quiet.", "I wait.", [], False))
         read = T.read_answer("<|channel|>analysis<|message|>Still reading the figure", [WAIT], form="harmony")
         self.assertEqual((read["reasoning"], read["content"], read["cut_in_thinking"]), ("Still reading the figure", "", True))
-        read = T.read_answer('<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>{"reas', [WAIT], form="harmony")
+        read = T.read_answer('<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>{"reas', [WAIT], form="harmony", ended=False)
         self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+        # An answer with none of its marks is its words, tools or none.
+        for tools in ([WAIT], []):
+            read = T.read_answer("Plain words, no marks.", tools, form="harmony")
+            self.assertEqual((read["content"], read["unfinished"], read["reasoning"]), ("Plain words, no marks.", False, None))
 
     def test_python_call_syntax(self):
         # LFM2.5: Python's literals, a mapping as JSON, between its marks.
@@ -780,6 +818,98 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual(self.args(read), [("wait", {"reason": "x"})])
         # Qwen's <function=...> is not this form.
         self.assertEqual(T.read_answer("<function=wait>\n<parameter=reason>\nx\n</parameter>\n</function>", [WAIT], form="minicpm")["tool_calls"], [])
+
+    def test_no_answer_keeps_a_reader_busy(self):
+        # The second model's review: one GLM answer of 3,000 values left
+        # unclosed kept a pattern reading for more than 15 minutes, and the
+        # door ends a serving process that does not answer in 900 s. Each
+        # form's worst answers here, about 16,384 tokens' worth, read fast.
+        import time
+        n = 6000
+        hostile = {
+            "glm": ["<tool_call>wait" + "<arg_key>k</arg_key><arg_value>" * n + "</tool_call>", "<tool_call>" * n, "<tool_call>wait" + "<arg_key>" * n],
+            "minimax": ["<minimax:tool_call>" + '<invoke name="wait">' * n + "</minimax:tool_call>",
+                        '<minimax:tool_call><invoke name="wait">' + '<parameter name="x">' * n + "</invoke></minimax:tool_call>"],
+            "minicpm": ['<function name="wait">' + '<param name="x">' * n + "</function>", '<function name="' * n, "<function " * n],
+            "gemma4": [T.GEMMA_CALL_OPEN + "call:wait{" + "a:[" * n + T.GEMMA_CALL_CLOSE, T.GEMMA_CALL_OPEN * n],
+            "mistral": ["[TOOL_CALLS]wait[ARGS]" + "[" * n, "[TOOL_CALLS]" * n, "[TOOL_CALLS] " + "[" * n],
+            "llama3": ['{"name": "wait", "parameters": ' + "[" * n, "{" * n],
+            "harmony": ["<|start|>" * n, "<|channel|>analysis<|message|>" * n, '<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>' + "[" * n],
+            "pythonic": ["[wait(reason=" + "[" * n + "])]", "<|tool_call_start|>" * n, "[" + "wait(reason='x'), " * n + "]"],
+            "qwen": ["<tool_call>" * n, "<tool_call><function=wait>" + "<parameter=x>" * n],
+        }
+        for form, texts in hostile.items():
+            for text in texts:
+                for ended in (True, False):
+                    t = time.time()
+                    read = T.read_answer(text, [WAIT, OPEN], form=form, ended=ended)
+                    took = time.time() - t
+                    self.assertLess(took, 2.0, f"{form}: {took:.1f} s on {text[:60]!r}")
+                    self.assertIsInstance(read["content"], str)
+
+    def test_a_call_the_model_ended_is_never_lost(self):
+        # A line break inside a text in the call's JSON, as models write one.
+        text = '{"name": "wait", "parameters": {"reason": "line one\nline two"}}'
+        self.assertEqual(self.args(T.read_answer(text, [WAIT], form="llama3")), [("wait", {"reason": "line one\nline two"})])
+        text = '[TOOL_CALLS]wait[ARGS]{"reason": "line one\nline two"}'
+        self.assertEqual(self.args(T.read_answer(text, [WAIT], form="mistral")), [("wait", {"reason": "line one\nline two"})])
+        text = '<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>{"reason": "a\tb"}'
+        self.assertEqual(self.args(T.read_answer(text, [WAIT], form="harmony")), [("wait", {"reason": "a\tb"})])
+        # A call the model ended that does not parse is its words, never "".
+        for form, text in (("mistral", '[TOOL_CALLS]wait[ARGS]{"reason": "x",}'), ("harmony", '<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>{"reason": x}'),
+                           ("llama3", '{"name": "wait", "parameters": {"reason": "x",}}'), ("gemma4", T.GEMMA_CALL_OPEN + "call:wait{reason:")):
+            read = T.read_answer(text, [WAIT], form=form, ended=True)
+            self.assertEqual((read["tool_calls"], read["unfinished"]), ([], False), form)
+            self.assertTrue(read["content"], form)
+        # Words a user asked for as JSON, cut by the length: they come back.
+        text = '{"name": "Alice", "orders": [{"market": "BTC"'
+        self.assertEqual(T.read_answer(text, [WAIT], form="llama3", ended=False)["content"], text)
+        # Words that hold "<function" are words for MiniCPM5.
+        for text in ("#include <functional>\nint main() {}", "The tag <function> is not HTML."):
+            for ended in (True, False):
+                read = T.read_answer(text, [WAIT], form="minicpm", ended=ended)
+                self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), (text, [], False))
+
+    def test_python_calls_with_names_python_keeps_for_itself(self):
+        quote = {"type": "function", "function": {"name": "get-quote", "parameters": {"type": "object", "properties": {"market": {"type": "string"}}}}}
+        send = {"type": "function", "function": {"name": "wallet.send", "parameters": {"type": "object", "properties": {"to": {"type": "string"}}}}}
+        move = {"type": "function", "function": {"name": "move", "parameters": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"},
+                                                                                                         "sides": {"type": "object"}, "tags": {"type": "array"}}}}}
+        tools = [quote, send, move]
+        read = T.read_answer('[get-quote(market="BTC"), wallet.send(to="0xabc")]', tools, form="pythonic")
+        self.assertEqual(self.args(read), [("get-quote", {"market": "BTC"}), ("wallet.send", {"to": "0xabc"})])
+        read = T.read_answer("<|tool_call_start|>[move(from='a', to='b')]<|tool_call_end|>", tools, form="pythonic")
+        self.assertEqual(self.args(read), [("move", {"from": "a", "to": "b"})])
+        # Llama 4 writes every value as a string: an object or a list as
+        # Python writes them is read as one, by the tool's schema.
+        read = T.read_answer('[move(from="a", sides="{\'ETH\': \'short\'}", tags="[\'a\', \'b\']")]', tools, form="pythonic")
+        self.assertEqual(self.args(read), [("move", {"from": "a", "sides": {"ETH": "short"}, "tags": ["a", "b"]})])
+        # A stand-in name inside a value stays the value's own text.
+        read = T.read_answer('[move(from="[get-quote(x)", to="b")]', tools, form="pythonic")
+        self.assertEqual(self.args(read), [("move", {"from": "[get-quote(x)", "to": "b"})])
+
+    def test_llama3_gives_one_call_and_values_json_cannot_write_stay_words(self):
+        # Llama 3's templates take one call a turn.
+        read = T.read_answer('{"name": "wait", "parameters": {"reason": "a"}}; {"name": "wait", "parameters": {"reason": "b"}}', [WAIT], form="llama3")
+        self.assertEqual(self.args(read), [("wait", {"reason": "a"})])
+        # NaN, a number too long to write, a set: the call is its words.
+        read = T.read_answer('<tool_call>\n{"name": "wait", "arguments": {"reason": NaN}}\n</tool_call>', [WAIT])
+        self.assertEqual(read["tool_calls"], [])
+        read = T.read_answer("[wait(reason=0x" + "F" * 5000 + ")]", [WAIT], form="pythonic")
+        self.assertEqual(read["tool_calls"], [])
+        read = T.read_answer('<function name="wait"><param name="tags">[{1, 2}]</param></function>', [WAIT], form="minicpm")
+        self.assertEqual(self.args(read), [("wait", {"tags": "[{1, 2}]"})])
+
+    def test_a_reader_that_fails_gives_the_answer_back_as_words(self):
+        tok = FormTok("none")
+        reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
+        kept = T.read_answer
+        T.read_answer = lambda *a, **k: 1 / 0
+        try:
+            read = reader.read("Some words.", [WAIT], False, True)
+        finally:
+            T.read_answer = kept
+        self.assertEqual((read["content"], read["tool_calls"], read["error"]), ("Some words.", [], "ZeroDivisionError"))
 
     def test_each_models_form_is_found_from_its_own_template_and_its_marks_kept(self):
         served = [{"role": "user", "content": "go"}]

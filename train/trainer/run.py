@@ -262,10 +262,15 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
             n, words = refused[0]
             raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
         examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
-        if any(R.has_tools(r) for r in chats):
-            # The calls it learns, as the serving process will read them.
-            calls = T.reader_for(tok, render, serving_stops(tok, path))
-            say(f"chats with tools: when this model is served, {calls.words}")
+        if what == "train on" and any(R.has_tools(r) for r in chats):
+            # The calls it learns, as the serving process will read them:
+            # said once, and never what stops a paid job.
+            try:
+                calls = T.reader_for(tok, render, serving_stops(tok, path))
+                say(f"chats with tools: when this model is served, {calls.words}")
+            except Exception as err:  # noqa: BLE001 - a log line only
+                calls = None
+                say(f"chats with tools: how the served model's calls are read was not found ({type(err).__name__})")
     examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
     if not examples:
         raise SystemExit(f"no row holds an answer to learn: {R.ANSWER_AFTER_READING}")

@@ -247,7 +247,9 @@ class Served:
             if t in self.eos:
                 new, ended = new[:i], True
                 break
-        read = self.reader.read(self.reader.text(new), tools or [], opened)
+        read = self.reader.read(self.reader.text(new), tools or [], opened, ended)
+        if read.get("error"):
+            say(f"an answer's text could not be read in its form ({read['error']}): it was given back as words")
         if read["tool_calls"]:
             finish = "tool_calls"
         elif ended and not read["unfinished"] and not read["cut_in_thinking"]:

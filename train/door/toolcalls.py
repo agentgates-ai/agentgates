@@ -58,9 +58,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
+import keyword
 import re
 import secrets
+import tokenize
 
 from . import rows as R
 
@@ -143,14 +146,14 @@ def check_chat(body, served: dict) -> dict:
                 f = c.get("function") if isinstance(c, dict) else None
                 if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not isinstance(f.get("arguments", "{}"), (str, dict)):
                     raise ChatError(f'message {i}: a tool call is {{"id": "...", "type": "function", "function": {{"name": "...", "arguments": "{{...}}"}}}}')
-                kept.append({"id": c.get("id") if isinstance(c.get("id"), str) else None, "type": "function", "function": {"name": f["name"], "arguments": f.get("arguments", "{}")}})
+                kept.append({"id": id_text(c.get("id")), "type": "function", "function": {"name": f["name"], "arguments": f.get("arguments", "{}")}})
             item["tool_calls"] = kept
         if m["role"] == "assistant" and isinstance(m.get("reasoning_content"), str):
             item["reasoning_content"] = m["reasoning_content"]
         if m["role"] == "tool":
             item["content"] = item["content"] or ""
-            if isinstance(m.get("tool_call_id"), str):
-                item["tool_call_id"] = m["tool_call_id"]
+            if id_text(m.get("tool_call_id")):
+                item["tool_call_id"] = id_text(m["tool_call_id"])
         out.append(item)
     if not any(m["role"] == "user" for m in out):
         raise ChatError("a chat has at least one user message")
@@ -197,6 +200,17 @@ def check_chat(body, served: dict) -> dict:
     return req
 
 
+def id_text(value) -> str | None:
+    """A call's id or a tool answer's as text: a text as it is, a whole
+    number as its digits (a row's ids may be numbers); None for anything
+    else. Training and serving read ids the same way."""
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
 def call_id9(value: str) -> str:
     """A tool call's id as a chat template reads it: nine letters and digits,
     an id of that shape as it is, any other the first nine of its hash."""
@@ -213,9 +227,10 @@ def template_messages(messages: list[dict]) -> list[dict]:
     length, and the door's own ids and OpenAI's are longer; GLM-5's puts
     tools' answers in their calls' order by them), no content as empty
     text. A call that names no id gets one by its place in the chat, and
-    the tool answers after it that name none take their calls' ids in
-    order: Mistral's templates refuse a call without one, and Gemma 4's
-    names a tool's answer by its call's id."""
+    the tool answers after it that name none take, in order, the ids of the
+    calls no later answer names: Mistral's templates refuse a call without
+    one, and Gemma 4's names a tool's answer by its call's id. An id that is
+    a whole number is read as its digits (id_text)."""
     out = []
     given: list[str] = []
     for n, m in enumerate(messages):
@@ -230,21 +245,30 @@ def template_messages(messages: list[dict]) -> list[dict]:
                 if isinstance(args, str):
                     try:
                         args = json.loads(args) if args.strip() else {}
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         args = {"arguments": args}
                 if not isinstance(args, dict):
                     args = {"value": args}
                 call = {"type": "function", "function": {"name": f.get("name", ""), "arguments": args}}
-                call["id"] = call_id9(c["id"]) if isinstance(c.get("id"), str) and c["id"] else f"c{n % 10000:04d}{k % 10000:04d}"
+                cid = id_text(c.get("id"))
+                call["id"] = call_id9(cid) if cid else f"c{n % 10000:04d}{k % 10000:04d}"
                 calls.append(call)
             item["tool_calls"] = calls
-            given = [c["id"] for c in calls]
+            # The ids the tool answers after this message name are theirs;
+            # the rest go, in order, to the answers that name none.
+            named = set()
+            for later in messages[n + 1:]:
+                if later.get("role") != "tool":
+                    break
+                tid = id_text(later.get("tool_call_id"))
+                if tid:
+                    named.add(call_id9(tid))
+            given = [c["id"] for c in calls if c["id"] not in named]
         if isinstance(m.get("reasoning_content"), str):
             item["reasoning_content"] = m["reasoning_content"]
-        if m.get("tool_call_id"):
-            item["tool_call_id"] = call_id9(str(m["tool_call_id"]))
-            if item["tool_call_id"] in given:
-                given.remove(item["tool_call_id"])
+        tid = id_text(m.get("tool_call_id"))
+        if tid:
+            item["tool_call_id"] = call_id9(tid)
         elif m["role"] == "tool" and given:
             item["tool_call_id"] = given.pop(0)
         out.append(item)
@@ -252,6 +276,31 @@ def template_messages(messages: list[dict]) -> list[dict]:
 
 
 # ── the answer ──────────────────────────────────────────────────────────────
+
+# A model's JSON as it writes it: a line break or a tab inside a text is
+# taken (strict=False), as models write them; nesting deeper than Python
+# reads is no JSON.
+_JSON = json.JSONDecoder(strict=False)
+
+
+def _json(text: str):
+    """(the JSON value the whole text is, True), or (None, False)."""
+    try:
+        return _JSON.decode(text), True
+    except (ValueError, RecursionError):
+        return None, False
+
+
+def _json_at(s: str, pos: int):
+    """(the JSON value that begins at s[pos], spaces before it skipped,
+    where it ends), or None."""
+    n = len(s)
+    while pos < n and s[pos].isspace():
+        pos += 1
+    try:
+        return _JSON.raw_decode(s, pos)
+    except (ValueError, RecursionError):
+        return None
 
 
 def _first_call(text: str, opens: tuple = (CALL_OPEN, FUNCTION_OPEN)) -> int:
@@ -298,11 +347,16 @@ def _known(name, tools: list) -> bool:
     return any(isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") == name for t in tools or [])
 
 
-def typed(raw: str, schema: dict | None):
-    """A parameter written as text, read by the type its schema names."""
+def _kind(schema: dict | None):
     kind = (schema or {}).get("type")
     if isinstance(kind, list):
         kind = next((k for k in kind if k != "null"), None)
+    return kind
+
+
+def typed(raw: str, schema: dict | None):
+    """A parameter written as text, read by the type its schema names."""
+    kind = _kind(schema)
     t = raw.strip()
     if kind == "string":
         return raw
@@ -321,30 +375,94 @@ def typed(raw: str, schema: dict | None):
         return int(v) if v.is_integer() else v
     if kind == "boolean":
         return True if t.lower() == "true" else False if t.lower() == "false" else raw
-    if kind in ("object", "array"):
-        try:
-            return json.loads(t)
-        except ValueError:
-            return raw
+    v, ok = _json(t)
+    return v if ok else raw
+
+
+def _jsonable(v, depth: int = 0) -> bool:
+    """A value JSON writes as it is: objects with text keys, lists, text,
+    true, false, null, and numbers that are no NaN, no infinity and not too
+    long to write."""
+    if depth > 200:
+        return False
+    if v is None or isinstance(v, (bool, str)):
+        return True
+    if isinstance(v, int):
+        return v.bit_length() <= 12_000
+    if isinstance(v, float):
+        return v == v and v not in (float("inf"), float("-inf"))
+    if isinstance(v, list):
+        return all(_jsonable(x, depth + 1) for x in v)
+    if isinstance(v, dict):
+        return all(isinstance(k, str) and _jsonable(x, depth + 1) for k, x in v.items())
+    return False
+
+
+def _call(name: str, args) -> dict | None:
+    """A call as OpenAI's API gives it, or None when its arguments are not
+    JSON (NaN, infinity, a set, a number too long to write): its text then
+    stays the answer's words, which every caller can read."""
+    if not isinstance(args, str) and not _jsonable(args):
+        return None
     try:
-        return json.loads(t)
-    except ValueError:
-        return raw
-
-
-def _call(name: str, args) -> dict:
-    return {"id": "call_" + secrets.token_hex(12), "type": "function",
-            "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}}
+        text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return {"id": "call_" + secrets.token_hex(12), "type": "function", "function": {"name": name, "arguments": text}}
 
 
 def _args_of(value):
     """A call's arguments as written: an object, or JSON text of one."""
     if isinstance(value, str):
-        try:
-            return json.loads(value) if value.strip() else {}
-        except ValueError:
-            return value
+        if not value.strip():
+            return {}
+        v, ok = _json(value)
+        return v if ok else value
     return {} if value is None else value
+
+
+def _deeper_than(s: str, limit: int) -> bool:
+    """Brackets nested deeper than `limit` (quotes not told apart): Python's
+    own reader of a value is never given such a text (it can crash on one)."""
+    depth = 0
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in ")]}":
+            depth -= 1
+    return False
+
+
+def _literal(text: str):
+    """(the value, True) for a text in Python's way of writing a value that
+    JSON writes too ({'a': 1}, [1, 2], True, None), read and never run; else
+    (None, False)."""
+    t = text.strip()
+    if not t or len(t) > 20_000 or _deeper_than(t, 100):
+        return None, False
+    try:
+        v = ast.literal_eval(t)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return None, False
+    if isinstance(v, tuple):
+        v = list(v)
+    if (v is None or isinstance(v, (dict, list, bool, int, float))) and _jsonable(v):
+        return v, True
+    return None, False
+
+
+def _text_value(raw: str, schema: dict | None):
+    """A value written as text, read by the type its schema names; where
+    the schema names an object, a list or nothing, a text in Python's way of
+    writing a value ({'a': 1}, True) is read as that value."""
+    v = typed(raw, schema)
+    if isinstance(v, str) and _kind(schema) not in ("string", "number", "integer", "boolean"):
+        lit, ok = _literal(v)
+        if ok:
+            return lit
+    return v
 
 
 def read_call(body: str, tools: list) -> dict | None:
@@ -352,11 +470,8 @@ def read_call(body: str, tools: list) -> dict | None:
     None when it names no function."""
     b = body.strip()
     if b.startswith("{"):
-        try:
-            obj = json.loads(b)
-        except ValueError:
-            obj = None
-        if not isinstance(obj, dict):
+        obj, ok = _json(b)
+        if not ok or not isinstance(obj, dict):
             return None
         name = obj.get("name")
         if not isinstance(name, str) or not name:
@@ -395,9 +510,10 @@ def _parameters(body: str) -> list[tuple[str, str]]:
         pos = end + (len(PARAMETER_CLOSE) if body.startswith(PARAMETER_CLOSE, end) else 0)
 
 
-def read_calls(text: str, tools: list) -> tuple[str, list[dict], bool]:
+def read_calls(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     """Qwen's forms: (the words outside the calls, the calls, whether a call
-    was cut off). A call's text that names no function stays in the words."""
+    was cut off). A call's text that names no function stays in the words.
+    Read as in every image before: a call left unclosed is a cut call."""
     words, calls = [], []
     unfinished = False
     pos = 0
@@ -423,23 +539,37 @@ def read_calls(text: str, tools: list) -> tuple[str, list[dict], bool]:
     return "".join(words).strip(), calls, unfinished
 
 
-def _blocks(text: str, opener: str, closer: str, parse) -> tuple[str, list[dict], bool]:
+def _find(opener: str):
+    """A form's call opening, found by its text."""
+    def find(text: str, pos: int):
+        i = text.find(opener, pos)
+        return (i, i + len(opener)) if i >= 0 else None
+    return find
+
+
+def _blocks(text: str, find_open, closer: str, parse, ended: bool) -> tuple[str, list[dict], bool]:
     """(the words outside the calls, the calls, whether a call was cut off)
-    for a form that writes each call, or a group of them, between `opener`
-    and `closer`. `parse(what is between)` gives its calls, or None when it
-    names none: that text then stays in the words."""
+    for a form that writes each call, or a group of them, between an opening
+    (`find_open(text, pos)`: where it starts and ends, or None) and
+    `closer`. `parse(what is between)` gives its calls, or None when it names
+    none: that text then stays in the words. An opening never closed is a
+    call the answer's length cut off; when the model stopped by itself
+    (`ended`), it is the answer's words."""
     words, calls = [], []
     pos = 0
     while True:
-        i = text.find(opener, pos)
-        if i < 0:
+        at = find_open(text, pos)
+        if at is None:
             words.append(text[pos:])
             return "".join(words).strip(), calls, False
+        i, start = at
         words.append(text[pos:i])
-        j = text.find(closer, i + len(opener))
+        j = text.find(closer, start)
         if j < 0:
-            return "".join(words).strip(), calls, True
-        got = parse(text[i + len(opener):j])
+            if ended:
+                words.append(text[i:])
+            return "".join(words).strip(), calls, not ended
+        got = parse(text[start:j])
         if got:
             calls.extend(got)
         else:
@@ -447,59 +577,106 @@ def _blocks(text: str, opener: str, closer: str, parse) -> tuple[str, list[dict]
         pos = j + len(closer)
 
 
+def _tagged(body: str, start, end_tag: str) -> list[tuple[str, str]]:
+    """Each <tag name="NAME">VALUE</tag> of a text, left to right, as
+    (NAME, VALUE): `start` is the text up to the name's first quote, or a
+    pattern for it. Read with str.find: a pattern took minutes on openings
+    left unclosed (Train your AI session 24's review)."""
+    out, pos = [], 0
+    while True:
+        if isinstance(start, str):
+            i = body.find(start, pos)
+            k = i + len(start)
+        else:
+            m = start.search(body, pos)
+            i, k = (m.start(), m.end()) if m else (-1, -1)
+        if i < 0:
+            return out
+        q = body.find('">', k)
+        if q < 0:
+            return out
+        e = body.find(end_tag, q + 2)
+        if e < 0:
+            return out
+        out.append((body[k:q], body[q + 2:e]))
+        pos = e + len(end_tag)
+
+
 # GLM-4.5 and on: the name, then each argument's key and value (a string as
 # it is, any other value as JSON), with a line between each or none.
-GLM_PAIR = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE = "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"
+
+
+def _glm_pairs(body: str) -> list[tuple[str, str]]:
+    """Each <arg_key>key</arg_key><arg_value>value</arg_value>, left to
+    right with str.find: a pattern took minutes on values left unclosed
+    (Train your AI session 24's review: 1,000 of them, 43 seconds)."""
+    out, pos, n = [], 0, len(body)
+    while True:
+        i = body.find(ARG_KEY, pos)
+        j = body.find(ARG_KEY_CLOSE, i + len(ARG_KEY)) if i >= 0 else -1
+        if j < 0:
+            return out
+        v = j + len(ARG_KEY_CLOSE)
+        while v < n and body[v].isspace():
+            v += 1
+        if not body.startswith(ARG_VALUE, v):
+            pos = j + len(ARG_KEY_CLOSE)
+            continue
+        e = body.find(ARG_VALUE_CLOSE, v + len(ARG_VALUE))
+        if e < 0:
+            return out
+        out.append((body[i + len(ARG_KEY):j], body[v + len(ARG_VALUE):e]))
+        pos = e + len(ARG_VALUE_CLOSE)
 
 
 def _glm_calls(body: str, tools: list) -> list[dict] | None:
-    k = body.find("<arg_key>")
+    k = body.find(ARG_KEY)
     name = (body if k < 0 else body[:k]).strip()
     if not TOOL_NAME.fullmatch(name):
         # Qwen's JSON inside <tool_call>, which some GLM models also write.
         call = read_call(body, tools)
         return [call] if call else None
+    pairs = _glm_pairs(body[k:]) if k >= 0 else []
+    if len(pairs) != body.count(ARG_KEY):
+        return None  # an argument left unclosed: not a call it finished
     params = {}
-    for m in GLM_PAIR.finditer(body[k:] if k >= 0 else ""):
-        key = m.group(1).strip()
-        params[key] = typed(m.group(2), _schema_of(tools, name, key))
-    return [_call(name, params)]
+    for key, value in pairs:
+        key = key.strip()
+        params[key] = typed(value, _schema_of(tools, name, key))
+    call = _call(name, params)
+    return [call] if call else None
 
 
-def read_glm(text: str, tools: list) -> tuple[str, list[dict], bool]:
-    return _blocks(text, CALL_OPEN, CALL_CLOSE, lambda b: _glm_calls(b, tools))
+def read_glm(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    return _blocks(text, _find(CALL_OPEN), CALL_CLOSE, lambda b: _glm_calls(b, tools), ended)
 
 
 PYTHON_TAG = "<|python_tag|>"
 
 
-def read_llama3(text: str, tools: list) -> tuple[str, list[dict], bool]:
+def read_llama3(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     """Llama 3's form: the whole answer is a call as JSON, {"name": ...,
-    "parameters": {...}} (several joined by ";" are read too). Read only when
-    every part is a call to a tool the chat offered: an answer of JSON that
-    calls nothing stays words."""
+    "parameters": {...}}. Read only when it is a call to a tool the chat
+    offered. Its templates take one call a turn, so one is given: a second
+    (joined by ";") would make the next chat one they refuse. Anything else,
+    a call cut by the answer's length too, stays the answer's words: a cut
+    answer of JSON cannot be told from a cut call."""
     s = text.strip()
     if s.startswith(PYTHON_TAG):
         s = s[len(PYTHON_TAG):].lstrip()
     if not s.startswith("{"):
         return text.strip(), [], False
-    dec = json.JSONDecoder()
-    calls, pos = [], 0
-    while pos < len(s):
-        try:
-            obj, end = dec.raw_decode(s, pos)
-        except ValueError:
-            # A call cut off where the answer stopped, or words.
-            cut = s[pos:].lstrip().startswith("{") and '"name"' in s[pos:pos + 200]
-            return ("", calls, True) if cut else (text.strip(), [], False)
-        args = _args_of(obj.get("parameters", obj.get("arguments", {}))) if isinstance(obj, dict) else None
-        if not isinstance(obj, dict) or not _known(obj.get("name"), tools) or not isinstance(args, dict):
-            return text.strip(), [], False
-        calls.append(_call(obj["name"], args))
-        pos = end
-        while pos < len(s) and s[pos] in " \t\r\n;":
-            pos += 1
-    return "", calls, False
+    got = _json_at(s, 0)
+    if got is None:
+        return text.strip(), [], False
+    obj, end = got
+    rest = s[end:].strip()
+    args = _args_of(obj.get("parameters", obj.get("arguments", {}))) if isinstance(obj, dict) else None
+    if not isinstance(obj, dict) or not _known(obj.get("name"), tools) or not isinstance(args, dict) or (rest and not rest.startswith(";")):
+        return text.strip(), [], False
+    call = _call(obj["name"], args)
+    return ("", [call], False) if call else (text.strip(), [], False)
 
 
 # Mistral: [TOOL_CALLS] and a JSON list of calls (7B v0.3), or each call as
@@ -509,52 +686,50 @@ TOOL_CALLS, ARGS, CALL_ID = "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"
 MISTRAL_THINK = ("[THINK]", "[/THINK]")
 
 
-def read_mistral(text: str, tools: list) -> tuple[str, list[dict], bool]:
+def _mistral_part(part: str, tools: list):
+    """(the calls one [TOOL_CALLS] mark begins, the words after them), or
+    None when what follows the mark is no call."""
+    p = part.lstrip()
+    if p.startswith("["):
+        got = _json_at(p, 0)
+        if got is None or not isinstance(got[0], list) or not got[0]:
+            return None
+        found = []
+        for c in got[0]:
+            if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not TOOL_NAME.fullmatch(c["name"]):
+                return None
+            call = _call(c["name"], _args_of(c.get("arguments", c.get("parameters", {}))))
+            if call is None:
+                return None
+            found.append(call)
+        return found, p[got[1]:]
+    a = p.find(ARGS)
+    if a < 0:
+        return None
+    name = p[:a].split(CALL_ID)[0].strip()
+    got = _json_at(p, a + len(ARGS))
+    if not TOOL_NAME.fullmatch(name) or got is None or not isinstance(got[0], dict):
+        return None
+    call = _call(name, got[0])
+    return ([call], p[got[1]:]) if call else None
+
+
+def read_mistral(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     i = text.find(TOOL_CALLS)
     if i < 0:
         return text.strip(), [], False
     words, calls = [text[:i]], []
-    dec = json.JSONDecoder()
     parts = text[i + len(TOOL_CALLS):].split(TOOL_CALLS)
     for n, part in enumerate(parts):
-        last = n == len(parts) - 1
-        p = part.lstrip()
-        if p.startswith("["):
-            try:
-                listed, end = dec.raw_decode(p)
-            except ValueError:
-                if last:
-                    return "".join(words).strip(), calls, True
-                words.append(TOOL_CALLS + part)
-                continue
-            if not isinstance(listed, list) or not listed or not all(
-                    isinstance(c, dict) and isinstance(c.get("name"), str) and TOOL_NAME.fullmatch(c["name"]) for c in listed):
-                words.append(TOOL_CALLS + part)
-                continue
-            calls += [_call(c["name"], _args_of(c.get("arguments", c.get("parameters", {})))) for c in listed]
-            words.append(p[end:])
-            continue
-        a = p.find(ARGS)
-        if a < 0:
-            if last:
+        got = _mistral_part(part, tools)
+        if got is None:
+            if n == len(parts) - 1 and not ended:
+                # The last call, cut off where the answer's length ended it.
                 return "".join(words).strip(), calls, True
             words.append(TOOL_CALLS + part)
             continue
-        name = p[:a].split(CALL_ID)[0].strip()
-        rest = p[a + len(ARGS):]
-        start = len(rest) - len(rest.lstrip())
-        try:
-            args, end = dec.raw_decode(rest, start)
-        except ValueError:
-            if last:
-                return "".join(words).strip(), calls, True
-            words.append(TOOL_CALLS + part)
-            continue
-        if not TOOL_NAME.fullmatch(name) or not isinstance(args, dict):
-            words.append(TOOL_CALLS + part)
-            continue
-        calls.append(_call(name, args))
-        words.append(rest[end:])
+        calls += got[0]
+        words.append(got[1])
     return "".join(words).strip(), calls, False
 
 
@@ -565,6 +740,7 @@ def read_mistral(text: str, tools: list) -> tuple[str, list[dict], bool]:
 GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE = "<|tool_call>", "<tool_call|>", '<|"|>'
 GEMMA_THINK = ("<|channel>thought", "<channel|>")
 _GEMMA_WORD = re.compile(r"[^,}\]\s]+")
+_PY_NAMES = {"true": True, "True": True, "false": False, "False": False, "null": None, "None": None}
 
 
 def _gemma_value(s: str, i: int):
@@ -612,10 +788,12 @@ def _gemma_value(s: str, i: int):
     m = _GEMMA_WORD.match(s, i)
     if not m:
         raise ValueError("no value")
-    try:
-        return json.loads(m.group(0)), m.end()
-    except ValueError:
-        return m.group(0), m.end()
+    word = m.group(0)
+    v, ok = _json(word)
+    if ok:
+        return v, m.end()
+    # Python's way of writing true, false and none, which a model may write.
+    return (_PY_NAMES[word] if word in _PY_NAMES else word), m.end()
 
 
 def _gemma_calls(body: str, tools: list) -> list[dict] | None:
@@ -627,88 +805,86 @@ def _gemma_calls(body: str, tools: list) -> list[dict] | None:
     if not TOOL_NAME.fullmatch(name):
         return None
     if k < 0:
-        return [_call(name, {})]
+        call = _call(name, {})
+        return [call] if call else None
     try:
         args, end = _gemma_value(b, k)
     except (ValueError, RecursionError):
         return None
     if not isinstance(args, dict) or b[end:].strip():
         return None
-    return [_call(name, args)]
+    call = _call(name, args)
+    return [call] if call else None
 
 
-def read_gemma4(text: str, tools: list) -> tuple[str, list[dict], bool]:
-    return _blocks(text, GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, lambda b: _gemma_calls(b, tools))
+def read_gemma4(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    return _blocks(text, _find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE, lambda b: _gemma_calls(b, tools), ended)
 
 
 # MiniMax M2: <minimax:tool_call>, then each call as <invoke name="...">
 # with <parameter name="...">value</parameter> (a string as it is, any other
 # value as JSON).
 MINIMAX_OPEN, MINIMAX_CLOSE = "<minimax:tool_call>", "</minimax:tool_call>"
-_INVOKE = re.compile(r'<invoke name="([^"]+)">(.*?)</invoke>', re.S)
-_NAMED_PARAMETER = re.compile(r'<parameter name="([^"]+)">(.*?)</parameter>', re.S)
 
 
 def _minimax_calls(body: str, tools: list) -> list[dict] | None:
     calls = []
-    for m in _INVOKE.finditer(body):
-        name = m.group(1).strip()
+    for name, inner in _tagged(body, '<invoke name="', "</invoke>"):
+        name = name.strip()
         if not TOOL_NAME.fullmatch(name):
             return None
-        params = {p.group(1): typed(p.group(2), _schema_of(tools, name, p.group(1))) for p in _NAMED_PARAMETER.finditer(m.group(2))}
-        calls.append(_call(name, params))
+        params = {key: typed(value, _schema_of(tools, name, key)) for key, value in _tagged(inner, '<parameter name="', "</parameter>")}
+        call = _call(name, params)
+        if call is None:
+            return None
+        calls.append(call)
     return calls or None
 
 
-def read_minimax(text: str, tools: list) -> tuple[str, list[dict], bool]:
-    return _blocks(text, MINIMAX_OPEN, MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools))
+def read_minimax(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    return _blocks(text, _find(MINIMAX_OPEN), MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools), ended)
 
 
 # MiniCPM5: <function name="...">, each argument <param name="...">value
 # </param> (a string with <, & or a line in <![CDATA[...]]>; other values as
 # Python writes them), </function>. Its "<function", "</function>", "<param"
 # and "</param>" are special tokens; the space after a mark is read whether
-# or not the tokenizer gives it back.
-MINICPM_OPEN = "<function"
-_MINICPM_NAME = re.compile(r'\s*name="([^"]+)">')
-_PARAM = re.compile(r'<param\s*name="([^"]+)">(.*?)</param>', re.S)
+# or not the tokenizer gives it back. A call begins only where `name="`
+# follows "<function" ("#include <functional>" is words).
+MINICPM_OPEN = re.compile(r'<function\s*name="')
+_MINICPM_PARAM = re.compile(r'<param\s*name="')
 _CDATA = ("<![CDATA[", "]]>")
 
 
 def _minicpm_value(raw: str, schema: dict | None):
     if raw.startswith(_CDATA[0]) and raw.endswith(_CDATA[1]):
         return raw[len(_CDATA[0]):-len(_CDATA[1])]
-    v = typed(raw, schema)
-    if isinstance(v, str) and (schema or {}).get("type") != "string" and len(v) <= 20_000:
-        try:
-            # Python's own way of writing a value ({'a': 1}, True): read as
-            # a literal, never run.
-            lit = ast.literal_eval(v.strip())
-        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
-            return v
-        if lit is None or isinstance(lit, (dict, list, bool, int, float)):
-            return lit
-    return v
+    return _text_value(raw, schema)
 
 
 def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
-    m = _MINICPM_NAME.match(body)
-    if not m or not TOOL_NAME.fullmatch(m.group(1).strip()):
+    q = body.find('">')
+    name = body[:q].strip() if q >= 0 else ""
+    if not TOOL_NAME.fullmatch(name):
         return None
-    name = m.group(1).strip()
-    params = {p.group(1): _minicpm_value(p.group(2), _schema_of(tools, name, p.group(1))) for p in _PARAM.finditer(body[m.end():])}
-    return [_call(name, params)]
+    params = {key: _minicpm_value(value, _schema_of(tools, name, key)) for key, value in _tagged(body[q + 2:], _MINICPM_PARAM, "</param>")}
+    call = _call(name, params)
+    return [call] if call else None
 
 
-def read_minicpm(text: str, tools: list) -> tuple[str, list[dict], bool]:
-    return _blocks(text, MINICPM_OPEN, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools))
+def _find_minicpm(text: str, pos: int):
+    m = MINICPM_OPEN.search(text, pos)
+    return (m.start(), m.end()) if m else None
+
+
+def read_minicpm(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    return _blocks(text, _find_minicpm, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools), ended)
 
 
 # Python's call syntax: [name(key=value, ...), ...], inside
 # <|tool_call_start|> and <|tool_call_end|> (LFM2.5) or as the whole answer
 # (Llama 4, whose template writes every value as a string).
 PY_OPEN, PY_CLOSE = "<|tool_call_start|>", "<|tool_call_end|>"
-_PY_NAMES = {"true": True, "True": True, "false": False, "False": False, "null": None, "None": None}
 
 
 def _py_value(node):
@@ -734,35 +910,102 @@ def _py_value(node):
     raise ValueError("not a value")
 
 
-def _py_calls(source: str, tools: list) -> list[dict] | None:
-    if len(source) > 200_000:
-        return None
+def _py_placeholders(source: str, tools: list) -> tuple[str, dict]:
+    """The text with what Python cannot read as a call put as a name it
+    can, and what each such name stands for: an offered tool's name that is
+    no Python name (get-quote, wallet.send) where a call to it begins, and a
+    word Python keeps for itself (from, class) as an argument's name."""
+    back: dict = {}
+    names = sorted({t["function"]["name"] for t in tools or [] if isinstance(t, dict) and isinstance(t.get("function"), dict)
+                    and isinstance(t["function"].get("name"), str) and not t["function"]["name"].isidentifier()}, key=len, reverse=True)
+    for k, name in enumerate(names):
+        stand = f"_agentgates_tool_{k}_"
+        source, n = re.subn(r"([\[,]\s*)" + re.escape(name) + r"(?=\s*\()", lambda m, s=stand: m.group(1) + s, source)
+        if n:
+            back[stand] = name
     try:
-        node = ast.parse(source.strip(), mode="eval").body
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return source, back
+    kept = [t for t in tokens if t.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER)]
+    words = [b for a, b, c in zip(kept, kept[1:], kept[2:])
+             if a.type == tokenize.OP and a.string in ("(", ",") and b.type == tokenize.NAME and keyword.iskeyword(b.string)
+             and c.type == tokenize.OP and c.string == "="]
+    if words:
+        starts = [0]
+        for line in source.splitlines(keepends=True):
+            starts.append(starts[-1] + len(line))
+        for t in reversed(words):
+            at = starts[t.start[0] - 1] + t.start[1]
+            stand = f"_agentgates_word_{t.string}_"
+            source = source[:at] + stand + source[at + len(t.string):]
+            back[stand] = t.string
+    return source, back
+
+
+def _unplaced(v, back: dict):
+    """A value with any stand-in name in its texts put back."""
+    if isinstance(v, str):
+        for stand, name in back.items():
+            v = v.replace(stand, name)
+        return v
+    if isinstance(v, list):
+        return [_unplaced(x, back) for x in v]
+    if isinstance(v, dict):
+        return {_unplaced(k, back): _unplaced(x, back) for k, x in v.items()}
+    return v
+
+
+def _py_name(node) -> str | None:
+    """A called name: a Python name, or names joined by dots."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _py_calls(source: str, tools: list) -> list[dict] | None:
+    if len(source) > 200_000 or _deeper_than(source, 100):
+        return None
+    source, back = _py_placeholders(source.strip(), tools)
+    try:
+        node = ast.parse(source, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     if not isinstance(node, ast.List) or not node.elts:
         return None
     calls = []
     for c in node.elts:
-        if not isinstance(c, ast.Call) or not isinstance(c.func, ast.Name) or c.args:
+        name = _py_name(c.func) if isinstance(c, ast.Call) and not c.args else None
+        name = back.get(name, name)
+        if not name or not TOOL_NAME.fullmatch(name):
             return None
-        name, params = c.func.id, {}
+        params = {}
         for kw in c.keywords:
             if kw.arg is None:
                 return None
+            key = back.get(kw.arg, kw.arg)
             try:
-                v = _py_value(kw.value)
+                v = _unplaced(_py_value(kw.value), back) if back else _py_value(kw.value)
             except (ValueError, RecursionError):
                 return None
-            params[kw.arg] = typed(v, _schema_of(tools, name, kw.arg)) if isinstance(v, str) else v
-        calls.append(_call(name, params))
+            # Llama 4's template writes every value as a string: read it by
+            # its schema, an object or a list as Python writes them too.
+            params[key] = _text_value(v, _schema_of(tools, name, key)) if isinstance(v, str) else v
+        call = _call(name, params)
+        if call is None:
+            return None
+        calls.append(call)
     return calls
 
 
-def read_pythonic(text: str, tools: list) -> tuple[str, list[dict], bool]:
+def read_pythonic(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     if PY_OPEN in text:
-        return _blocks(text, PY_OPEN, PY_CLOSE, lambda b: _py_calls(b, tools))
+        return _blocks(text, _find(PY_OPEN), PY_CLOSE, lambda b: _py_calls(b, tools), ended)
     s = text.strip()
     if not (s.startswith("[") and s.endswith("]")):
         return text.strip(), [], False
@@ -785,27 +1028,32 @@ _H_TO = re.compile(r"to=([^\s<]+)")
 _H_CHANNEL = re.compile(re.escape(H_CHANNEL) + r"\s*(\w+)")
 
 
-def _harmony_answer(text: str, tools: list, opened: bool) -> dict:
+def _harmony_answer(text: str, tools: list, opened: bool, ended: bool = True) -> dict:
+    if H_MESSAGE not in text and H_CHANNEL not in text and H_START not in text:
+        # None of its marks: the answer is words.
+        return {"content": text.strip(), "tool_calls": [], "reasoning": None, "unfinished": False, "cut_in_thinking": False}
     thinking, words, calls, unfinished = [], [], [], False
-    for part in text.split(H_START):
-        if not part.strip():
-            continue
+    parts = [p for p in text.split(H_START) if p.strip()]
+    for n, part in enumerate(parts):
+        cut = n == len(parts) - 1 and not ended
         head, said, body = part.partition(H_MESSAGE)
         if not said:
-            unfinished = True  # a header cut off before its message
+            if cut:
+                unfinished = True  # a header cut off before its message
+            else:
+                words.append(re.sub(r"<\|[a-z]+\|>", " ", part).strip())
             continue
         body = body.split(H_END, 1)[0]
         to = _H_TO.search(head)
         channel = _H_CHANNEL.search(head)
         if to and to.group(1).startswith("functions.") and tools:
             name = to.group(1)[len("functions."):]
-            try:
-                args = json.loads(body) if body.strip() else {}
-            except ValueError:
+            args, ok = _json(body) if body.strip() else ({}, True)
+            call = _call(name, args) if ok and TOOL_NAME.fullmatch(name) and isinstance(args, dict) else None
+            if call:
+                calls.append(call)
+            elif cut and not ok:
                 unfinished = True  # its arguments cut off where the answer stopped
-                continue
-            if TOOL_NAME.fullmatch(name) and isinstance(args, dict):
-                calls.append(_call(name, args))
             else:
                 words.append(body.strip())
         elif channel and channel.group(1) == "analysis":
@@ -818,10 +1066,11 @@ def _harmony_answer(text: str, tools: list, opened: bool) -> dict:
 
 
 class Form:
-    """One way models write their calls: its reader, the marks to keep when
-    the model's tokens are turned into text (special tokens, which that
-    otherwise drops), its thinking's opening and close (None: the form reads
-    its own), and where its calls begin (a call ends a thinking left open)."""
+    """One way models write their calls: its reader (`read(text, tools,
+    ended)`), the marks to keep when the model's tokens are turned into text
+    (special tokens, which that otherwise drops), its thinking's opening and
+    close (None: the form reads its own), and where its calls begin (a call
+    ends a thinking left open)."""
 
     def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None):
         self.name, self.read, self.markers, self.think, self.opens, self.answer = name, read, markers, think, opens, answer
@@ -832,26 +1081,27 @@ _THINK_MARKS = (THINK_OPEN, THINK_CLOSE)
 # every other), the forms with their own marks, the bare ones last.
 FORMS = {f.name: f for f in (
     Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN)),
-    Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>") + _THINK_MARKS, opens=(CALL_OPEN,)),
+    Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,)),
     Form("mistral", read_mistral, (TOOL_CALLS, ARGS, CALL_ID) + MISTRAL_THINK, think=MISTRAL_THINK, opens=(TOOL_CALLS,)),
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
     Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,)),
-    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=(MINICPM_OPEN,)),
+    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="')),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,)),
     Form("llama3", read_llama3, _THINK_MARKS),
 )}
 
 
-def read_answer(text: str, tools: list, opened: bool = False, form: str = "qwen") -> dict:
+def read_answer(text: str, tools: list, opened: bool = False, form: str = "qwen", ended: bool = True) -> dict:
     """The model's written answer as an assistant message's parts, read in
     the form its chat template writes (reader_for finds it; Qwen's by
-    default)."""
+    default). `ended`: the model stopped by itself, not at the answer's
+    length (a call left unclosed or unread is then words, not a cut call)."""
     f = FORMS.get(form) or FORMS["qwen"]
     if f.answer is not None:
-        return f.answer(text, tools, opened)
+        return f.answer(text, tools, opened, ended)
     thinking, rest = split_thinking(text, opened, f.think, f.opens)
-    content, calls, unfinished = f.read(rest, tools) if tools else (rest.strip(), [], False)
+    content, calls, unfinished = f.read(rest, tools, ended) if tools else (rest.strip(), [], False)
     return {"content": content, "tool_calls": calls, "reasoning": thinking, "unfinished": unfinished,
             "cut_in_thinking": opened and f.think[1] not in text and _first_call(text, f.opens) < 0}
 
@@ -945,18 +1195,23 @@ class Reader:
         think = self._form.think
         return bool(think) and prompt.rstrip().endswith(think[0])
 
-    def read(self, text: str, tools: list, opened: bool) -> dict:
-        return read_answer(text, tools, opened, self._form.name)
+    def read(self, text: str, tools: list, opened: bool, ended: bool = True) -> dict:
+        """read_answer's, never raising: an answer a reader fails on is
+        given back as its words, the failure's kind in "error" (the serving
+        process says it in its log; the model stays served)."""
+        try:
+            return read_answer(text, tools, opened, self._form.name, ended)
+        except Exception as err:  # noqa: BLE001 - one answer's text, given back
+            return {"content": text.strip(), "tool_calls": [], "reasoning": None, "unfinished": False, "cut_in_thinking": False,
+                    "error": type(err).__name__}
 
 
 def _is_probe(read: dict) -> bool:
     calls = read["tool_calls"]
     if len(calls) != 1 or calls[0]["function"]["name"] != "open_position" or read["content"] or read["unfinished"]:
         return False
-    try:
-        return json.loads(calls[0]["function"]["arguments"]) == PROBE_ARGS
-    except ValueError:
-        return False
+    v, ok = _json(calls[0]["function"]["arguments"])
+    return ok and v == PROBE_ARGS
 
 
 def reader_for(tokenizer, render, eos) -> Reader:
@@ -968,6 +1223,13 @@ def reader_for(tokenizer, render, eos) -> Reader:
     text back as the same call, and nothing else, is this model's. A
     template that writes no call, or one no form reads, keeps Qwen's forms,
     as before, and says so. Never raises."""
+    try:
+        return _reader_for(tokenizer, render, eos)
+    except Exception as err:  # noqa: BLE001 - said, and Qwen's forms read
+        return Reader(tokenizer, None, set(), set(), f"its calls could not be found from its chat template ({type(err).__name__}: {str(err)[:120]}), so they are read in Qwen's forms")
+
+
+def _reader_for(tokenizer, render, eos) -> Reader:
     special = special_ids(tokenizer)
     try:
         example = R.answer_of(PROBE[:1], PROBE[1:], PROBE_TOOLS, render)
