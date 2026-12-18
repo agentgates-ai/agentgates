@@ -913,6 +913,26 @@ class CallFormTests(unittest.TestCase):
                            ("minicpm", f'<function name="send"><param name="to">{addr}</param><param name="chain">base</param><param name="memo">{addr}</param>'
                                        '<param name="amount">5</param></function>')):
             self.assertEqual(self.args(T.read_answer(text, [send], form=form)), [("send", {"to": addr, "chain": "base", "memo": addr, "amount": 5})], form)
+        # A null for an optional text, declared either way, is null in every
+        # form that writes values as text; a text whose schema takes no null
+        # keeps the word.
+        opt = {"type": "function", "function": {"name": "plan", "parameters": {"type": "object", "properties": {
+            "memo": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "lesson": {"type": ["string", "null"]}, "reply": {"type": "string", "nullable": True},
+            "word": {"type": "string"}}}}}
+        want = [("plan", {"memo": None, "lesson": None, "reply": None, "word": "null"})]
+        texts = {
+            "qwen": "<tool_call>\n<function=plan>\n" + "".join(f"<parameter={k}>\nnull\n</parameter>\n" for k in ("memo", "lesson", "reply", "word")) + "</function>\n</tool_call>",
+            "glm": "<tool_call>plan" + "".join(f"<arg_key>{k}</arg_key><arg_value>null</arg_value>" for k in ("memo", "lesson", "reply", "word")) + "</tool_call>",
+            "minimax": '<minimax:tool_call><invoke name="plan">' + "".join(f'<parameter name="{k}">null</parameter>' for k in ("memo", "lesson", "reply", "word")) + "</invoke></minimax:tool_call>",
+            "minicpm": '<function name="plan">' + "".join(f'<param name="{k}">{"null" if k == "word" else "None"}</param>' for k in ("memo", "lesson", "reply", "word")) + "</function>",
+            "pythonic": '[plan(memo="None", lesson="None", reply="null", word="null")]',
+        }
+        for form, text in texts.items():
+            self.assertEqual(self.args(T.read_answer(text, [opt], form=form)), want, form)
+        # A tool whose "properties" is no object: its calls are still read.
+        odd = {"type": "function", "function": {"name": "wait", "parameters": {"properties": [1, 2]}}}
+        read = T.read_answer("<tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [odd], form="glm")
+        self.assertEqual(self.args(read), [("wait", {"reason": "x"})])
         # None for a number is null (MiniCPM5's and Llama 4's templates write a null so).
         read = T.read_answer('<function name="send"><param name="amount">5</param><param name="limit">None</param></function>', [send], form="minicpm")
         self.assertEqual(self.args(read), [("send", {"amount": 5, "limit": None})])

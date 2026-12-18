@@ -334,8 +334,9 @@ def _schema_of(tools: list, name: str, parameter: str) -> dict | None:
     for t in tools or []:
         f = t.get("function") if isinstance(t, dict) else None
         if isinstance(f, dict) and f.get("name") == name:
-            props = (f.get("parameters") or {}).get("properties") or {}
-            s = props.get(parameter)
+            params = f.get("parameters")
+            props = params.get("properties") if isinstance(params, dict) else None
+            s = props.get(parameter) if isinstance(props, dict) else None
             return s if isinstance(s, dict) else None
     return None
 
@@ -359,7 +360,7 @@ def _kind(schema: dict | None, depth: int = 0):
         for key in ("anyOf", "oneOf"):
             subs = schema.get(key)
             if isinstance(subs, list):
-                kinds = {k for k in (_kind(x, depth + 1) for x in subs) if k and k != "null"}
+                kinds = {k for k in (_kind(x, depth + 1) for x in subs[:64]) if k and k != "null"}
                 kind = kinds.pop() if len(kinds) == 1 else None
                 break
     enum = schema.get("enum")
@@ -368,16 +369,37 @@ def _kind(schema: dict | None, depth: int = 0):
     return kind if isinstance(kind, str) else None
 
 
+def _takes_null(schema: dict | None) -> bool:
+    """A parameter's schema takes a null: "null" among its types, a null
+    type among its "anyOf" or "oneOf", "nullable" true, or a null in its
+    "enum"."""
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    if kind == "null" or (isinstance(kind, list) and "null" in kind) or schema.get("nullable") is True:
+        return True
+    enum = schema.get("enum")
+    if isinstance(enum, list) and None in enum:
+        return True
+    for key in ("anyOf", "oneOf"):
+        subs = schema.get(key)
+        if isinstance(subs, list) and any(isinstance(x, dict) and x.get("type") == "null" for x in subs[:64]):
+            return True
+    return False
+
+
 def typed(raw: str, schema: dict | None):
-    """A parameter written as text, read by the type its schema names. None
-    or null is null for any type but text (Qwen3.6's and MiniCPM5's
-    templates write a null as None)."""
+    """A parameter written as text, read by the type its schema names. A
+    text that is exactly None or null is null (templates write a null so:
+    Qwen3.6's, GLM's and MiniMax M2's as null; Nemotron 3's, MiniCPM5's and
+    Llama 4's as None), unless the parameter is a text whose schema takes no
+    null: there the word stays."""
     kind = _kind(schema)
     t = raw.strip()
+    if t in ("None", "null") and (kind != "string" or _takes_null(schema)):
+        return None
     if kind == "string":
         return raw
-    if t in ("None", "null"):
-        return None
     if kind in ("number", "integer"):
         # "50%", "$20" and "1,000" are the number they write.
         n = t[:-1].strip() if t.endswith("%") else t
