@@ -647,6 +647,15 @@ class TrainerPlanTests(unittest.TestCase):
         self.assertEqual(adapter.routers_trained(object()), [])
         self.assertRegex("model.layers.1.mlp.gate", adapter.EXCLUDE)
         self.assertNotRegex("model.layers.1.mlp.gate_proj", adapter.EXCLUDE)
+        # Gemma 4: its projections of sound and images into the text, and
+        # its router's own linear layer; never its text's layers.
+        import re as _re
+        for name in ("model.embed_audio.embedding_projection", "model.embed_vision.embedding_projection", "model.audio_tower.output_proj",
+                     "model.language_model.layers.3.router.proj", "model.layers.3.mlp.router"):
+            self.assertTrue(_re.fullmatch(adapter.EXCLUDE, name), name)
+        for name in ("model.language_model.layers.3.per_layer_input_gate", "model.language_model.per_layer_model_projection",
+                     "model.language_model.layers.3.self_attn.q_proj", "model.language_model.layers.3.mlp.down_proj"):
+            self.assertFalse(_re.fullmatch(adapter.EXCLUDE, name), name)
 
 
 class FeedTests(unittest.TestCase):

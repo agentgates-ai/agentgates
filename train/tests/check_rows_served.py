@@ -511,6 +511,22 @@ def trl_takes_them(work: Path, trainer) -> dict:
         out["problems"].append("the experts are not adapted")
     if any(".mlp.gate." in n for n, p in peft.named_parameters() if p.requires_grad):
         out["problems"].append("a router weight trains")
+    # Gemma 4: the adapter on its text alone. The engine refused a Gemma 4
+    # adapter that held its audio projection (session 24, at Modal).
+    import re
+    import transformers
+
+    g_repo, g_revision = FAMILIES["gemma4"]
+    g_path = fetch(g_repo, g_revision, work, weights=True)
+    g_config = transformers.AutoConfig.from_pretrained(g_path)
+    gemma = getattr(transformers, g_config.architectures[0]).from_pretrained(g_path, dtype="float32", use_kernels=False)
+    adapted = sorted(n for n, m in get_peft_model(gemma, adapter.lora_config(4, 8)).named_modules() if hasattr(m, "lora_A"))
+    out["gemma4Adapted"] = sorted({n.rsplit(".", 1)[-1] for n in adapted})
+    outside = [n for n in adapted if re.search(r"(embed_audio|embed_vision|audio_tower|vision_tower|\.router)(\.|$)", n)]
+    if outside:
+        out["problems"].append(f"Gemma 4's adapter holds parts outside its text: {outside[:6]}")
+    if not adapted:
+        out["problems"].append("Gemma 4's text is not adapted")
     return out
 
 

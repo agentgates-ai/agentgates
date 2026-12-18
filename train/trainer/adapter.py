@@ -5,9 +5,15 @@ mixture of experts left alone.
 
 from __future__ import annotations
 
-# Vision parts of a model that reads images, and the router of a mixture of
-# experts: LoRA leaves both alone. Text is what is trained here.
-EXCLUDE = r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower)(\..*)?$|.*\.mlp\.gate$|.*\.router$"
+# Vision and audio parts of a model that reads images or sound, and the
+# router of a mixture of experts: LoRA leaves both alone. Text is what is
+# trained here, and the engine serves an adapter on text alone: it refused a
+# Gemma 4 adapter that held its audio projection (`embed_audio`; Train your
+# AI session 24, at Modal). Gemma 4's and Gemma 3n's projections of images
+# and sound into the text (`embed_vision`, `embed_audio`) sit outside their
+# towers; Gemma 4's router holds a linear layer (`router.proj`).
+EXCLUDE = (r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower|audio_model"
+           r"|audio_encoder|embed_vision|embed_audio)(\..*)?$|.*\.mlp\.gate$|.*\.router(\..*)?$")
 
 
 def leave_router_alone() -> None:
