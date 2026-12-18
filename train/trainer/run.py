@@ -222,6 +222,9 @@ def chat_template_error(err: Exception) -> SystemExit:
 
 MAX_LENGTH_WORDS = "\"max_length\" in the settings raises it"
 GPU_WORDS = "the most this GPU holds at 4 bits beside the weights: a machine with a larger GPU trains them"
+# How the log names, in a job that mixes them with chats with tools, the rows
+# that keep their own limits.
+PLAIN_ROWS = "rows of a prompt and a completion, or of text,"
 
 
 def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = None, what: str = "train on",
@@ -285,7 +288,11 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True, False) for r in texts]
     if not examples:
         raise SystemExit(f"no row holds an answer to learn: {R.ANSWER_AFTER_READING}")
-    kept, held, filled, cut, unlike, longest = [], 0, 0, 0, 0, 0
+    kept, unlike, longest = [], 0, 0
+    # Each count twice: [0] under `cut_at` and `hold` (every example of a
+    # job of one kind; the chats of a mixed job), [1] the rows that are no
+    # "messages" rows of a mixed job, under their own two limits.
+    held, filled, cut = [0, 0], [0, 0], [0, 0]
     for ids, start, exact, chat in examples:
         # In a mixed job a row that is no "messages" row is cut as it is
         # alone; the trainer cuts at the chats' longer length, so it is cut
@@ -293,12 +300,12 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         own = plain_cut is not None and not chat
         cut_here, hold_here = (plain_cut, plain_hold) if own else (cut_at, hold)
         if hold_here is not None and len(ids) > hold_here:
-            held += 1
+            held[own] += 1
             continue
         if start >= cut_here:
-            filled += 1
+            filled[own] += 1
             continue
-        cut += len(ids) > cut_here
+        cut[own] += len(ids) > cut_here
         if own:
             ids = ids[:cut_here]
         unlike += not exact
@@ -312,16 +319,21 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         + (f"; {len(texts)} rows of text trained as plain text" if texts else "")
         + (f"; {unanswered} chats with no answer after what they read were left out" if unanswered else "")
         + f"; the longest kept {longest} tokens"
-        + (f"; {held} longer than {hold} tokens were left out ({hold_words})" if held else "")
-        + (f"; {filled} whose prompt alone fills {cut_at} tokens were left out ({cut_words})" if filled else "")
-        + (f"; {cut} longer than {cut_at} tokens were cut there, their start kept ({cut_words})" if cut else ""))
+        + (f"; {held[0]} longer than {hold} tokens were left out ({hold_words})" if held[0] else "")
+        + (f"; {filled[0]} whose prompt alone fills {cut_at} tokens were left out ({cut_words})" if filled[0] else "")
+        + (f"; {cut[0]} longer than {cut_at} tokens were cut there, their start kept ({cut_words})" if cut[0] else "")
+        + (f"; {held[1]} {PLAIN_ROWS} longer than {plain_hold} tokens were left out ({GPU_WORDS})" if held[1] else "")
+        + (f"; {filled[1]} {PLAIN_ROWS} whose prompt alone fills {plain_cut} tokens were left out ({cut_words})" if filled[1] else "")
+        + (f"; {cut[1]} {PLAIN_ROWS} longer than {plain_cut} tokens were cut there, their start kept ({cut_words})" if cut[1] else ""))
     if unlike:
         say(f"on {unlike} examples this tokenizer joins the answer's first word to the prompt's last: their prompt ends one token unlike the served one")
     if not kept:
-        raise SystemExit("no example fits: " + "; ".join(([f"{held} longer than {hold} tokens ({hold_words})"] if held else [])
-                                                         + ([f"{filled} whose prompt alone fills {cut_at} tokens ({cut_words})"] if filled else [])))
+        raise SystemExit("no example fits: " + "; ".join(([f"{held[0]} longer than {hold} tokens ({hold_words})"] if held[0] else [])
+                                                         + ([f"{filled[0]} whose prompt alone fills {cut_at} tokens ({cut_words})"] if filled[0] else [])
+                                                         + ([f"{held[1]} {PLAIN_ROWS} longer than {plain_hold} tokens ({GPU_WORDS})"] if held[1] else [])
+                                                         + ([f"{filled[1]} {PLAIN_ROWS} whose prompt alone fills {plain_cut} tokens ({cut_words})"] if filled[1] else [])))
     return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
-                  "left_out": held + filled, "cut": cut, "longest_tokens": longest,
+                  "left_out": sum(held) + sum(filled), "cut": sum(cut), "longest_tokens": longest,
                   "written": "plain text" if plain else "the model's own chat template, as it is served",
                   **({"calls": calls.form} if calls is not None else {})}
 

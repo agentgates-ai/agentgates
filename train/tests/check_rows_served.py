@@ -435,6 +435,13 @@ def limits(work: Path, trainer) -> dict:
             or cut_one is None or cut_one["input_ids"] != long_ex["input_ids"][:64] or len(cut_one["labels"]) != 64:
         said(f"a mixed job: the plain row is cut at its own length and the chat kept whole: sizes {sizes}, {record}")
     out["mixed"] = "a plain row cut as alone beside a chat with tools kept whole"
+    # The same job with the plain row over the GPU's room, then with its
+    # prompt alone filling its limit: left out, each time, the chat's two
+    # examples kept (the log names the plain rows' own limits).
+    for words, own in (("over the GPU's room", {"plain_cut": 64, "plain_hold": b - 1}), ("its prompt alone fills its limit", {"plain_cut": 4, "plain_hold": None})):
+        rest, record = trainer.imitate_rows([TOOL_CHAT, long], path, 16384, 16384, **own)
+        if sorted(len(e["input_ids"]) for e in rest) != lengths or record["left_out"] != 1 or record["cut"] != 0:
+            said(f"a mixed job, the plain row {words}: it is left out and the chat kept: {[len(e['input_ids']) for e in rest]}, {record}")
     # A model with no chat template: its prompt and completion as plain text.
     bare = work / "no-template"
     shutil.copytree(path, bare)
