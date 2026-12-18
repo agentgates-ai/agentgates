@@ -291,35 +291,45 @@ def _reasoning_apart(m: dict) -> dict:
 
 def as_given_back(m, render=None):
     """An earlier answer as the door itself gives one back, and as its
-    caller sends it on in the next chat: its words in "content", its
-    thinking apart in "reasoning_content". A row may hold an answer's
-    thinking in its words; a template that writes an earlier answer's words
-    as they are (the door's own for DeepSeek V3.2 and V4, Llama 3's,
-    Mistral's) then wrote that thinking into every later answer's prompt,
-    where the serving process is given none.
+    caller sends it on in the next chat: its words in "content", without
+    the space around them, its thinking apart in "reasoning_content". A
+    row may hold an answer's thinking in its words; a template that writes
+    an earlier answer's words as they are (the door's own for DeepSeek V3.2
+    and V4, Llama 3's, Mistral's) then wrote that thinking into every later
+    answer's prompt, where the serving process is given none.
 
     Cut as the door's reader cuts an answer (toolcalls._split): the
     thinking between the opening and its first close, the words all that
-    follows that close, both without the space around them; an empty
-    thinking is none. One case is left as the row has it: words that do not
-    begin with <think>, on a model whose answers are read by other marks
-    than these (Mistral's, Gemma 4's: `render.reads_think_tags` false, as
-    toolcalls.reader_for found) and whose template writes no thinking of
-    its own. Such a model learned the row's words as they are, and the
-    door gives them back whole."""
+    follows that close; an empty thinking is none; an opening with no
+    close is a thinking to the answer's end, and no words. How the model's
+    answers are read is on its writer (`render.reads_think_tags`, set by
+    toolcalls.reader_for: True; "start" for marks of its own, Mistral's
+    and Gemma 4's; False for gpt-oss's channels). Where it is not True, an
+    answer is cut only if it begins with <think> or the model's template
+    writes an answer's thinking itself (it then learned that answer with
+    its thinking apart); any other is left as the row has it, as such a
+    model learned it and as the door gives it back."""
     if not isinstance(m, dict) or m.get("role") != "assistant":
         return m
     content, apart = m.get("content"), m.get("reasoning_content")
-    if (isinstance(apart, str) and apart.strip()) or not isinstance(content, str) or THINK_CLOSE not in content:
+    if not isinstance(content, str):
         return m
-    if (not content.lstrip().startswith(THINK_OPEN) and not getattr(render, "reads_think_tags", True)
-            and not _writes_reasoning(render, bool(m.get("tool_calls")))):
-        return m
-    head, words = content.split(THINK_CLOSE, 1)
-    thinking = head.split(THINK_OPEN, 1)[-1].strip()
+    reads = getattr(render, "reads_think_tags", True)
+    leads = content.lstrip().startswith(THINK_OPEN)
+    given = isinstance(apart, str) and bool(apart.strip())
+    words, thinking = content.strip(), None
+    if not given and THINK_CLOSE in content:
+        if leads or reads is True or _writes_reasoning(render, bool(m.get("tool_calls"))):
+            head, rest = content.split(THINK_CLOSE, 1)
+            words, thinking = rest.strip(), head.split(THINK_OPEN, 1)[-1].strip()
+    elif not given and leads and reads in (True, "start"):
+        # (An opening never closed: its thinking, to the end.)
+        words, thinking = "", content.lstrip()[len(THINK_OPEN):].strip()
+    if thinking is None:
+        return m if words == content else {**m, "content": words}
     # (An empty "reasoning_content" beside a thinking in the words is none:
     # a template that reads the field took the words, thinking and all.)
-    out = {**{k: v for k, v in m.items() if k != "reasoning_content"}, "content": words.strip()}
+    out = {**{k: v for k, v in m.items() if k != "reasoning_content"}, "content": words}
     if thinking:
         out["reasoning_content"] = thinking
     return out

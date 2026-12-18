@@ -335,6 +335,25 @@ CARRIED_FAMILIES = {
 ENCODING = ("encoding/*.py", "encoding/test_input.json", "encoding/test_output.txt", "encoding/tests/*")
 # Where each carried family's files were fetched, for the checks after.
 _FETCHED: dict = {}
+# How each family's answers are read for a thinking between <think> and
+# </think> (what toolcalls.reader_for keeps on the chat writer, and the
+# trainer's chat_writer asks for every job): "start", by marks of its own
+# and by those only where an answer begins with <think>; False, never;
+# every other family, by those marks (True).
+OWN_THINK_MARKS = {"mistral0.3": "start", "ministral3": "start", "mistral-small4": "start", "gemma4": "start", "gemma4-31b": "start", "gpt-oss": False}
+
+
+def thinking_read(name: str, render, out: dict) -> None:
+    """The trainer's chat writer says how the family's answers are read
+    for a thinking: an earlier answer of a row is given back that way
+    (rows.as_given_back). Asked right after trainer.chat_writer, before
+    this check finds a reader of its own."""
+    got = getattr(render, "reads_think_tags", None)
+    out["readsThinkTags"] = got
+    if got != OWN_THINK_MARKS.get(name, True) or type(got) is not type(OWN_THINK_MARKS.get(name, True)):
+        out["problems"].append(f"the trainer's chat writer says its answers' thinking is read {got!r}, not {OWN_THINK_MARKS.get(name, True)!r}")
+
+
 # How many of the build's chats (tests/check_carried_templates.py) each
 # maker's script refuses by its own rule: V3.2's, an answer of words with
 # no thinking in a chat asked to think.
@@ -522,6 +541,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     ends = stops(tok, path)
     said = out["problems"].append
     user = [{"role": "user", "content": PLAIN["prompt"]}]
+    thinking_read(name, render, out)
     # The form its template writes a call in, as the serving process finds it.
     _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
     reader = T.reader_for(tok, render, ends)
@@ -658,6 +678,7 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
         return out
     if getattr(render, "ours", None):
         out["problems"].append(f"its chats are written by the door's own template ({render.ours}), where its repository ships one")
+    thinking_read(name, render, out)
     _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
     return held_to_its_calls(name, want, path, tok, render, trainer, out)
 
@@ -681,6 +702,7 @@ def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: 
             said(f"its chats are not written by the door's template for {kind}: {getattr(render, 'ours', None) if render else 'no chat template'}")
             return out
         out["template"] = render.ours
+        thinking_read(name, render, out)
         maker = load_maker(Path(path) / script)
         _AS_TEXT[id(tok)] = (tok, False, True, maker)
         # The maker's own test input is the maker's expected text.
@@ -840,6 +862,7 @@ def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: 
                 theirs = maker.encode_messages(for_maker(shared, TWO_TOOLS), thinking_mode="chat")
             except AssertionError:
                 out["sharedId"] = "the maker's script refuses a turn whose calls share an id"
+                said("a result whose id two calls share: the maker's script refuses the chat, so nothing was compared")
             else:
                 out["sharedId"] = "as the maker's script writes it"
                 if ours_text != theirs:
@@ -1190,6 +1213,19 @@ def trl_takes_them(work: Path, trainer) -> dict:
     # prompt as the served chat (no trainer with text arguments ran with
     # TRL before).
     r1 = _FETCHED.get("deepseek-r1-0528-qwen3")
+    if not r1 or not _FETCHED.get("deepseek-v4-flash"):
+        out["problems"].append("the reward trainer was not run on a template given arguments as text, or not on the door's own template: no tokenizer of that name was fetched")
+    # A reward prompt given as messages: each answer in it as the door gives
+    # one back (its thinking apart, the space around its words gone), a
+    # tool answer's id as text, and what is no call left out.
+    asked = trainer.reward_rows([{"prompt": [{"role": "user", "content": "Open."},
+                                             {"role": "assistant", "content": "<think>\nwhy\n</think>\n\nOn it.\n", "tool_calls": [
+                                                 {"id": 7, "type": "function", "function": {"name": "open_position", "arguments": {"market": "BTC"}}}, "not a call"]},
+                                             {"role": "tool", "tool_call_id": 7, "content": "opened"}, {"role": "user", "content": "Close it now?"}],
+                                  "outcomes": {"close": 1.0, "hold": -1.0}}], True, trainer.chat_writer(path)[1])[0]["prompt"]
+    out["rewardPromptAsGivenBack"] = [asked[1].get("content"), asked[1].get("reasoning_content"), [c.get("id") for c in asked[1].get("tool_calls") or []], asked[2].get("tool_call_id")]
+    if out["rewardPromptAsGivenBack"] != ["On it.", "why", ["7"], "7"] or asked[1]["tool_calls"][0]["function"]["arguments"] != '{"market": "BTC"}':
+        out["problems"].append(f"a reward prompt's answer is not given back as the door gives one: {out['rewardPromptAsGivenBack']}, {asked[1].get('tool_calls')}")
     if r1:
         try:
             r1_tok, r1_render = trainer.chat_writer(r1)

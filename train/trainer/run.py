@@ -570,13 +570,16 @@ def table_message(m: dict) -> dict:
     out["tool_calls"] = []
     for c in calls:
         f = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else {}
+        if not isinstance(f.get("name"), str) or not f["name"]:
+            continue  # (what is no call is left out, never a call with no name)
         args = f.get("arguments")
         try:
             text = args if isinstance(args, str) else json.dumps({} if args is None else args, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             text = "{}"
-        out["tool_calls"].append({"id": T.id_text(c.get("id") if isinstance(c, dict) else None) or "", "type": "function",
-                                  "function": {"name": str(f.get("name") or ""), "arguments": text}})
+        out["tool_calls"].append({"id": T.id_text(c.get("id")) or "", "type": "function", "function": {"name": f["name"], "arguments": text}})
+    if not out["tool_calls"]:
+        del out["tool_calls"]
     return out
 
 

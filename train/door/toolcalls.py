@@ -401,6 +401,46 @@ def _begins_with(form, text: str, at: int) -> bool:
     return not head.strip()
 
 
+def _a_close_follows(form, text: str, end: int) -> bool:
+    """After the stretch that ends at `end`, one of the form's own closing
+    marks stands before the next opening of a call. The reader cut the
+    stretch at the first close it met, so a closing mark left over after it
+    says the stretch was cut short inside a value that holds a whole call
+    (a file's text that shows one): that value's own close, and its
+    call's, are still to come. The call it holds is quoted, not made."""
+    if not form.ends:
+        return False
+    if form.follows is not None:
+        limit = form.follows(text, end)
+    else:
+        pair = form.pair(text) if form.pair is not None else None
+        nxt = pair[0](text, end) if pair is not None else None
+        limit = len(text) if nxt is None else nxt[0]
+    return any(text.find(mark, end, limit) >= 0 for mark in form.ends)
+
+
+def _in_a_value(form, text: str, start: int, at: int) -> bool:
+    """`at` stands inside an argument's value of the call that opens at
+    `start`: the last opening of a value before it has no close of its own
+    yet (by the form's marks for a value, `values`; never for a form whose
+    values are JSON, which escapes what it holds)."""
+    for opening, closing in form.values:
+        opened = text.rfind(opening, start, at)
+        if opened >= 0 and opened > text.rfind(closing, start, at):
+            return True
+    return False
+
+
+def _words_and_calls(form, text: str, tools: list) -> tuple[str, list]:
+    """(the words, the calls) the form's own reader reads in this text;
+    none of either when it fails on it."""
+    try:
+        words, calls, _ = form.read(text, tools, True)
+        return words, calls
+    except Exception:  # noqa: BLE001 - not a call it reads
+        return "", []
+
+
 def _calls_read(form, text: str, tools: list) -> list:
     """The calls the form's own reader reads in this text; none when it
     reads none, or fails on it."""
@@ -418,7 +458,12 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
     these marks), never a thinking's end, when it stands inside a stretch
     the form's reader reads as a call whose arguments hold that text: the
     call is read whole. A close inside a stretch that reads as no call ends
-    the thinking.
+    the thinking. A value that holds a close and then a whole call (a
+    file's text that shows one) is the hard case: no reader can read a
+    value that holds its own close, but the call such a value quotes is
+    not taken for one the model made after its thinking (the close stands
+    inside a value, _in_a_value, and the form's closing marks are left over
+    after the quoted call, _a_close_follows).
 
     `begun`: a thinking is known to be open (the prompt opened it, or the
     model did before any call). Where one is, a close inside a stretch that
@@ -455,15 +500,25 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
             if begun:
                 return at
         elif cur[2] is not True:
-            calls = _calls_read(form, text[cur[0]:cur[1]], tools)
-            if not calls or (begun and not any(close in c["function"]["arguments"] for c in calls)):
-                return at
-            if _calls_read(form, text[at + len(close):cur[1]], tools):
-                # What follows the close reads as the call by itself: the
-                # close stands before the call, not in its arguments (a
-                # reader that takes a call with other text before it in
-                # its stretch, as MiniMax M2's does).
-                return at
+            # A close inside an argument's value, and a closing mark of the
+            # form's own left over after what follows it: a value that
+            # holds a whole call (a file's text that shows one), cut short
+            # by the reader at that call's close. The close is the value's
+            # text, and the call after it is quoted, not made: read as a
+            # thinking's end, it was handed to the caller.
+            in_value = _in_a_value(form, text, cur[0], at)
+            if not (in_value and _a_close_follows(form, text, cur[1])):
+                calls = _calls_read(form, text[cur[0]:cur[1]], tools)
+                if not calls or (begun and not any(close in c["function"]["arguments"] for c in calls)):
+                    return at
+                words, after = _words_and_calls(form, text[at + len(close):cur[1]], tools)
+                if after and not (in_value and any(mark in words for mark in form.ends)):
+                    # What follows the close reads as the call by itself:
+                    # the close stands before the call, not in its
+                    # arguments (a reader that takes a call with other
+                    # text before it in its stretch, as MiniMax M2's does;
+                    # a group a thinking began and broke off).
+                    return at
         if cur[2] is not HELD and first and not begun and _begins_with(form, text, cur[0]):
             return -1
         at = text.find(close, cur[1])
@@ -1563,6 +1618,13 @@ def _dsml_stretches(text: str, tools: list):
             yield start, end, None
 
 
+def _dsml_next_opening(text: str, end: int) -> int:
+    """Where the next opening of a group stands after `end`, or the text's
+    end (_a_close_follows)."""
+    nxt = _DSML_GROUP.search(text, end)
+    return len(text) if nxt is None else nxt.start()
+
+
 def read_dsml(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     words, calls, unfinished, pos = [], [], False, 0
     for start, end, got in _dsml_groups(text, tools):
@@ -1783,8 +1845,19 @@ class Form:
     ends a thinking left open)."""
 
     def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None,
-                 starts: tuple = (), pair=None, stretches=None, lead: tuple = ()):
+                 starts: tuple = (), pair=None, stretches=None, lead: tuple = (), ends: tuple = (), values: tuple = (), follows=None):
         self.name, self.read, self.markers, self.think, self.opens, self.answer = name, read, markers, think, opens, answer
+        # `ends`: the closing marks of its calls and of their parts, where
+        # a value may hold them as they are (none for a form whose values
+        # are JSON alone, which escapes what it holds, and none that
+        # stands after a call as a matter of course, as DeepSeek's group
+        # close does); `follows(text, end)`: where the next opening of
+        # a call stands after `end`, for a form that cuts its own stretches
+        # (one with a pair is asked by its pair). Both for
+        # _a_close_follows. `values`: the opening and the close of an
+        # argument's value, each pair of them, where a value holds its
+        # text as it is (_in_a_value).
+        self.ends, self.values, self.follows = ends, values, follows
         # How its reader cuts its calls out of a text, for telling a
         # thinking's close inside a call from one that ends a thinking
         # (_thinking_close): `pair(text)`, the opening it looks for in this
@@ -1827,24 +1900,31 @@ def _mistral_stretches(text: str, tools: list):
 
 
 _THINK_MARKS = (THINK_OPEN, THINK_CLOSE)
+# The closing marks of Qwen's two ways. DeepSeek's form reads those ways
+# too; its own marks hold JSON, which escapes what it holds, and its group's
+# close stands after its last call as a matter of course.
+_QWEN_ENDS = (CALL_CLOSE, FUNCTION_CLOSE, PARAMETER_CLOSE)
+_QWEN_VALUES = (("<parameter=", PARAMETER_CLOSE),)
 # In the order a model's call is tried: Qwen's first (the forms read before
 # every other), the forms with their own marks, the bare ones last.
 FORMS = {f.name: f for f in (
-    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), pair=_qwen_pair),
+    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), pair=_qwen_pair, ends=_QWEN_ENDS, values=_QWEN_VALUES),
     Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,),
-         pair=lambda text: (_find(CALL_OPEN), CALL_CLOSE)),
+         pair=lambda text: (_find(CALL_OPEN), CALL_CLOSE), ends=(CALL_CLOSE, ARG_VALUE_CLOSE, ARG_KEY_CLOSE), values=((ARG_VALUE, ARG_VALUE_CLOSE),)),
     Form("mistral", read_mistral, (TOOL_CALLS, ARGS, CALL_ID) + MISTRAL_THINK, think=MISTRAL_THINK, opens=(TOOL_CALLS,), stretches=_mistral_stretches),
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,),
-         pair=lambda text: (_find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE)),
+         pair=lambda text: (_find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE), ends=(GEMMA_CALL_CLOSE,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
-    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), pair=lambda text: (_find(MINIMAX_OPEN), MINIMAX_CLOSE)),
+    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), pair=lambda text: (_find(MINIMAX_OPEN), MINIMAX_CLOSE),
+         ends=(MINIMAX_CLOSE, "</invoke>", PARAMETER_CLOSE), values=(('<parameter name="', PARAMETER_CLOSE),)),
     Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="'),
-         pair=lambda text: (_find_minicpm, FUNCTION_CLOSE)),
+         pair=lambda text: (_find_minicpm, FUNCTION_CLOSE), ends=(FUNCTION_CLOSE, "</param>"), values=(("<param", "</param>"),)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
-         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,)),
-    Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches),
+         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,), ends=_QWEN_ENDS, values=_QWEN_VALUES),
+    Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches, ends=("</" + DSML,), follows=_dsml_next_opening,
+         values=tuple(("<" + DSML + gap + 'parameter name="', "</" + DSML + gap + "parameter>") for gap in ("", " "))),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[", "{"),
-         pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None),
+         pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None, ends=(PY_CLOSE,)),
     Form("llama3", read_llama3, _THINK_MARKS, starts=("{", "[", PYTHON_TAG)),
 )}
 
@@ -1853,7 +1933,7 @@ FORMS = {f.name: f for f in (
 # none): Qwen's forms, as before, and DeepSeek's where its own marks stand
 # (DeepSeek V3's and R1's distills' templates write no call, and a model on
 # them may still write one the way DeepSeek's others do).
-NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,))
+NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,), ends=_QWEN_ENDS, values=_QWEN_VALUES)
 
 
 def read_answer(text: str, tools: list, opened: bool = False, form: str | None = "qwen", ended: bool = True, closed: bool = False) -> dict:
@@ -2089,11 +2169,15 @@ def reader_for(tokenizer, render, eos) -> Reader:
     except Exception as err:  # noqa: BLE001 - said, and Qwen's forms read
         reader = Reader(tokenizer, None, set(), set(), f"its calls could not be found from its chat template ({type(err).__name__}: {str(err)[:120]}), so they are read in Qwen's forms")
     try:
-        # Whether this model's answers are read for a thinking by <think>
-        # and </think> (not Mistral's, Gemma 4's or gpt-oss's own marks),
-        # kept on the writer as text_args is: rows.as_given_back reads an
-        # earlier answer of a row the way the door gives it back.
-        render.reads_think_tags = reader._form.think == _THINK_MARKS
+        # How this model's answers are read for a thinking between <think>
+        # and </think>, kept on the writer as text_args is: True, by those
+        # marks; "start", by marks of its own (Mistral's, Gemma 4's), and
+        # by those only where an answer begins with <think>
+        # (split_thinking); False, never (gpt-oss's channels).
+        # rows.as_given_back reads an earlier answer of a row the way the
+        # door gives it back.
+        think = reader._form.think
+        render.reads_think_tags = True if think == _THINK_MARKS else ("start" if think else False)
     except Exception:  # noqa: BLE001 - a writer that keeps nothing
         pass
     return reader

@@ -819,10 +819,30 @@ class ServedRowTests(unittest.TestCase):
         def marks(messages, tools, add_generation_prompt, thinking=False):
             return whole(messages, tools, add_generation_prompt, thinking)
 
-        marks.reads_think_tags = False
+        marks.reads_think_tags = "start"
         for words in ("The mark </think> ends a thinking.", "The funding is high.</think>I wait.", "Let me see. <think>The funding is high.</think>I wait."):
             self.assertEqual(later_prompt(words, marks), f"<|user|>a<|assistant|>{words}<|end|><|user|>c<|assistant|>", words)
         self.assertEqual(later_prompt("<think>\nThe funding is high.\n</think>\n\nI wait.", marks), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
+        # The review's third pass. The space around an earlier answer's
+        # words goes whatever they hold (a line at an answer's end is
+        # common in rows; the door gives the words back without it).
+        for words in ("I wait.\n", " I wait.", "\n\nI wait.  "):
+            self.assertEqual(later_prompt(words), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>", repr(words))
+            self.assertEqual(later_prompt(words, marks), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>", repr(words))
+        # An opening never closed is a thinking to the answer's end, and
+        # no words: so the door reads it, by <think> and by marks of its
+        # own alike (it stayed whole in every later prompt).
+        for render in (whole, marks):
+            self.assertEqual(later_prompt("<think>The funding is high. I wait.", render), "<|user|>a<|assistant|><|end|><|user|>c<|assistant|>")
+        self.assertEqual(handed("<think>The funding is high. I wait.")["reasoning_content"], "The funding is high. I wait.")
+        # A model read by its channels alone (gpt-oss's) is given back
+        # such words as they are.
+        def channels(messages, tools, add_generation_prompt, thinking=False):
+            return whole(messages, tools, add_generation_prompt, thinking)
+
+        channels.reads_think_tags = False
+        for words in ("<think>The funding is high. I wait.", "The funding is high.</think>I wait."):
+            self.assertEqual(later_prompt(words, channels), f"<|user|>a<|assistant|>{words}<|end|><|user|>c<|assistant|>", words)
         # Where that model's template writes an answer's thinking itself
         # (Mistral Small 4's), the answer was learned with its thinking
         # apart, and is given back so.
@@ -833,7 +853,7 @@ class ServedRowTests(unittest.TestCase):
                 out += f"<|{m['role']}|>" + think + (m.get("content") or "") + ("<|end|>" if m["role"] == "assistant" else "")
             return out + ("<|assistant|>" if add_generation_prompt else "")
 
-        own_marks.reads_think_tags = False
+        own_marks.reads_think_tags = "start"
         self.assertEqual(later_prompt("The funding is high.</think>I wait.", own_marks), "<|user|>a<|assistant|>[THINK]The funding is high.[/THINK]I wait.<|end|><|user|>c<|assistant|>")
         # An empty "reasoning_content" beside a thinking in the words is no
         # thinking of its own: the words' is the answer's, earlier in the
