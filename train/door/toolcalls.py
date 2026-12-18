@@ -1360,42 +1360,99 @@ _DSML_OPENINGS = tuple("<" + DSML + word + ">" for word in ("function_calls", "t
 _DSML_CUT = object()
 
 
-def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list):
+class _Finds:
+    """str.find for marks a reader looks for again and again from places
+    further on in one text: the place found last answers every search that
+    starts at or before it, so a mark that stands only at the text's end is
+    looked for once, however many openings ask for it."""
+
+    def __init__(self, text: str):
+        self.text, self.last = text, {}
+
+    def __call__(self, mark: str, pos: int) -> int:
+        got = self.last.get(mark)
+        if got is not None and got[0] <= pos and (got[1] < 0 or got[1] >= pos):
+            return got[1]
+        found = self.text.find(mark, pos)
+        self.last[mark] = (pos, found)
+        return found
+
+
+def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _Finds):
     """The group whose opening ends at `pos`, read to its close: (its
     calls, where it ends); None when it is no group (something other than
     a tag or space stands in it, or a call names no tool: its opening is
-    words); _DSML_CUT when the text ends inside it. `lead` is what its tags
-    begin with (<｜DSML｜, with V4.1's space or without), as its opening was
-    written; `word` its opening's own word."""
+    words); _DSML_CUT when the text ends inside it, inside one of its tags
+    too. `lead` is what its tags begin with (<｜DSML｜, with V4.1's space or
+    without), as its opening was written; `word` its opening's own word;
+    `find` the text's searches (_Finds). Its values are cut out of the text
+    and read only once its close is found: an opening that is no group
+    costs no copy of what follows it."""
     invoke, invoke_close = lead + 'invoke name="', "</" + lead[1:] + "invoke>"
     param, param_close = lead + 'parameter name="', "</" + lead[1:] + "parameter>"
     close = "</" + lead[1:] + word + ">"
-    calls, n = [], len(text)
+    found, n = [], len(text)
 
     def spaced(i: int) -> int:
         while i < n and text[i].isspace():
             i += 1
         return i
 
+    def cut(i: int, *tags: str) -> bool:
+        """The text ends at `i`, or inside one of the tags that may stand
+        there: the answer's length cut it off."""
+        rest = text[i:i + max(len(t) for t in tags)]
+        return i + len(rest) >= n and any(t.startswith(rest) for t in tags)
+
+    def head(start: int):
+        """Where the opening tag whose name begins at `start` ends (its
+        \">): a tag holds no second ｜DSML｜ mark, so one that does not end
+        before the next mark is no tag (None), and one the text ends inside
+        is cut (_DSML_CUT)."""
+        nxt = find(DSML, start)
+        end = text.find('">', start, n if nxt < 0 else nxt)
+        return end if end >= 0 else (_DSML_CUT if nxt < 0 else None)
+
+    def read() -> list | None:
+        """The calls found, their values read: None when one is no call."""
+        calls = []
+        for name, spans in found:
+            args = {}
+            for key, how, a, b in spans:
+                raw = text[a:b]
+                if how == "true":
+                    args[key] = raw
+                else:
+                    # Any other value is JSON; one that is not is read by
+                    # the type the tool names for it.
+                    v, ok = _json(raw.strip()) if how else (None, False)
+                    args[key] = v if ok and _jsonable(v) else typed(raw, _schema_of(tools, name, key))
+            call = _call(name, args)
+            if call is None:
+                return None
+            calls.append(call)
+        return calls
+
     pos = spaced(pos)
     while True:
         if text.startswith(close, pos):
+            calls = read() if found else None
             return (calls, pos + len(close)) if calls else None
         if not text.startswith(invoke, pos):
-            return _DSML_CUT if pos >= n else None
+            return _DSML_CUT if cut(pos, close, invoke) else None
         start = pos + len(invoke)
-        end = text.find('">', start)
-        if end < 0:
-            return _DSML_CUT
+        end = head(start)
+        if end is None or end is _DSML_CUT:
+            return end
         name = text[start:end].strip()
         if not TOOL_NAME.fullmatch(name):
             return None
-        args, pos = {}, spaced(end + 2)
+        spans, pos = [], spaced(end + 2)
         while text.startswith(param, pos):
             start = pos + len(param)
-            gt = text.find('">', start)
-            if gt < 0:
-                return _DSML_CUT
+            gt = head(start)
+            if gt is None or gt is _DSML_CUT:
+                return gt
             # What stands in the tag after name=": the name, then the mark
             # of how its value is written (the maker's own reader takes
             # the name up to that mark), or the name alone.
@@ -1410,24 +1467,14 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list):
                 if '"' in key:
                     return None
             value_at = gt + 2
-            stop = text.find(param_close, value_at)
+            stop = find(param_close, value_at)
             if stop < 0:
                 return _DSML_CUT
-            raw = text[value_at:stop]
-            if how == "true":
-                args[key] = raw
-            else:
-                # Any other value is JSON; one that is not is read by the
-                # type the tool names for it.
-                v, ok = _json(raw.strip()) if how else (None, False)
-                args[key] = v if ok and _jsonable(v) else typed(raw, _schema_of(tools, name, key))
+            spans.append((key, how, value_at, stop))
             pos = spaced(stop + len(param_close))
         if not text.startswith(invoke_close, pos):
-            return _DSML_CUT if pos >= n else None
-        call = _call(name, args)
-        if call is None:
-            return None
-        calls.append(call)
+            return _DSML_CUT if cut(pos, invoke_close, param) else None
+        found.append((name, spans))
         pos = spaced(pos + len(invoke_close))
 
 
@@ -1435,14 +1482,15 @@ def _dsml_groups(text: str, tools: list):
     """Each opening of a group in a text, left to right: (where it starts,
     where the group ends, its calls), with its calls None and its end the
     opening's own where it is no group, and its end -1 where the text ends
-    inside it (the last one). One pass: a group is read once, and an
-    opening that is no group costs what was read of it."""
-    pos = 0
+    inside it (the last one). One pass: a group is read once, an opening
+    that is no group costs what was read of it, and a mark looked for from
+    many openings is found once (_Finds)."""
+    pos, find = 0, _Finds(text)
     while True:
         m = _DSML_GROUP.search(text, pos)
         if m is None:
             return
-        got = _dsml_group(text, m.end(), "<" + DSML + m.group(1), m.group(2), tools)
+        got = _dsml_group(text, m.end(), "<" + DSML + m.group(1), m.group(2), tools, find)
         if got is _DSML_CUT:
             yield m.start(), -1, None
             return
@@ -1456,12 +1504,16 @@ def _dsml_groups(text: str, tools: list):
 
 def _dsml_stretches(text: str, tools: list):
     """How read_dsml cuts (_stretches): each group that reads as calls, a
-    call; a group the text ends inside, an opening never closed."""
+    stretch the thinking's rule asks about like any other form's (a value
+    runs to its own close, so a group a thinking only began, broken off
+    inside a value, reads as one call with the real group after it: the
+    close between them ends the thinking, and the real call is read); a
+    group the text ends inside, an opening never closed."""
     for start, end, calls in _dsml_groups(text, tools):
         if end < 0:
             yield start, -1, False
         elif calls:
-            yield start, end, True
+            yield start, end, None
 
 
 def read_dsml(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
@@ -1985,9 +2037,18 @@ def reader_for(tokenizer, render, eos) -> Reader:
     template that writes no call, or one no form reads, keeps Qwen's forms,
     as before, and says so. Never raises."""
     try:
-        return _reader_for(tokenizer, render, eos)
+        reader = _reader_for(tokenizer, render, eos)
     except Exception as err:  # noqa: BLE001 - said, and Qwen's forms read
-        return Reader(tokenizer, None, set(), set(), f"its calls could not be found from its chat template ({type(err).__name__}: {str(err)[:120]}), so they are read in Qwen's forms")
+        reader = Reader(tokenizer, None, set(), set(), f"its calls could not be found from its chat template ({type(err).__name__}: {str(err)[:120]}), so they are read in Qwen's forms")
+    try:
+        # Whether this model's answers are read for a thinking by <think>
+        # and </think> (not Mistral's, Gemma 4's or gpt-oss's own marks),
+        # kept on the writer as text_args is: rows.as_given_back reads an
+        # earlier answer of a row the way the door gives it back.
+        render.reads_think_tags = reader._form.think == _THINK_MARKS
+    except Exception:  # noqa: BLE001 - a writer that keeps nothing
+        pass
+    return reader
 
 
 NO_TOOLS_SHOWN = "its chat template writes no list of a chat's tools into the prompt, so the model knows its tools from its training and its system message alone"

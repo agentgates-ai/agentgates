@@ -8,11 +8,13 @@ two (the engine has its own, with its own transformers and Jinja): both
 must write a chat with these templates alike. This prints one digest of
 every chat below, each prefix of it, thinking off and on, as each carried
 template writes it through the door's own writer (toolcalls.template_render)
-on a bare tokenizer; the image's build runs it in both Pythons and compares
-the two digests. tests/check_rows_served.py holds the same chats, written
-the same way with each model's real tokenizer, to the maker's own encoding
-script: so what the engine's Python writes is what the maker's script
-writes.
+on a bare tokenizer, and fails unless each digest is the one held below
+(HELD); the image's build runs it in both Pythons. tests/check_rows_served.py
+holds the same chats, written the same way with each model's real
+tokenizer, to the maker's own encoding script, and fails unless their
+digest is the one held here too: so what the engine's Python writes is what
+the maker's script writes. A template or a chat that changes changes its
+digest: that check then says the new one, once every chat is the maker's.
 """
 
 from __future__ import annotations
@@ -73,6 +75,14 @@ CHATS = {
 }
 
 
+# The digest of every text each carried template writes of the chats
+# above, and how many texts: what the CPU check found equal to the maker's
+# script, and what each Python of the image must write.
+HELD = {"deepseek_v32": "8e6765aef1e0f5999e889cd4f35769116bdd1d9d345d8db8cead2d0f1e82ff2c",
+        "deepseek_v4": "796704cd7ab0e69268b5be73e191c7c7f8470afa9f5a9f9a2462bf7a13417ebf"}
+TEXTS = 94
+
+
 def whole_turns(messages: list) -> bool:
     """A chat that does not end inside a turn's results: every call of the
     last turn of calls is answered."""
@@ -118,16 +128,21 @@ def main() -> int:
     import transformers
 
     out: dict = {"transformers": transformers.__version__, "jinja2": jinja2.__version__}
+    problems = [f"{kind}: no digest is held for it" for kind in T.CARRIED if kind not in HELD]
     for kind, (_, name) in sorted(T.CARRIED.items()):
         tok = bare_tokenizer()
         tok.chat_template = (ROOT / "door" / "templates" / name).read_text("utf-8")
         render = T.template_render(tok)
         if render.text_args:
-            print(json.dumps({"problem": f"{kind}: its template is given a call's arguments as text"}))
-            return 1
+            problems.append(f"{kind}: its template is given a call's arguments as text")
+            continue
         out[kind], out["texts"] = digest_of(render)
+        if out[kind] != HELD.get(kind) or out["texts"] != TEXTS:
+            problems.append(f"{kind}: this Python writes {out['texts']} texts with the digest {out[kind]}, not the {TEXTS} held to the maker's script ({HELD.get(kind)})")
+    if problems:
+        out["problems"] = problems
     print(json.dumps(out, sort_keys=True))
-    return 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

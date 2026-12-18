@@ -786,9 +786,68 @@ class ServedRowTests(unittest.TestCase):
         # An earlier answer that carries none, or gives it apart already, is as it was.
         plain = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
         self.assertEqual(rows.chat_examples([plain], whole)[1]["prompt"], "<|user|>a<|assistant|>b<|end|><|user|>c<|assistant|>")
-        # Words before an empty thinking are an answer's own words, kept.
-        kept = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "Sure.\n<think>\n\n</think>\n\nb"}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
-        self.assertIn("Sure.\n<think>\n\n</think>\n\nb", rows.chat_examples([kept], whole)[1]["prompt"])
+
+        def later_prompt(earlier: str, render=whole) -> str:
+            row = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": earlier}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
+            return rows.chat_examples([row], render)[1]["prompt"]
+
+        def handed(earlier: str) -> dict:
+            del seen[:]
+            later_prompt(earlier)
+            return next(m for chat_seen in seen for m in chat_seen[:-1] if m["role"] == "assistant" and len(chat_seen) > 2)
+
+        # The review's second pass. An earlier answer is cut as the door's
+        # reader cuts one. One that opens with an empty thinking is given
+        # back without it (it stayed in every later prompt).
+        self.assertEqual(later_prompt("<think>\n\n</think>\n\nI wait."), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
+        self.assertNotIn("reasoning_content", handed("<think>\n\n</think>\n\nI wait."))
+        # Its first close ends its thinking: a later close is the answer's
+        # own words (the words up to the last close were lost).
+        got = handed("<think>\nThe funding is high.\n</think>\n\nThe mark </think> ends it.")
+        self.assertEqual((got["content"], got["reasoning_content"]), ("The mark </think> ends it.", "The funding is high."))
+        # The space around its words goes, as the door gives them back.
+        self.assertEqual(later_prompt("<think>\nwhy\n</think> \n I wait. \n"), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
+        # Words before the model's own opening: the door's reader gives
+        # back the words after the close alone, so that is what follows.
+        self.assertEqual(later_prompt("Sure.\n<think>\n\n</think>\n\nb"), "<|user|>a<|assistant|>b<|end|><|user|>c<|assistant|>")
+        # A model whose answers are read by other marks than <think>
+        # (Mistral's, Gemma 4's; found by toolcalls.reader_for and kept on
+        # the writer) and whose template writes no thinking of its own: the
+        # door reads <think> there only where an answer begins with it, so
+        # any other answer is given back whole, as the row has it. It was
+        # cut at the close, and the later prompt was one nobody serves.
+        def marks(messages, tools, add_generation_prompt, thinking=False):
+            return whole(messages, tools, add_generation_prompt, thinking)
+
+        marks.reads_think_tags = False
+        for words in ("The mark </think> ends a thinking.", "The funding is high.</think>I wait.", "Let me see. <think>The funding is high.</think>I wait."):
+            self.assertEqual(later_prompt(words, marks), f"<|user|>a<|assistant|>{words}<|end|><|user|>c<|assistant|>", words)
+        self.assertEqual(later_prompt("<think>\nThe funding is high.\n</think>\n\nI wait.", marks), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
+        # Where that model's template writes an answer's thinking itself
+        # (Mistral Small 4's), the answer was learned with its thinking
+        # apart, and is given back so.
+        def own_marks(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for m in messages:
+                think = f"[THINK]{m['reasoning_content']}[/THINK]" if m["role"] == "assistant" and m.get("reasoning_content") else ""
+                out += f"<|{m['role']}|>" + think + (m.get("content") or "") + ("<|end|>" if m["role"] == "assistant" else "")
+            return out + ("<|assistant|>" if add_generation_prompt else "")
+
+        own_marks.reads_think_tags = False
+        self.assertEqual(later_prompt("The funding is high.</think>I wait.", own_marks), "<|user|>a<|assistant|>[THINK]The funding is high.[/THINK]I wait.<|end|><|user|>c<|assistant|>")
+        # An empty "reasoning_content" beside a thinking in the words is no
+        # thinking of its own: the words' is the answer's, earlier in the
+        # chat and where it is the answer learned (a template that reads
+        # the field took the words whole, thinking and all).
+        both = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "<think>\nwhy\n</think>\n\nb", "reasoning_content": ""},
+                             {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
+        first, second = rows.chat_examples([both], own_marks)
+        self.assertEqual((first["completion"], second["prompt"]), ("[THINK]why[/THINK]b<|end|>", "<|user|>a<|assistant|>[THINK]why[/THINK]b<|end|><|user|>c<|assistant|>"))
+        # The answer learned: its first close ends its thinking too, on a
+        # template that writes the thinking itself (the words up to the
+        # last close were lost).
+        [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>\nwhy\n</think>\n\nThe mark </think> ends it."}]}], own_marks)
+        self.assertEqual(ex["completion"], "[THINK]why[/THINK]The mark </think> ends it.<|end|>")
 
     def test_a_template_that_writes_reasoning_only_beside_calls(self):
         # The older Gemma 4 template's shape (the second model's review of

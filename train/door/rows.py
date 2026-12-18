@@ -277,27 +277,52 @@ def _reasoning_into_words(m: dict) -> dict:
 
 def _reasoning_apart(m: dict) -> dict:
     """An answer whose words hold its thinking, the thinking moved to
-    "reasoning_content" (the words after </think> its content)."""
-    content = m.get("content")
-    if m.get("role") != "assistant" or isinstance(m.get("reasoning_content"), str) or not isinstance(content, str) or THINK_CLOSE not in content:
+    "reasoning_content" (the words after its close its content: the first
+    close ends a thinking, and a later one is the answer's own words, which
+    were lost up to the last)."""
+    content, apart = m.get("content"), m.get("reasoning_content")
+    # (An empty "reasoning_content" is none, as _thinking_of has it: the
+    # thinking is then the words'.)
+    if m.get("role") != "assistant" or (isinstance(apart, str) and apart.strip()) or not isinstance(content, str) or THINK_CLOSE not in content:
         return m
     return {**m, "reasoning_content": content.split(THINK_CLOSE)[0].split(THINK_OPEN)[-1].strip("\n"),
-            "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
+            "content": content.split(THINK_CLOSE, 1)[1].lstrip("\n")}
 
 
-def _as_given_back(m):
+def as_given_back(m, render=None):
     """An earlier answer as the door itself gives one back, and as its
     caller sends it on in the next chat: its words in "content", its
     thinking apart in "reasoning_content". A row may hold an answer's
     thinking in its words; a template that writes an earlier answer's words
     as they are (the door's own for DeepSeek V3.2 and V4, Llama 3's,
     Mistral's) then wrote that thinking into every later answer's prompt,
-    where the serving process is given none. (A template that cuts an
-    earlier answer's thinking out of its words itself, as Qwen's and
-    DeepSeek R1's do, writes the same chat either way.)"""
-    if not isinstance(m, dict) or m.get("role") != "assistant" or _thinking_of(m) is None:
+    where the serving process is given none.
+
+    Cut as the door's reader cuts an answer (toolcalls._split): the
+    thinking between the opening and its first close, the words all that
+    follows that close, both without the space around them; an empty
+    thinking is none. One case is left as the row has it: words that do not
+    begin with <think>, on a model whose answers are read by other marks
+    than these (Mistral's, Gemma 4's: `render.reads_think_tags` false, as
+    toolcalls.reader_for found) and whose template writes no thinking of
+    its own. Such a model learned the row's words as they are, and the
+    door gives them back whole."""
+    if not isinstance(m, dict) or m.get("role") != "assistant":
         return m
-    return _reasoning_apart(m)
+    content, apart = m.get("content"), m.get("reasoning_content")
+    if (isinstance(apart, str) and apart.strip()) or not isinstance(content, str) or THINK_CLOSE not in content:
+        return m
+    if (not content.lstrip().startswith(THINK_OPEN) and not getattr(render, "reads_think_tags", True)
+            and not _writes_reasoning(render, bool(m.get("tool_calls")))):
+        return m
+    head, words = content.split(THINK_CLOSE, 1)
+    thinking = head.split(THINK_OPEN, 1)[-1].strip()
+    # (An empty "reasoning_content" beside a thinking in the words is none:
+    # a template that reads the field took the words, thinking and all.)
+    out = {**{k: v for k, v in m.items() if k != "reasoning_content"}, "content": words.strip()}
+    if thinking:
+        out["reasoning_content"] = thinking
+    return out
 
 
 _THOUGHT_PROBE, _SAID_PROBE, _ARGS_PROBE = "AGENTGATESTHOUGHTPROBE", "AGENTGATESSAIDPROBE", "AGENTGATESARGSPROBE"
@@ -342,7 +367,7 @@ def _stand_in(after: list) -> list:
         if isinstance(content, str):
             head, words = "", content
             if not apart and _thinking_of(m) is not None:
-                head, words = THINK_OPEN + "\n" + _THOUGHT_PROBE + "\n" + THINK_CLOSE + "\n\n", content.split(THINK_CLOSE)[-1]
+                head, words = THINK_OPEN + "\n" + _THOUGHT_PROBE + "\n" + THINK_CLOSE + "\n\n", content.split(THINK_CLOSE, 1)[1]
             item["content"] = head + (_SAID_PROBE if words.strip() else "")
         if m.get("tool_calls"):
             item["tool_calls"] = [{**c, "function": {**(c.get("function") or {}), "arguments": {_ARGS_PROBE: _ARGS_PROBE}}} if isinstance(c, dict) else c
@@ -375,8 +400,8 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
 
     The chat before the answer is read as its caller sends it when the
     model is served: each earlier answer's thinking apart from its words
-    (_as_given_back)."""
-    before = [_as_given_back(m) for m in before]
+    (as_given_back)."""
+    before = [as_given_back(m, render) for m in before]
     after = [_without_empty_thinking(m) for m in after]
     if thinking is None:
         thinking = carries_thinking(after)

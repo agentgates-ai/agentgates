@@ -1731,6 +1731,49 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual(T.read_answer(v32, [weather], form=form)["tool_calls"], [], form)
         self.assertEqual(T.read_answer('<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>', [WAIT], form="dsml")["tool_calls"], [])
 
+        # The second model's second pass over the reader, in the three
+        # ways a group is written.
+        for word, lead in (("tool_calls", ""), ("function_calls", ""), ("calls", " ")):
+            L, E = "<" + D + lead, "</" + D + lead
+            real = (f'{L}{word}>\n{L}invoke name="open_position">\n{L}parameter name="market" string="true">ETH{E}parameter>\n'
+                    f'{L}parameter name="note" string="true">short{E}parameter>\n{E}invoke>\n{E}{word}>')
+            # A thinking that begins a call, breaks off inside a value and
+            # closes, the real call after it: the thinking is whole and the
+            # real call is read. A value runs to its own close, so the two
+            # groups read as one call, and the caller was handed it: the
+            # market the model dropped with the note of the call it made.
+            begun = (f'{L}{word}>\n{L}invoke name="open_position">\n{L}parameter name="market" string="true">BTC{E}parameter>\n{L}parameter name="note" string="true">long, or no.',
+                     f'{L}{word}>\n{L}invoke name="open_position">\n{L}parameter name="market" string="true">BTC, or no.')
+            for draft in begun:
+                for text, opened, closed in (("I could write " + draft + "</think>\n\n" + real, True, False), ("<think>\nI could write " + draft + "\n</think>\n\n" + real, False, False),
+                                             ("<think>\nI could write " + draft + "\n</think>\n\n" + real, False, True), ("I could write " + draft + "</think>\n\n" + real, False, False)):
+                    read = T.read_answer(text, [OPEN], opened=opened, form="dsml", closed=closed)
+                    self.assertEqual((self.args(read), read["content"]), ([("open_position", {"market": "ETH", "note": "short"})], ""), (word, opened, closed, draft[-20:]))
+                    self.assertTrue(read["reasoning"].startswith("I could write") and read["reasoning"].endswith("or no."), read["reasoning"])
+            # A real value that holds the close is still the call's text:
+            # after a thinking that closed, after one that never did, with
+            # thinking off, and where the prompt says nothing.
+            value = real.replace(">short<", ">close with </think> here<")
+            for text, opened, closed in (("Funding.</think>\n\n" + value, True, False), ("Funding." + value, True, False), (value, False, True), (value, False, False)):
+                read = T.read_answer(text, [OPEN], opened=opened, form="dsml", closed=closed)
+                self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "note": "close with </think> here"})], (word, opened, closed))
+            # An answer its length cut anywhere inside a group, inside one
+            # of its tags too, is a cut call (cut inside a tag, the half
+            # group came back in its words). The opening's first two
+            # characters alone are not yet the mark.
+            whole = "I open.\n\n" + real
+            for k in range(len("I open.\n\n") + 3, len(whole)):
+                read = T.read_answer(whole[:k], [OPEN], form="dsml", ended=False)
+                self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I open.", [], True), (word, whole[:k][-30:]))
+            self.assertEqual(T.read_answer(whole[:-9], [OPEN], form="dsml")["content"], whole[:-9])
+            # A tag whose mark of how its value is written is broken is no
+            # tag (it was read as an argument whose name ran over the next
+            # tags): no call, as the maker's own reader has it.
+            broken = (f'{L}{word}>\n{L}invoke name="open_position">\n{L}parameter name="q" string="tru>BTC{E}parameter>\n'
+                      f'{L}parameter name="n" string="true">x{E}parameter>\n{E}invoke>\n{E}{word}>')
+            read = T.read_answer(broken, [OPEN], form="dsml")
+            self.assertEqual((read["tool_calls"], read["content"]), ([], broken), word)
+
     def test_the_door_carries_a_chat_template_for_a_model_that_ships_none(self):
         # DeepSeek V3.2, V4 Flash and V4 Pro ship no chat template: they
         # were served no chat and trained none. The door carries one for
@@ -1781,9 +1824,31 @@ class CallFormTests(unittest.TestCase):
         for kind, (label, name) in T.CARRIED.items():
             text = (HERE.parent / "door" / "templates" / name).read_text("utf-8")
             self.assertGreater(len(text), 3000, name)
-            rest = re.sub(r"\{#-.*?-#\}", "", text, flags=re.S)
-            rest = re.sub(r"\{%-.*?-%\}|\{\{-.*?-\}\}", "", rest, flags=re.S)
-            self.assertEqual(rest.strip(), "", f"{name}: {rest.strip()[:80]!r}")
+            self.assertEqual(self.outside_tags(text), "", name)
+        # (The reading of a template above: a tag that does not take the
+        # space after it is found, where it passed for part of the next.)
+        self.assertEqual(self.outside_tags("{%- if x -%}{{- y -}}{#- z -#}\n{%- endif -%}\n"), "")
+        for stray in ("{%- if x %} stray {%- endif -%}", "{%- if x -%} stray {%- endif -%}", "{{- y }}{%- endif -%}", "{% if x -%}{%- endif -%}", "{%- if x -%}{#- z #}{%- endif -%}",
+                      "{%- if x -%}\n{{ y -}}", "{%- if x"):
+            self.assertNotEqual(self.outside_tags(stray), "", stray)
+
+    @staticmethod
+    def outside_tags(text: str) -> str:
+        """What of a chat template stands outside its tags, every tag one
+        that takes the space around it ({%- -%}, {{- -}}, {#- -#}): "" for
+        a template that writes nothing of its own between two tags."""
+        closes, pos, rest = {"{%-": "%}", "{{-": "}}", "{#-": "#}"}, 0, []
+        while pos < len(text):
+            close = closes.get(text[pos:pos + 3])
+            end = text.find(close, pos + 3) if close else -1
+            if close and end > pos + 3 and text[end - 1] == "-":
+                pos = end + 2
+            elif text[pos].isspace():
+                pos += 1
+            else:
+                rest.append(text[pos:pos + 60])
+                break
+        return "".join(rest)
 
     def test_a_template_that_prints_an_object_as_python_does_is_given_text(self):
         class Printed(FormTok):
@@ -1853,6 +1918,14 @@ class CallFormTests(unittest.TestCase):
         hostile["dsml"] += [f"<{D}function_calls>\n" + invoke * m + f"</{D}function_calls>", (f"<{D}function_calls>\n" + invoke + f"</{D}function_calls>") * m,
                             f'<{D}tool_calls>\n<{D}invoke name="wait">\n' + f'<{D}parameter name="k" string="false">1</{D}parameter>\n' * m + f"</{D}invoke>\n</{D}tool_calls>",
                             f"<{D} calls>\n" + invoke.replace(D, D + " ") * m + f"</{D} calls>", f"<{D}function_calls> x " * m + f"<{D}function_calls>\n" + invoke + f"</{D}function_calls>"]
+        # Many openings, each looking for a mark that stands only at the
+        # text's end (the review's second pass: each opening searched the
+        # whole text again, and copied a value that long).
+        hostile["dsml"] += [(f'<{D}tool_calls>\n<{D}invoke name="x') * m + '">',
+                            (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">') * m + f"</{D}parameter> word",
+                            (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="false">') * m + f"</{D}parameter>\n</{D}invoke> word",
+                            (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">') * m + f"</{D}parameter>\n</{D}invoke>\n</{D}tool_calls> word",
+                            (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="x') * m + '" string="true">v']
         for form, texts in hostile.items():
             for text in texts:
                 for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):

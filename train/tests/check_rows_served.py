@@ -335,6 +335,10 @@ CARRIED_FAMILIES = {
 ENCODING = ("encoding/*.py", "encoding/test_input.json", "encoding/test_output.txt", "encoding/tests/*")
 # Where each carried family's files were fetched, for the checks after.
 _FETCHED: dict = {}
+# How many of the build's chats (tests/check_carried_templates.py) each
+# maker's script refuses by its own rule: V3.2's, an answer of words with
+# no thinking in a chat asked to think.
+MAKER_REFUSES = {"deepseek_v32": 9, "deepseek_v4": 0}
 WANT_CALL = {"market": "BTC", "side": "short"}
 # A chat that calls its tool twice, each call after what the last one gave
 # back (how an agent uses its tools), and a chat with a turn of two calls.
@@ -646,6 +650,7 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     """A family's calls alone: the form the serving process finds from its
     template, and the call the trainer's own example teaches read back."""
     path = fetch(repo, revision, work)
+    _FETCHED[name] = path
     tok, render = trainer.chat_writer(path)
     out: dict = {"family": name, "repo": f"{repo}@{revision[:12]}", "problems": []}
     if render is None:
@@ -812,18 +817,49 @@ def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: 
             else:
                 alike += 1
         out["buildChatsAsTheMakerWrites"], out["makerRefuses"], out["buildDigest"] = alike, refused, C.digest_of(render)[0]
+        # Held, not only printed (the review's second pass): how many of
+        # them the maker's script refuses by its own rule (were it to
+        # refuse every one, none would be compared), and their digest, the
+        # one the build's two Pythons are held to.
+        if refused != MAKER_REFUSES[kind] or alike != C.TEXTS - refused:
+            said(f"the build's chats: {alike} as the maker's script writes them and {refused} it refuses, not {C.TEXTS - MAKER_REFUSES[kind]} and {MAKER_REFUSES[kind]}")
+        elif out["buildDigest"] != C.HELD.get(kind):
+            said(f"the build's chats are all the maker's, and their digest is {out['buildDigest']}: tests/check_carried_templates.py holds {C.HELD.get(kind)} for {kind}")
+        # A result whose id two calls of a turn share: at the later call's
+        # place, as the maker's script has it (no check wrote one with the
+        # real template).
+        twice = lambda i, name, args: {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}  # noqa: E731
+        shared = [TOOL_CHAT["messages"][0], {"role": "user", "content": "Open twice and alert."},
+                  {"role": "assistant", "content": "On it.", "tool_calls": [twice("call0000x", "open_position", {"market": "BTC"}), twice("call0000y", "set_alert", SECOND_CALL),
+                                                                          twice("call0000x", "open_position", {"market": "ETH"})]},
+                  {"role": "tool", "tool_call_id": "call0000x", "content": "first"}, {"role": "tool", "tool_call_id": "call0000y", "content": "set"},
+                  {"role": "tool", "tool_call_id": "call0000x", "content": "second"}]
+        try:
+            ours_text = render(shared, TWO_TOOLS, True, False)
+            try:
+                theirs = maker.encode_messages(for_maker(shared, TWO_TOOLS), thinking_mode="chat")
+            except AssertionError:
+                out["sharedId"] = "the maker's script refuses a turn whose calls share an id"
+            else:
+                out["sharedId"] = "as the maker's script writes it"
+                if ours_text != theirs:
+                    at = next((i for i, (a, b) in enumerate(zip(ours_text, theirs)) if a != b), min(len(ours_text), len(theirs)))
+                    said(f"a result whose id two calls share: not as the maker's script writes it, apart at {at}: ours {ours_text[max(0, at - 80):at + 80]!r}, the maker's {theirs[max(0, at - 80):at + 80]!r}")
+        except Exception as err:  # noqa: BLE001 - said
+            said(f"a result whose id two calls share: {type(err).__name__}: {str(err)[:240]}")
         if "its repository ships no chat template" not in " ".join(lines) or "Agentgates' own template" not in " ".join(lines):
             said(f"the trainer does not say its chats are written by the door's own template: {' '.join(lines)[:300]}")
-        # A reward prompt: asked as a chat, written by the tokenizer GRPO is
-        # given, which holds the door's template.
+        # A reward prompt: asked as a chat written by the door's template,
+        # which the tokenizer GRPO is given does not hold (the trainer puts
+        # it there only while a prompt is written: trl_takes_them).
         as_chat, reward_tok, ours = trainer.reward_writer(path)
-        [row] = trainer.reward_rows([REWARD], as_chat)
+        [row] = trainer.reward_rows([REWARD], as_chat, render)
         if not as_chat or reward_tok is None or ours != kind:
             said(f"a reward prompt is not asked as a chat written by the door's template: {as_chat}, {ours}")
-        else:
-            tokens = reward_tok.apply_chat_template([row["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0]
-            if list(tokens) != served(tok, row["prompt"]):
-                said("a reward prompt is not written as the maker encodes it")
+        elif getattr(reward_tok, "chat_template", None):
+            said("the tokenizer GRPO is given holds a chat template: the trainer would save it beside the model")
+        elif list(tok(render(row["prompt"], None, True), add_special_tokens=False)["input_ids"]) != served(tok, row["prompt"]):
+            said("a reward prompt is not written as the maker encodes it")
     finally:
         trainer.say = quiet
     return held_to_its_calls(name, "dsml", path, tok, render, trainer, out)
@@ -1148,30 +1184,62 @@ def trl_takes_them(work: Path, trainer) -> dict:
     # with the door's own template, as that tokenizer itself writes it
     # (held to the maker's encoding where the family is checked), and a
     # call in a prompt given as messages with its arguments.
+    # A template that is given a call's arguments as text (DeepSeek R1
+    # 0528's, with its own tokenizer; the tiny Qwen3's weights standing in):
+    # the trainer's GRPO trainer made for such a template writes the same
+    # prompt as the served chat (no trainer with text arguments ran with
+    # TRL before).
+    r1 = _FETCHED.get("deepseek-r1-0528-qwen3")
+    if r1:
+        try:
+            r1_tok, r1_render = trainer.chat_writer(r1)
+            as_text = trainer.served_grpo_trainer(bool(r1_render.text_args))(
+                model=path, reward_funcs=[trainer.outcome_reward], processing_class=r1_tok,
+                args=GRPOConfig(output_dir=str(work / "grpo-text"), num_generations=2, max_completion_length=8, steps_per_generation=1,
+                                chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
+                train_dataset=Dataset.from_list(called), peft_config=adapter.lora_config(4, 8))
+            written = list(as_text._tokenize_prompts([Dataset.from_list(called)[0]["prompt"]])[0][0])
+            want = list(r1_tok(r1_render(called[0]["prompt"], None, True), add_special_tokens=False)["input_ids"])
+            out["rewardPromptWithACallAsText"] = f"{len(written)} tokens, arguments as text: {r1_render.text_args}"
+            if not r1_render.text_args or written != want or "20.5" not in r1_tok.decode(written):
+                out["problems"].append(f"a reward prompt with a call in it, on a template given arguments as text, is not written as the served chat: {r1_tok.decode(written)[-300:]!r}")
+        except Exception as err:  # noqa: BLE001 - said
+            out["problems"].append(f"a reward prompt on a template given arguments as text: {type(err).__name__}: {str(err)[:300]}")
     v4 = _FETCHED.get("deepseek-v4-flash")
     if v4:
         as_chat, reward_tok, ours = trainer.reward_writer(v4)
-        carried_rows = trainer.reward_rows([REWARD, with_call], as_chat)
+        v4_tok, v4_render = trainer.chat_writer(v4)
+        carried_rows = trainer.reward_rows([REWARD, with_call], as_chat, v4_render)
         try:
-            given = trainer.served_grpo_trainer(False)(
+            given = trainer.served_grpo_trainer(bool(v4_render.text_args), T.carried_template(v4)[1])(
                 model=path, reward_funcs=[trainer.outcome_reward], processing_class=reward_tok,
                 args=GRPOConfig(output_dir=str(work / "grpo-carried"), num_generations=2, max_completion_length=8, steps_per_generation=1,
                                 chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
                 train_dataset=Dataset.from_list(carried_rows), peft_config=adapter.lora_config(4, 8))
             written = list(given._tokenize_prompts([carried_rows[0]["prompt"]])[0][0])
-            want = list(reward_tok.apply_chat_template([carried_rows[0]["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0])
+            want = list(v4_tok(v4_render(carried_rows[0]["prompt"], None, True), add_special_tokens=False)["input_ids"])
             out["grpoWithTheDoorsTemplate"] = f"{ours}: {len(written)} tokens"
             if written != want or not as_chat or ours != "deepseek_v4":
-                out["problems"].append(f"GRPO, given the tokenizer that holds the door's template, does not write the reward prompt with it ({len(written)} tokens against {len(want)})")
+                out["problems"].append(f"GRPO, given the door's template, does not write the reward prompt with it ({len(written)} tokens against {len(want)})")
             back = Dataset.from_list(carried_rows)[1]["prompt"]
             text = reward_tok.decode(list(given._tokenize_prompts([back])[0][0]))
             if 'name="margin_usd" string="false">20.5<' not in text or 'name="market" string="true">BTC<' not in text or "<tool_result>opened</tool_result>" not in text:
                 out["problems"].append(f"a reward prompt with a call in it, on the door's template: the call's arguments are not written: {text[-400:]!r}")
-            # The door's template is not kept beside a trained model.
-            reward_tok.chat_template = None
-            reward_tok.save_pretrained(str(work / "kept"))
-            if (work / "kept" / "chat_template.jinja").exists() or "chat_template" in json.loads((work / "kept" / "tokenizer_config.json").read_text()):
-                out["problems"].append("a tokenizer saved with no template kept one")
+            # The door's template is not kept beside a trained model: it is
+            # on the tokenizer only while a prompt is written, so what the
+            # trainer saves, in its own order (the model, then the
+            # tokenizer again, as trainer/run.py does), holds none. (The
+            # template stood on the tokenizer when the model was saved, and
+            # clearing it after left the file there.)
+            if getattr(reward_tok, "chat_template", None) or getattr(given.processing_class, "chat_template", None):
+                out["problems"].append("the door's template stays on the trainer's tokenizer after a prompt is written")
+            kept = work / "kept"
+            given.save_model(str(kept))
+            given.processing_class.save_pretrained(str(kept))
+            config = json.loads((kept / "tokenizer_config.json").read_text("utf-8")) if (kept / "tokenizer_config.json").is_file() else {}
+            out["savedBesideTheModel"] = sorted(f.name for f in kept.iterdir())[:12]
+            if (kept / "chat_template.jinja").exists() or config.get("chat_template") or not (kept / "tokenizer_config.json").is_file():
+                out["problems"].append(f"the trainer's saves keep the door's template beside the model: {out['savedBesideTheModel']}")
         except Exception as err:  # noqa: BLE001 - said
             out["problems"].append(f"GRPO does not take the tokenizer that holds the door's template: {type(err).__name__}: {str(err)[:300]}")
     # The router of a mixture written the Qwen2-MoE way: left alone.
