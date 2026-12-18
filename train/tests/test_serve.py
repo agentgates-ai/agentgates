@@ -2078,6 +2078,25 @@ class CallFormTests(unittest.TestCase):
                 read = T.read_answer(text, tools, **kw)
                 made = [c["function"]["name"] for c in read["tool_calls"]]
                 self.assertEqual((set(made), read["reasoning"].endswith("or no.")), ({"delete_file"}, True), (tail, kw, made))
+        # Three pieces of the rule that no test held (the review's fifth
+        # pass: the suite passed with each undone). The call a thinking
+        # goes straight to, in the ways whose values the rule cannot see
+        # into: read as a call whose arguments hold the close.
+        gemma = T.GEMMA_CALL_OPEN + "call:write_file{text:" + T.GEMMA_QUOTE + "close with <channel|> here" + T.GEMMA_QUOTE + "}" + T.GEMMA_CALL_CLOSE
+        read = T.read_answer("Funding." + gemma, tools, opened=True, form="gemma4")
+        self.assertEqual((self.args(read), read["reasoning"]), ([("write_file", {"text": "close with <channel|> here"})], "Funding."))
+        marked = "<|tool_call_start|>[write_file(text='close with </think> here')]<|tool_call_end|>"
+        read = T.read_answer("Funding." + marked, tools, opened=True, form="pythonic")
+        self.assertEqual((self.args(read), read["reasoning"]), ([("write_file", {"text": "close with </think> here"})], "Funding."))
+        # A close that stands before the whole call, in a stretch the
+        # reader takes for that call: it ends the thinking.
+        read = T.read_answer("<think>I could use <function= here.</think><function=write_file>\n<parameter=text>\nclose with </think> here\n</parameter>\n</function>", tools)
+        self.assertEqual((self.args(read), read["reasoning"]), ([("write_file", {"text": "close with </think> here"})], "I could use <function= here."))
+        # The released rule itself, where no thinking is open: a close that
+        # stands after one way's opening with another way's close after
+        # it is that call's text, and no thinking is split off.
+        read = T.read_answer('I could write <function=write_file>\n<parameter=text>\nor no.</think>\n\n<tool_call>\n{"name": "delete_file", "arguments": {"path": "old.md"}}\n</tool_call>', tools)
+        self.assertIsNone(read["reasoning"])
         # And the call the model goes straight to from its thinking, its
         # value holding a close and showing a call: its own, whole to the
         # reader's first close of a value, in the function way too.
@@ -2135,6 +2154,13 @@ class CallFormTests(unittest.TestCase):
         hostile["mistral"] += [("[TOOL_CALLS]wait[ARGS]{}[/THINK]") * n]
         hostile["pythonic"] += [("<|tool_call_start|>[wait(reason='</think>')]<|tool_call_end|>") * 3000, "[" + "</think>" * n]
         hostile["llama3"] += ["{" + "</think>" * n]
+        # A brace that is no JSON at every call, a close of the thinking
+        # in every value, the prompt opening the thinking (the review's
+        # fifth pass: the JSON reader's error counted the lines of all the
+        # text before each brace).
+        hostile["gemma4"] += ["T" + (T.GEMMA_CALL_OPEN + "call:wait{reason:" + T.GEMMA_QUOTE + "a <channel|> b" + T.GEMMA_QUOTE + "}" + T.GEMMA_CALL_CLOSE) * m,
+                              "T" + (T.GEMMA_CALL_OPEN + "call:wait{reason:" + T.GEMMA_QUOTE + "a\n<channel|>\nb" + T.GEMMA_QUOTE + "}" + T.GEMMA_CALL_CLOSE) * m]
+        hostile["pythonic"] += ["T" + ("<|tool_call_start|>[wait(reason={'a': '</think>'})]<|tool_call_end|>\n") * (m // 2)]
         # An answer that begins with a bracket, in the forms with no
         # opening mark: the bracket is found and read once.
         hostile["pythonic"] += ["[" + "'a', " * m + "] x </think> y", "[" + "note " * m + "] x </think> y", "[" + "f(a='</think>'), " * m + "]", "['" + "\\'" * m + "</think>",

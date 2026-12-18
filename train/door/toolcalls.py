@@ -416,12 +416,16 @@ def _in_a_value(form, text: str, start: int, at: int) -> bool:
 
 def _json_spans(text: str, start: int, at: int) -> bool:
     """A JSON value that begins in text[start:at], at its first brace,
-    ends after `at`: `at` stands inside it."""
+    ends after `at`: `at` stands inside it. The value's end is found
+    first and that value alone is given to the JSON reader: given the
+    whole text, its error for a brace that is no JSON counts the lines of
+    all the text before it, at every stretch (the second model's review:
+    16,384 calls in Gemma 4's way took 5 s)."""
     brace = text.find("{", start, at)
     if brace < 0:
         return False
-    value = _json_at(text, brace)
-    return value is not None and value[1] > at
+    end = _bracket_end(text, brace)
+    return end > at and _json(text[brace:end])[1]
 
 
 class _Values:
