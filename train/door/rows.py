@@ -229,7 +229,9 @@ def _without_empty_thinking(m: dict) -> dict:
     content = m.get("content")
     if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content or _thinking_of(m) is not None:
         return m
-    return {**m, "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
+    if content.split(THINK_CLOSE)[0].strip() not in ("", THINK_OPEN):
+        return m  # words before it: not an answer that opens with an empty thinking
+    return {**m, "content": content.split(THINK_CLOSE, 1)[-1].lstrip("\n")}
 
 
 def _reasoning_into_words(m: dict) -> dict:
@@ -364,27 +366,26 @@ def chat_examples(rows, render, left_out: list | None = None) -> list[dict]:
     is that template. A chat the template does not write an answer of where
     its own prompt ends, or refuses (two answers in a row, no user's turn),
     raises RowError or the template's own error; with `left_out` (a list)
-    the chat is left out instead, (its number, the words) added to it."""
+    that answer is left out instead, (its chat's number, the words) added
+    to it, and the chat's other answers kept."""
     out = []
     for n, row in enumerate(rows, 1):
         chat = chat_of(row)
         if chat is None:
             raise RowError(f'row {n}: a "text" row has no chat to write')
         messages, tools = chat["messages"], chat["tools"]
-        made = []
-        try:
-            for i in range(max(1, chat["answers_from"]), len(messages)):
-                if not _is_answer(messages[i]):
-                    continue
+        for i in range(max(1, chat["answers_from"]), len(messages)):
+            if not _is_answer(messages[i]):
+                continue
+            try:
                 example = _answer(messages[:i], [messages[i]], tools, render, n)
-                if example["completion"]:
-                    made.append(example)
-        except Exception as err:  # noqa: BLE001 - a template's refusal of one chat
-            if left_out is None:
-                raise
-            left_out.append((n, str(err)[:200]))
-            continue
-        out += made
+            except Exception as err:  # noqa: BLE001 - a template's refusal of one answer
+                if left_out is None:
+                    raise
+                left_out.append((n, re.sub(r"^row \d+: ", "", str(err))[:200]))
+                continue
+            if example["completion"]:
+                out.append(example)
     return out
 
 

@@ -524,7 +524,17 @@ class ServedRowTests(unittest.TestCase):
             rows.chat_examples([twice], qwen3)
         left_out: list = []
         examples = rows.chat_examples([twice, {"prompt": "q", "completion": "fine"}], qwen3, left_out)
-        self.assertEqual(([e["completion"] for e in examples], [n for n, _ in left_out]), (["fine<|im_end|>"], [1]))
+        # The answer it cannot write is left out; the chat's first, and the
+        # next row, are kept.
+        self.assertEqual([e["completion"] for e in examples], ["Let me check.<|im_end|>", "fine<|im_end|>"])
+        self.assertEqual([n for n, _ in left_out], [1])
+        self.assertFalse(left_out[0][1].startswith("row "), "the words without the writer's own count")
+
+    def test_words_before_an_empty_thinking_are_kept(self):
+        # A template that writes an answer's words as they are keeps them
+        # (Qwen3's own drops what comes before </think>, served the same).
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "Sure.\n<think>\n\n</think>\n\nThe answer is 4."}], chat_template(False))
+        self.assertEqual(ex["completion"], "Sure.\n<think>\n\n</think>\n\nThe answer is 4.<|im_end|>")
 
     def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
         before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})

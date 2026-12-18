@@ -246,7 +246,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         written = R.chat_examples(chats, render, refused)
         if refused and not written and not texts:
             n, words = refused[0]
-            raise chat_template_error(R.RowError(f"{len(refused)} chats the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
+            raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
         examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
     examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
     if not examples:
@@ -266,8 +266,8 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     answers = len(examples) - len(texts)
     say(f"{len(rows)} rows make {len(examples)} examples to {what}"
         + (f": {answers} answers, each read after its chat written by the model's own template as it is served, the loss on the answer alone" if answers and not plain else "")
-        + (f" ({thinking} rows with their thinking, read as a chat asked to think: the served model gives its thinking when asked with \"thinking\": true)" if thinking and not plain else "")
-        + (f"; {len(refused)} chats the template does not write were left out (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'}: {refused[0][1]})" if refused else "")
+        + (f" ({thinking} rows carry their thinking, trained as the model writes it when asked to think: \"thinking\": true when it is served, or every time for a model with no thinking switch)" if thinking and not plain else "")
+        + (f"; {len(refused)} answers the template does not write were left out, their chats' other answers kept (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'}: {refused[0][1]})" if refused else "")
         + (f"; {len(texts)} rows of text trained as plain text" if texts else "")
         + (f"; {unanswered} chats with no answer after what they read were left out" if unanswered else "")
         + f"; the longest kept {longest} tokens"

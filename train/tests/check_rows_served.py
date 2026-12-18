@@ -227,7 +227,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     # the job.
     try:
         examples, record = trainer.imitate_rows([TWICE, PLAIN], path, 4096)
-        out["twoAnswersInARow"] = f"{len(examples)} examples, {record['refused']} chats left out"
+        out["twoAnswersInARow"] = f"{len(examples)} examples, {record['refused']} answers left out"
         if not any(words_of(tok, e["input_ids"][:sum(1 for l in e["labels"] if l == -100)], e["input_ids"][sum(1 for l in e["labels"] if l == -100):]).startswith("ZEBRA-7 desk:") for e in examples):
             said("two answers in a row: the next row's example is missing")
     except SystemExit as err:
