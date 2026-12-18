@@ -1154,7 +1154,8 @@ def read_deepseek(text: str, tools: list, ended: bool = True) -> tuple[str, list
     Qwen's opening stay words."""
     if DS_CALL_OPEN not in text:
         words, calls, unfinished = read_calls(text, tools, ended)
-        if calls:
+        if calls or (unfinished and not ended):
+            # (A call in Qwen's form, or one the answer's length cut off.)
             return words, calls, unfinished
         words, unfinished = text.strip(), False
     else:

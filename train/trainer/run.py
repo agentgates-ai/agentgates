@@ -409,10 +409,18 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
         except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
             raise chat_template_error(err)
     out, over, unlike = [], 0, 0
+    # Pairs whose text the tokenizer does not take (half of a character that
+    # a call's arguments hold as an escape, which the files' check cannot
+    # see): left out and said, never what stops the job.
+    untaken: list[str] = []
     for prompt, chosen, rejected, served in pairs:
         make = served_example if served else plain_example
-        a, ka, exact_a = make(tok, prompt, chosen)
-        b, kb, exact_b = make(tok, prompt, rejected)
+        try:
+            a, ka, exact_a = make(tok, prompt, chosen)
+            b, kb, exact_b = make(tok, prompt, rejected)
+        except Exception as err:  # noqa: BLE001 - one pair's text
+            untaken.append(f"{type(err).__name__}: {str(err)[:120]}")
+            continue
         start = min(ka, kb)
         if start >= limit:
             over += 1
@@ -422,9 +430,12 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served" if render else "")
         + (f"; {unthought} pairs train without an answer's thinking: this model's chat template cuts an answer's thinking out and its prompt opens none" if unthought else "")
         + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write: its own refusal, or tool calls of an answer it leaves out; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
-        + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
+        + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else "")
+        + (f"; {len(untaken)} pairs were left out because the tokenizer does not take their text (the first: {untaken[0]})" if untaken else ""))
     if unlike:
         say(f"on {unlike} pairs this tokenizer joins an answer's first word to the prompt's last: their prompt ends one token unlike the served one")
+    if pairs and not out and untaken and not over:
+        raise SystemExit(f"no pair's text could be turned into tokens: {len(untaken)} the tokenizer does not take (the first: {untaken[0]})")
     if not pairs:
         raise SystemExit("no row can be a pair: each has the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write (its own refusal, or tool calls of an answer it leaves out)")
     if not out:

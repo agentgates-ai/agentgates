@@ -464,6 +464,16 @@ class ToolRowTests(unittest.TestCase):
         left = []
         self.assertEqual((rows.chat_examples([named, turn([call("open_position", {"market": "BTC"}, 1)])], calls_without_words, left), [n for n, _ in left])[1], [1])
         self.assertIn("writes none of this answer's tool calls", left[0][1])
+        # A content of one space is words to a template (its third pass):
+        # the turn is asked again as a call beside words, and left out.
+        def calls_without_any_content(messages, tools, add_generation_prompt):
+            return chat_template(False)([{k: v for k, v in m.items() if k != "tool_calls"} if m.get("tool_calls") and m.get("content") else m for m in messages],
+                                        tools, add_generation_prompt)
+
+        for words in (" ", "\n"):
+            left = []
+            rows.chat_examples([turn([call("open_position", {"market": "BTC"}, 1)], words)], calls_without_any_content, left)
+            self.assertEqual(len(left), 1, repr(words))
         # A template that writes no calls at all, and one that writes
         # neither the calls nor the words of a turn with calls (it trained
         # as an answer of nothing): each reads the same whatever its calls

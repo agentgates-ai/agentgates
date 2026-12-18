@@ -1100,11 +1100,19 @@ class CallFormTests(unittest.TestCase):
         # were cut there); where no form was found they read as they always
         # did, in Qwen's forms.
         hermes = "A Hermes call starts with <tool_call> and holds JSON."
+        read = T.read_answer(hermes, [WAIT], form="deepseek")
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), (hermes, [], False))
         for ended in (True, False):
-            read = T.read_answer(hermes, [WAIT], form="deepseek", ended=ended)
-            self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), (hermes, [], False))
             self.assertEqual({k: T.read_answer(hermes, [WAIT], form=None, ended=ended)[k] for k in ("content", "tool_calls", "unfinished")},
                              {k: T.read_answer(hermes, [WAIT], ended=ended)[k] for k in ("content", "tool_calls", "unfinished")})
+        # A call in Qwen's form that the answer's length cut off is a cut
+        # call in this form too (its third pass): never half a call in the
+        # words. Where the model stopped by itself, it is its words.
+        cut = 'I wait.\n<tool_call>\n{"name": "wait", "argum'
+        read = T.read_answer(cut, [WAIT], form="deepseek", ended=False)
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I wait.", [], True))
+        read = T.read_answer(cut, [WAIT], form="deepseek")
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), (cut, [], False))
 
     def test_a_thinkings_close_inside_a_calls_arguments_is_no_close(self):
         # The second model's finding, there before session 25 and in every

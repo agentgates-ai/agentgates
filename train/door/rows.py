@@ -352,7 +352,8 @@ def _known_written(after: list, tools, write, render) -> bool:
     if write is not render or not tools or len(after) != 1 or not isinstance(after[0], dict):
         return False
     calls = len(after[0].get("tool_calls") or [])
-    words = bool((after[0].get("content") or "").strip())
+    # (As the template is handed it: a content of one space is words to it.)
+    words = bool(after[0].get("content"))
     one, two, beside = _calls_a_template_writes(render)
     if words:
         return beside and calls == 1
