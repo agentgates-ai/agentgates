@@ -144,22 +144,44 @@ TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 def chat_writer(path: str):
     """(the tokenizer, render): the model's own chat template, as the serving
     process writes a chat with it (server/serve.py): the same messages, the
-    same tools, thinking off. render is None for a model with no chat
-    template (the serving process writes it no chat either)."""
+    same tools, thinking off. A model whose repository ships no chat
+    template and whose type the door carries one for (toolcalls.CARRIED:
+    DeepSeek V3.2, V4) is written by the door's; render.ours then names the
+    type. render is None for any other model with no chat template (the
+    serving process writes it no chat either)."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
     if not tok.chat_template:
         from transformers import AutoProcessor
 
-        tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
+        try:
+            tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
+        except Exception:  # noqa: BLE001 - a model with no processor to ask
+            pass
+    ours = T.own_or_carried(tok, path)
     if not tok.chat_template:
         return tok, None
 
     # The door's own writer (door/toolcalls.py), which the serving processes
     # write a chat with too: a call's arguments go to the template the way
     # it takes them (most as an object, DeepSeek's as text).
-    return tok, T.template_render(tok)
+    render = T.template_render(tok)
+    render.ours = ours
+    return tok, render
+
+
+def written_by(render) -> str:
+    """Whose chat template writes a model's chats, for the job's record."""
+    ours = getattr(render, "ours", None)
+    return f"Agentgates' chat template for {T.CARRIED[ours][0]} (its repository ships none), as it is served" if ours else "the model's own chat template, as it is served"
+
+
+def say_carried(render, what: str = "train on") -> None:
+    """Said once a job: its chats are written by the door's own template."""
+    ours = getattr(render, "ours", None)
+    if ours and what == "train on":
+        say(f"the base model: {T.carried_words(ours)}")
 
 
 NO_TEMPLATE = "the base model has no chat template, so its chats cannot be written for it"
@@ -290,6 +312,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         plain = len(chats)
         say(f"the base model has no chat template (the door serves it no chat): {plain} rows of a prompt and a completion train as plain text")
     elif chats:
+        say_carried(render, what)
         # A chat the template refuses (two answers in a row, no user's turn)
         # is left out and said; the job stops only when nothing is left.
         written = []
@@ -376,7 +399,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
                   **({"thinking_in_front": in_front} if in_front else {}), **({"thinking_unwritten": unthought} if unthought else {}),
                   **({"untaken": len(untaken)} if untaken else {}),
                   "left_out": sum(held) + sum(filled), "cut": sum(cut), "longest_tokens": longest,
-                  "written": "plain text" if plain else "the model's own chat template, as it is served",
+                  "written": "plain text" if plain else written_by(render),
                   **({"calls": calls.form, "tools_listed": calls.tools_listed} if calls is not None else {})}
 
 
@@ -408,6 +431,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
             pairs.append((prompt, chosen[0]["content"], rejected[0]["content"], False))
         say(f"the base model has no chat template (the door serves it no chat): {len(pairs)} pairs train as plain text")
     else:
+        say_carried(render, what)
         try:
             made = R.preference_examples(rows, render, unpaired)
             in_front = sum(1 for p in made if p.get("thinking_in_front"))
@@ -449,7 +473,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     if not out:
         raise SystemExit(f"no pair's prompt fits {limit} tokens: raise \"max_length\" in the settings")
     return out, {"pairs": len(rows), "unpaired": len(unpaired), "left_out": over, **({"thinking_in_front": in_front} if in_front else {}),
-                 **({"thinking_unwritten": unthought} if unthought else {}), "written": "the model's own chat template, as it is served" if render else "plain text"}
+                 **({"thinking_unwritten": unthought} if unthought else {}), "written": written_by(render) if render else "plain text"}
 
 
 def served_dpo_trainer():
@@ -480,24 +504,36 @@ def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int]:
     return kept, len(rows) - len(kept)
 
 
-def reward_as_chat(path: str) -> bool:
-    """Whether a reward prompt of text is asked as a chat: GRPO writes the
-    prompts with the tokenizer, or with the processor for a model that reads
-    images, and in transformers 5.26 neither takes the other's chat template;
-    where either has none, text is asked as text, as before (the second
-    model's review of session 23)."""
+def reward_writer(path: str) -> tuple[bool, object, str | None]:
+    """(whether a reward prompt of text is asked as a chat, the tokenizer
+    GRPO is given to write the prompts with or None for the model's own, the
+    type of the door's own chat template when that tokenizer carries it).
+    GRPO writes the prompts with the tokenizer, or with the processor for a
+    model that reads images, and in transformers 5.26 neither takes the
+    other's chat template; where either has none, text is asked as text, as
+    before (the second model's review of session 23). A model whose
+    repository ships no chat template and whose type the door carries one
+    for is asked as a chat written by the door's: GRPO is given a tokenizer
+    that holds it, and the trained model keeps it beside its weights."""
     from transformers import AutoConfig, AutoTokenizer
 
-    if not AutoTokenizer.from_pretrained(path, trust_remote_code=False).chat_template:
-        return False
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+    if not tok.chat_template:
+        ours = T.own_or_carried(tok, path)
+        return (True, tok, ours) if ours else (False, None, None)
     if getattr(AutoConfig.from_pretrained(path, trust_remote_code=False), "vision_config", None) is not None:
         from transformers import AutoProcessor
 
         try:
-            return bool(getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None))
+            return bool(getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)), None, None
         except Exception:  # noqa: BLE001 - no processor to ask: text stays text
-            return False
-    return True
+            return False, None, None
+    return True, None, None
+
+
+def reward_as_chat(path: str) -> bool:
+    """Whether a reward prompt of text is asked as a chat (reward_writer)."""
+    return reward_writer(path)[0]
 
 
 def reward_rows(rows: list[dict], as_chat: bool = True) -> list[dict]:
@@ -638,10 +674,13 @@ def main(job_path: str) -> None:
     # served: a model trained in full goes on with its own, if it kept them.
     chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
         Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
+    reward_tok = None
     if goal == "reward":
-        as_chat = reward_as_chat(chat_path)
+        as_chat, reward_tok, ours = reward_writer(chat_path)
         train = reward_rows(train, as_chat)
         evals = reward_rows(evals, as_chat) if evals else None
+        if ours:
+            say(f"the base model: {T.carried_words(ours)}")
         if as_chat:
             say("each prompt is asked as the user's turn, written by the model's own template as it is served (thinking off)")
     rows_record = None
@@ -826,6 +865,7 @@ def main(job_path: str) -> None:
             **common,
         )
         trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+                              **({"processing_class": reward_tok} if reward_tok is not None else {}),
                               **({"quantization_config": quantization} if quantization is not None else {}))
 
     if go_on_adapter:

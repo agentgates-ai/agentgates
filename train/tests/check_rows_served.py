@@ -48,6 +48,19 @@ thinking goes back in front of the answer, and the trainer's own line says
 so. Before, such a row trained without its thinking on R1 0528's, V3.1's
 and V3.2 Exp's templates.
 
+DeepSeek's models that ship no chat template (Train your AI session 26:
+V3.2, V4 Flash, V4 Flash 0731, V4 Pro) are written by a template the door
+carries for each type (door/templates, toolcalls.CARRIED). Each is held,
+with the model's real tokenizer, to its maker's own encoding script, which
+is fetched with the model's files at its pinned revision and run here, on
+this machine: the maker's test input is written as the maker's expected
+text, to the character; every prompt the trainer writes for a chat (words,
+tools, two tools in turn, a turn of two calls, thinking, a pair, a reward
+prompt) is exactly the tokens of the maker's own encoding of the chat before
+it; and the call the model learns, in the form the maker names DSML, is
+read back by the serving process as the same call. V4.1 Flash, which ships
+a template of its own, is held to its calls like any family (dsml).
+
 A chat that calls two tools in turn, each call after the last one's answer,
 and a turn of two calls are run through each family's template too, and
 what each makes of them is printed and held, each call's name and arguments
@@ -138,11 +151,11 @@ def load_trainer():
     return trainer
 
 
-def fetch(repo: str, revision: str, folder: Path, weights: bool = False) -> str:
+def fetch(repo: str, revision: str, folder: Path, weights: bool = False, more: tuple = ()) -> str:
     from huggingface_hub import snapshot_download
 
     return snapshot_download(repo, revision=revision, local_dir=str(folder / repo.split("/")[1]),
-                             allow_patterns=TOKENIZER + (["model.safetensors"] if weights else []))
+                             allow_patterns=TOKENIZER + (["model.safetensors"] if weights else []) + list(more))
 
 
 # How this check itself gives a family's template a call's arguments and
@@ -158,10 +171,40 @@ def served(tok, messages, tools=None, thinking: bool = False) -> list[int]:
     read them, a call's arguments as an object, or as text for the families
     this check's table names; asked to think under the name the family's
     template gives that switch; no special token added."""
-    _, as_text, named = _AS_TEXT.get(id(tok), (tok, False, False))
-    text = tok.apply_chat_template(T.template_messages(messages, as_text), tools=tools, add_generation_prompt=True,
-                                   tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking and named else {}))
+    _, as_text, named, *maker = _AS_TEXT.get(id(tok), (tok, False, False))
+    if maker:
+        # A model that ships no chat template: the measure is its maker's
+        # own encoding script, run on the chat as the row holds it.
+        text = maker[0].encode_messages(for_maker(messages, tools), thinking_mode="thinking" if thinking else "chat")
+    else:
+        text = tok.apply_chat_template(T.template_messages(messages, as_text), tools=tools, add_generation_prompt=True,
+                                       tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking and named else {}))
     return list(tok(text, add_special_tokens=False)["input_ids"])
+
+
+def for_maker(messages: list, tools) -> list:
+    """A chat as a maker's encoding script takes it: the tools on its first
+    system message, on an empty one put first when the chat has none (the
+    script writes tools nowhere else)."""
+    import copy
+
+    out = copy.deepcopy(messages)
+    if tools:
+        if out and out[0]["role"] == "system":
+            out[0]["tools"] = copy.deepcopy(tools)
+        else:
+            out.insert(0, {"role": "system", "content": "", "tools": copy.deepcopy(tools)})
+    return out
+
+
+def load_maker(path: Path):
+    """A maker's encoding script, from the model's own repository at its
+    pinned revision (Python's standard library alone; run here, never on a
+    machine of ours)."""
+    spec = importlib.util.spec_from_file_location(f"maker_{abs(hash(str(path)))}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def stops(tok, path: str) -> set[int]:
@@ -270,7 +313,28 @@ CALL_FAMILIES = {
     # leaving a call's answer out and saying so.
     "deepseek-v3": ("deepseek-ai/DeepSeek-V3", "e815299b0bcbac849fa540c768ef21845365c9eb", None),
     "deepseek-r1-distill-llama": ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "6a6f4aa4197940add57724a7707d069478df56b1", None),
+    # DeepSeek V4.1 Flash's own template (ported by its maker from its
+    # encoding script): its calls in the form its maker names DSML.
+    "deepseek-v4.1-flash": ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "1589ebaad349c28fa53ee02584ff0b48c1728522", "dsml"),
 }
+# DeepSeek's models whose repository ships no chat template (read
+# 2026-12-18): the door carries one for each type (toolcalls.CARRIED). Each
+# with its repository and revision, its type, its maker's encoding script,
+# and the maker's own tests within the roles the door serves, as (input,
+# expected text, thinking, whether the maker's test strips the expected
+# text).
+_V4_TESTS = (("encoding/tests/test_input_1.json", "encoding/tests/test_output_1.txt", True, False),
+             ("encoding/tests/test_input_2.json", "encoding/tests/test_output_2.txt", True, False))
+CARRIED_FAMILIES = {
+    "deepseek-v3.2": ("deepseek-ai/DeepSeek-V3.2", "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6", "deepseek_v32", "encoding/encoding_dsv32.py",
+                      (("encoding/test_input.json", "encoding/test_output.txt", True, True),)),
+    "deepseek-v4-flash": ("deepseek-ai/DeepSeek-V4-Flash", "60d8d70770c6776ff598c94bb586a859a38244f1", "deepseek_v4", "encoding/encoding_dsv4.py", _V4_TESTS),
+    "deepseek-v4-flash-0731": ("deepseek-ai/DeepSeek-V4-Flash-0731", "7872f01b1d1fe23eabc4c98b48bffcef5a386062", "deepseek_v4", "encoding/encoding_dsv4.py", _V4_TESTS),
+    "deepseek-v4-pro": ("deepseek-ai/DeepSeek-V4-Pro", "b5968e9190ef611bbf34a7229255be88a0e937c1", "deepseek_v4", "encoding/encoding_dsv4.py", _V4_TESTS),
+}
+ENCODING = ("encoding/*.py", "encoding/test_input.json", "encoding/test_output.txt", "encoding/tests/*")
+# Where each carried family's files were fetched, for the checks after.
+_FETCHED: dict = {}
 WANT_CALL = {"market": "BTC", "side": "short"}
 # A chat that calls its tool twice, each call after what the last one gave
 # back (how an agent uses its tools), and a chat with a turn of two calls.
@@ -582,8 +646,93 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     if render is None:
         out["problems"].append("no chat template")
         return out
-    ends = stops(tok, path)
+    if getattr(render, "ours", None):
+        out["problems"].append(f"its chats are written by the door's own template ({render.ours}), where its repository ships one")
     _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
+    return held_to_its_calls(name, want, path, tok, render, trainer, out)
+
+
+def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: tuple, work: Path, trainer) -> dict:
+    """A model whose repository ships no chat template: the door's own
+    template for its type, held to its maker's own encoding."""
+    from transformers import AutoTokenizer
+
+    path = fetch(repo, revision, work, more=ENCODING)
+    _FETCHED[name] = path
+    out: dict = {"family": name, "repo": f"{repo}@{revision[:12]}", "problems": []}
+    said = out["problems"].append
+    if AutoTokenizer.from_pretrained(path, trust_remote_code=False).chat_template:
+        said("its repository ships a chat template now: the door's own is not used for it; hold it as any family")
+    lines, quiet = [], trainer.say
+    trainer.say = lines.append
+    try:
+        tok, render = trainer.chat_writer(path)
+        if render is None or getattr(render, "ours", None) != kind:
+            said(f"its chats are not written by the door's template for {kind}: {getattr(render, 'ours', None) if render else 'no chat template'}")
+            return out
+        out["template"] = render.ours
+        maker = load_maker(Path(path) / script)
+        _AS_TEXT[id(tok)] = (tok, False, True, maker)
+        # The maker's own test input is the maker's expected text.
+        for source, expected, thinking, strip in tests:
+            data = json.loads((Path(path) / source).read_text("utf-8"))
+            messages, tools = (data["messages"], data.get("tools")) if isinstance(data, dict) else (data, None)
+            gold = (Path(path) / expected).read_text("utf-8")
+            gold = gold.strip() if strip else gold
+            try:
+                got = render(messages, tools, False, thinking)
+            except Exception as err:  # noqa: BLE001 - said
+                said(f"{source}: the door's template stops: {type(err).__name__}: {str(err)[:300]}")
+                continue
+            if got != gold:
+                at = next((i for i, (a, b) in enumerate(zip(got, gold)) if a != b), min(len(got), len(gold)))
+                said(f"{source}: not the maker's expected text, apart at {at} of {len(got)} and {len(gold)}: ours {got[max(0, at - 60):at + 80]!r}, the maker's {gold[max(0, at - 60):at + 80]!r}")
+            else:
+                out.setdefault("makersExpectedText", []).append(f"{source}: {len(gold)} characters, the same")
+        # Every prompt the trainer writes for a chat is the maker's own
+        # encoding of the chat before it, thinking off.
+        same = 0
+        for label, chat in (("a prompt and a completion", {"messages": [{"role": "user", "content": PLAIN["prompt"]}, {"role": "assistant", "content": ANSWER}]}), ("a chat", CHAT),
+                            ("a chat with tools", TOOL_CHAT), ("two tools in turn", LOOP_CHAT), ("a turn of two calls", PAIR_CHAT),
+                            ("a chat with tools and no system message", {"messages": TOOL_CHAT["messages"][1:], "tools": TOOLS})):
+            try:
+                examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+                said(f"{label}: the trainer stops: {str(err)[:240]}")
+                continue
+            answers = [i for i, m in enumerate(chat["messages"]) if m["role"] == "assistant"]
+            if record["refused"] or len(examples) != len(answers):
+                said(f"{label}: {len(examples)} examples for {len(answers)} answers, {record['refused']} left out")
+                continue
+            for ex, at in zip(examples, answers):
+                k = sum(1 for l in ex["labels"] if l == -100)
+                want = served(tok, chat["messages"][:at], chat.get("tools"))
+                if ex["input_ids"][:k] != want:
+                    apart = next((i for i, (a, b) in enumerate(zip(ex["input_ids"], want)) if a != b), min(k, len(want)))
+                    said(f"{label}, the answer at {at}: its prompt is not the maker's encoding ({k} tokens against {len(want)}, apart at {apart}: "
+                         f"ours {tok.decode(ex['input_ids'][max(0, apart - 8):apart + 8])!r}, the maker's {tok.decode(want[max(0, apart - 8):apart + 8])!r})")
+                else:
+                    same += 1
+        out["promptsAsTheMakerEncodes"] = same
+        if "its repository ships no chat template" not in " ".join(lines) or "Agentgates' own template" not in " ".join(lines):
+            said(f"the trainer does not say its chats are written by the door's own template: {' '.join(lines)[:300]}")
+        # A reward prompt: asked as a chat, written by the tokenizer GRPO is
+        # given, which holds the door's template.
+        as_chat, reward_tok, ours = trainer.reward_writer(path)
+        [row] = trainer.reward_rows([REWARD], as_chat)
+        if not as_chat or reward_tok is None or ours != kind:
+            said(f"a reward prompt is not asked as a chat written by the door's template: {as_chat}, {ours}")
+        else:
+            tokens = reward_tok.apply_chat_template([row["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0]
+            if list(tokens) != served(tok, row["prompt"]):
+                said("a reward prompt is not written as the maker encodes it")
+    finally:
+        trainer.say = quiet
+    return held_to_its_calls(name, "dsml", path, tok, render, trainer, out)
+
+
+def held_to_its_calls(name: str, want: str | None, path: str, tok, render, trainer, out: dict) -> dict:
+    ends = stops(tok, path)
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     shape_and_tools(name, render, reader, out)
@@ -857,6 +1006,27 @@ def trl_takes_them(work: Path, trainer) -> dict:
     written = grpo._tokenize_prompts([rewards[0]["prompt"]])[0][0]
     if list(written) != served(tok, rewards[0]["prompt"]):
         out["problems"].append("GRPO does not write the reward prompt in the served tokens")
+    # A model whose repository ships no chat template (DeepSeek V4 Flash's
+    # tokenizer, the tiny Qwen3's weights standing in for its own): GRPO,
+    # given the tokenizer the trainer hands it, writes the reward prompt
+    # with the door's own template, as that tokenizer itself writes it
+    # (held to the maker's encoding where the family is checked).
+    v4 = _FETCHED.get("deepseek-v4-flash")
+    if v4:
+        as_chat, reward_tok, ours = trainer.reward_writer(v4)
+        carried_rows = trainer.reward_rows([REWARD, REWARD], as_chat)
+        try:
+            given = GRPOTrainer(model=path, reward_funcs=[trainer.outcome_reward], processing_class=reward_tok,
+                                args=GRPOConfig(output_dir=str(work / "grpo-carried"), num_generations=2, max_completion_length=8, steps_per_generation=1,
+                                                chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
+                                train_dataset=Dataset.from_list(carried_rows), peft_config=adapter.lora_config(4, 8))
+            written = list(given._tokenize_prompts([carried_rows[0]["prompt"]])[0][0])
+            want = list(reward_tok.apply_chat_template([carried_rows[0]["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0])
+            out["grpoWithTheDoorsTemplate"] = f"{ours}: {len(written)} tokens"
+            if written != want or not as_chat or ours != "deepseek_v4":
+                out["problems"].append(f"GRPO, given the tokenizer that holds the door's template, does not write the reward prompt with it ({len(written)} tokens against {len(want)})")
+        except Exception as err:  # noqa: BLE001 - said
+            out["problems"].append(f"GRPO does not take the tokenizer that holds the door's template: {type(err).__name__}: {str(err)[:300]}")
     # The router of a mixture written the Qwen2-MoE way: left alone.
     from transformers import AutoModelForCausalLM
     from peft import get_peft_model
@@ -912,6 +1082,13 @@ def main() -> int:
             except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed; the next family still runs
                 r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
             print(json.dumps(r), flush=True)
+            results.append(r)
+        for name, (repo, revision, kind, script, tests) in CARRIED_FAMILIES.items():
+            try:
+                r = carried(name, repo, revision, kind, script, tests, work, trainer)
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed; the next family still runs
+                r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
+            print(json.dumps(r, ensure_ascii=False), flush=True)
             results.append(r)
         try:
             r = limits(work, trainer)

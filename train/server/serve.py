@@ -172,9 +172,17 @@ class Served:
         if not self.tokenizer.chat_template:
             from transformers import AutoProcessor
 
-            self.tokenizer.chat_template = getattr(AutoProcessor.from_pretrained(source, trust_remote_code=False), "chat_template", None)
+            try:
+                self.tokenizer.chat_template = getattr(AutoProcessor.from_pretrained(source, trust_remote_code=False), "chat_template", None)
+            except Exception:  # noqa: BLE001 - a model with no processor to ask
+                pass
+        # A model whose repository ships no chat template and whose type the
+        # door carries one for (DeepSeek V3.2, V4) is written by the door's.
+        self.ours = T.own_or_carried(self.tokenizer, weights)
         if not self.tokenizer.chat_template:
             raise RuntimeError("the model has no chat template, so a chat cannot be written for it")
+        if self.ours:
+            say(T.carried_words(self.ours))
         text = getattr(config, "text_config", None) or config
         self.context = int(getattr(text, "max_position_embeddings", 0) or 32768)
         gen = getattr(model, "generation_config", None)
@@ -279,7 +287,8 @@ def main(spec_path: str) -> int:
     import transformers
 
     out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context,
-         "slots": 1, "engine": f"transformers {transformers.__version__}", "calls": served.reader.form, "toolsListed": served.reader.tools_listed})
+         "slots": 1, "engine": f"transformers {transformers.__version__}", "calls": served.reader.form, "toolsListed": served.reader.tools_listed,
+         "template": served.ours})
     inbox = Inbox(sys.stdin)
     while True:
         req = inbox.chats.get()

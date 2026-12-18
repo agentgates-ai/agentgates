@@ -254,9 +254,17 @@ class Served:
         self.tokenizer_source = own or for_tokens
         self.tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_source, trust_remote_code=False)
         if not self.tokenizer.chat_template:
-            self.tokenizer.chat_template = getattr(hf["AutoProcessor"].from_pretrained(self.tokenizer_source, trust_remote_code=False), "chat_template", None)
+            try:
+                self.tokenizer.chat_template = getattr(hf["AutoProcessor"].from_pretrained(self.tokenizer_source, trust_remote_code=False), "chat_template", None)
+            except Exception:  # noqa: BLE001 - a model with no processor to ask
+                pass
+        # A model whose repository ships no chat template and whose type the
+        # door carries one for (DeepSeek V3.2, V4) is written by the door's.
+        self.ours = T.own_or_carried(self.tokenizer, weights)
         if not self.tokenizer.chat_template:
             raise NotServed("the model has no chat template, so a chat cannot be written for it")
+        if self.ours:
+            say(T.carried_words(self.ours))
         # Sampling as transformers' generate samples: from the model's own
         # generation_config.json, its defaults where it names none.
         try:
@@ -542,7 +550,7 @@ async def serve(spec: dict, api: dict | None = None, hf: dict | None = None) -> 
     device, memory = gpu_reading(spec) if hf is None else (f"{len(spec.get('gpu_list') or [])}x stand-in", None)
     say(f"loaded {spec['model']} in {time.time() - started:.1f} s on {device}")
     out({"ready": True, "device": device, "memoryGb": memory, "context": served.context, "slots": served.slots,
-         "engine": f"vllm {api['vllm'].__version__}", "calls": served.reader.form, "toolsListed": served.reader.tools_listed})
+         "engine": f"vllm {api['vllm'].__version__}", "calls": served.reader.form, "toolsListed": served.reader.tools_listed, "template": served.ours})
 
     chats: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()

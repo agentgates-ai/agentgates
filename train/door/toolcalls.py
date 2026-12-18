@@ -38,6 +38,15 @@ family's template read at its revision, 2026-12-13 and 2026-12-18):
             DeepSeek V3 0324, R1 and R1 0528: between the same marks,
               function<｜tool▁sep｜>open_position, a line, then the arguments inside
               ```json and ```
+  dsml      DeepSeek V3.2, V4 Flash, V4 Pro, V4.1 Flash:
+              <｜DSML｜function_calls>
+              <｜DSML｜invoke name="open_position">
+              <｜DSML｜parameter name="market" string="true">BTC</｜DSML｜parameter>
+              <｜DSML｜parameter name="margin_usd" string="false">20</｜DSML｜parameter>
+              </｜DSML｜invoke>
+              </｜DSML｜function_calls>
+            (V4 names the group tool_calls; V4.1 names it calls and writes a
+            space after ｜DSML｜)
 
 Which form a served model writes is found from its own chat template when it
 is loaded (reader_for): the template writes a call, the answer is tokenized
@@ -81,6 +90,7 @@ import json
 import keyword
 import re
 import secrets
+from pathlib import Path
 
 from . import rows as R
 
@@ -1263,6 +1273,106 @@ def read_deepseek(text: str, tools: list, ended: bool = True) -> tuple[str, list
     return words, calls, unfinished
 
 
+# DeepSeek's DSML (V3.2, V4, V4.1): a group of calls between an opening and
+# its close, <｜DSML｜function_calls> (V3.2), <｜DSML｜tool_calls> (V4) or
+# <｜DSML｜ calls> (V4.1); each call <｜DSML｜invoke name="..."> ...
+# </｜DSML｜invoke>; each argument <｜DSML｜parameter name="..."
+# string="true|false">value</｜DSML｜parameter>, a string as it is
+# (string="true"), any other value as JSON. V4.1 writes a space after
+# ｜DSML｜, which is one token in these tokenizers; the bars are U+FF5C.
+DSML = "｜DSML｜"
+_DSML_GROUP = re.compile("<" + DSML + r" ?(?:function_calls|tool_calls|calls)>")
+_DSML_OPENINGS = tuple("<" + DSML + word + ">" for word in ("function_calls", "tool_calls", " calls"))
+
+
+def _dsml_tag(body: str, pos: int, word: str, close: bool = False):
+    """Where the next DSML tag of this word stands at or after `pos`, a
+    space or none between ｜DSML｜ and the word: (where it starts, where the
+    word ends), or None. `close`: its closing tag, </｜DSML｜word>."""
+    best = None
+    for space in ("", " "):
+        mark = ("</" if close else "<") + DSML + space + word
+        i = body.find(mark, pos)
+        if i >= 0 and (best is None or i < best[0]):
+            best = (i, i + len(mark))
+    return best
+
+
+def _dsml_arguments(inner: str, name: str, tools: list) -> dict | None:
+    """A call's arguments, each <｜DSML｜parameter name="..."
+    string="true|false">value</｜DSML｜parameter>; None when one was left
+    unclosed, or anything but space stands between them."""
+    params, pos = {}, 0
+    while True:
+        at = _dsml_tag(inner, pos, 'parameter name="')
+        if at is None:
+            return None if inner[pos:].strip() else params
+        quote = inner.find('"', at[1])
+        gt = inner.find(">", quote + 1) if quote >= 0 else -1
+        end = _dsml_tag(inner, gt + 1, "parameter>", close=True) if gt >= 0 else None
+        if inner[pos:at[0]].strip() or end is None:
+            return None
+        key, how, raw = inner[at[1]:quote], inner[quote + 1:gt].strip(), inner[gt + 1:end[0]]
+        if how == 'string="true"':
+            value = raw
+        elif how in ('string="false"', ""):
+            # Any other value is JSON; one that is not is read by the type
+            # the tool names for it.
+            v, ok = _json(raw.strip()) if how else (None, False)
+            value = v if ok and _jsonable(v) else typed(raw, _schema_of(tools, name, key))
+        else:
+            return None
+        params[key] = value
+        pos = end[1]
+
+
+def _dsml_calls(body: str, tools: list) -> list[dict] | None:
+    """The calls of one group, each <｜DSML｜invoke name="..."> ...
+    </｜DSML｜invoke>; None when it holds none, when a call or an argument
+    was left unclosed, or when anything but space stands between calls."""
+    calls, pos = [], 0
+    while True:
+        at = _dsml_tag(body, pos, 'invoke name="')
+        if at is None:
+            return None if body[pos:].strip() or not calls else calls
+        quote = body.find('">', at[1])
+        end = _dsml_tag(body, at[1], "invoke>", close=True)
+        if body[pos:at[0]].strip() or end is None or not at[1] <= quote < end[0]:
+            return None
+        name = body[at[1]:quote].strip()
+        args = _dsml_arguments(body[quote + 2:end[0]], name, tools) if TOOL_NAME.fullmatch(name) else None
+        call = _call(name, args) if args is not None else None
+        if call is None:
+            return None
+        calls.append(call)
+        pos = end[1]
+
+
+def _dsml_pair(text: str):
+    """How read_dsml cuts: the first group's opening in the text, as it is
+    written there, and its close; None where the text holds none."""
+    m = _DSML_GROUP.search(text)
+    if not m:
+        return None
+    opening = m.group(0)
+    return _find(opening), "</" + opening[1:]
+
+
+def read_dsml(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    pair = _dsml_pair(text)
+    if pair is None:
+        words, calls, unfinished = text.strip(), [], False
+    else:
+        words, calls, unfinished = _blocks(text, pair[0], pair[1], lambda b: _dsml_calls(b, tools), ended)
+    if not ended:
+        # Cut off where the answer's length ended it, inside a group's
+        # opening: the piece of the mark is no word of the answer.
+        cut = _cut_mark(words, _DSML_OPENINGS)
+        if cut:
+            words, unfinished = words[:-cut].strip(), unfinished or not calls
+    return words, calls, unfinished
+
+
 def read_no_form(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     """Where no form was found for a model: Qwen's forms, read as they
     always were, and DeepSeek's where its own marks stand."""
@@ -1517,6 +1627,7 @@ FORMS = {f.name: f for f in (
          pair=lambda text: (_find_minicpm, FUNCTION_CLOSE)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
          opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,)),
+    Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), pair=_dsml_pair),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[",),
          pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None),
     Form("llama3", read_llama3, _THINK_MARKS, starts=("{", PYTHON_TAG)),
@@ -1600,6 +1711,68 @@ def template_render(tokenizer):
 
     render.text_args = text_args
     return render
+
+
+# ── the chat templates the door carries ─────────────────────────────────────
+
+# A model whose repository ships no chat template was served no chat and
+# trained none. For these the door carries a template of its own, by the
+# model type their config.json names: each written from its maker's own
+# encoding script (in the model's repository), and held by the build, with
+# the model's real tokenizer, to the maker's test input and expected text
+# and to that script on the chats the door serves
+# (tests/check_rows_served.py). A model that ships a template of its own
+# keeps its own.
+CARRIED = {"deepseek_v32": ("DeepSeek V3.2", "deepseek_v32.jinja"), "deepseek_v4": ("DeepSeek V4", "deepseek_v4.jinja")}
+_TEMPLATES = Path(__file__).resolve().parent / "templates"
+
+
+def carried_template(folder) -> tuple[str, str] | None:
+    """(the model type, the door's chat template for it) for a model whose
+    config.json, in `folder`, names a type the door carries one for; None
+    for any other, and for a folder with no config. Never raises."""
+    try:
+        kind = json.loads(Path(folder, "config.json").read_text("utf-8")).get("model_type")
+        return (kind, (_TEMPLATES / CARRIED[kind][1]).read_text("utf-8")) if isinstance(kind, str) and kind in CARRIED else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def carried_kind(template) -> str | None:
+    """The model type whose carried template this text is (a model trained
+    here may keep it beside its weights), else None. Never raises."""
+    if not isinstance(template, str) or not template:
+        return None
+    for kind, (_, name) in CARRIED.items():
+        try:
+            if (_TEMPLATES / name).read_text("utf-8") == template:
+                return kind
+        except OSError:
+            continue
+    return None
+
+
+def own_or_carried(tokenizer, folder) -> str | None:
+    """A tokenizer with no chat template gets the door's own, when the
+    model whose config is in `folder` is of a type the door carries one
+    for. Returns that type when the tokenizer's template is the door's (set
+    here, or kept beside a model trained here), else None: the template is
+    the model's own, or there is none."""
+    if not getattr(tokenizer, "chat_template", None):
+        got = carried_template(folder)
+        if got is None:
+            return None
+        tokenizer.chat_template = got[1]
+        return got[0]
+    return carried_kind(tokenizer.chat_template)
+
+
+def carried_words(kind: str) -> str:
+    """What the trainer and the serving processes say of a chat written by
+    the door's own template."""
+    label = CARRIED.get(kind, (kind,))[0]
+    return (f"its repository ships no chat template: its chats are written by Agentgates' own template for {label}, "
+            "written from its maker's encoding script and held to the maker's own expected text")
 
 
 def special_ids(tokenizer) -> set[int]:

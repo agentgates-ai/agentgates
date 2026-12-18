@@ -1,0 +1,97 @@
+{#- Agentgates' chat template for DeepSeek V4 (V4 Flash, V4 Pro), whose repositories ship none. It writes a chat as
+    the maker's own encoding script writes it (encoding/encoding_dsv4.py of deepseek-ai/DeepSeek-V4-Flash, read
+    2026-12-18, its reasoning effort left at its default), and the build holds it to the maker's test inputs and
+    expected text and to that script on the chats the door serves. Roles: system, user, assistant, tool. The tools
+    are written on the first system message (on an empty one when the chat has none). A run of user messages and
+    tools' results is one user turn, its parts two lines apart, each result inside <tool_result>, the results in
+    the order of the calls they answer. thinking (or enable_thinking) true: a user turn ends with <think>, the last
+    one alone when the chat has no tools; false, the default: with </think>. A call's arguments are an object. -#}
+{%- set DSML = "｜DSML｜" -%}
+{%- if thinking is not defined or thinking is none -%}
+    {%- set thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else false -%}
+{%- endif -%}
+{%- set has_tools = tools is defined and tools is not none and tools | length > 0 -%}
+{#- With tools, every turn keeps its thinking; without, the turns after the last user turn alone. -#}
+{%- set ns = namespace(last_user=-1, tooled=false, blocks=[], order=[]) -%}
+{%- for m in messages -%}
+    {%- if m.role in ["user", "tool"] -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- macro tools_block(tools) -%}
+    {{- "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<" ~ DSML ~ "tool_calls>\" block like the following:\n\n<" ~ DSML ~ "tool_calls>\n<" ~ DSML ~ "invoke name=\"$TOOL_NAME\">\n<" ~ DSML ~ "parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" ~ DSML ~ "parameter>\n...\n</" ~ DSML ~ "invoke>\n<" ~ DSML ~ "invoke name=\"$TOOL_NAME2\">\n...\n</" ~ DSML ~ "invoke>\n</" ~ DSML ~ "tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n" -}}
+    {%- for t in tools -%}
+        {{- (t.function if t.function is defined else t) | tojson -}}
+        {{- "\n" if not loop.last else "" -}}
+    {%- endfor -%}
+    {{- "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n" -}}
+{%- endmacro -%}
+{{- "<｜begin▁of▁sentence｜>" -}}
+{%- if has_tools and (messages | length == 0 or messages[0].role != "system") -%}
+    {{- "\n\n" ~ tools_block(tools) -}}
+    {%- set ns.tooled = true -%}
+{%- endif -%}
+{%- for m in messages -%}
+    {%- if m.role == "system" -%}
+        {{- m.content if (m.content is defined and m.content is string) else "" -}}
+        {%- if has_tools and not ns.tooled -%}
+            {{- "\n\n" ~ tools_block(tools) -}}
+            {%- set ns.tooled = true -%}
+        {%- endif -%}
+    {%- elif m.role in ["user", "tool"] -%}
+        {%- set text = m.content if (m.content is defined and m.content is string) else "" -%}
+        {%- if m.role == "tool" -%}
+            {%- set id = m.tool_call_id if m.tool_call_id is defined else "" -%}
+            {%- set ns.blocks = ns.blocks + [{"result": true, "k": (ns.order.index(id) if (id and id in ns.order) else 0), "c": text}] -%}
+        {%- else -%}
+            {%- set ns.blocks = ns.blocks + [{"result": false, "k": 0, "c": text}] -%}
+        {%- endif -%}
+        {%- if loop.last or loop.nextitem.role not in ["user", "tool"] -%}
+            {#- The run ends: one user turn. -#}
+            {%- set results = ns.blocks | selectattr("result") | list -%}
+            {%- if results | length > 1 and ns.order | select | list | length > 0 -%}
+                {%- set results = results | sort(attribute="k") -%}
+            {%- endif -%}
+            {%- set at = namespace(i=0) -%}
+            {{- "<｜User｜>" -}}
+            {%- for b in ns.blocks -%}
+                {%- if b.result -%}
+                    {{- "<tool_result>" ~ results[at.i].c ~ "</tool_result>" -}}
+                    {%- set at.i = at.i + 1 -%}
+                {%- else -%}
+                    {{- b.c -}}
+                {%- endif -%}
+                {{- "\n\n" if not loop.last else "" -}}
+            {%- endfor -%}
+            {%- set after_last_user = loop.index0 >= ns.last_user -%}
+            {%- set ns.blocks = [] -%}
+            {%- if loop.last or loop.nextitem.role == "assistant" -%}
+                {{- "<｜Assistant｜>" -}}
+                {{- "<think>" if (thinking and (has_tools or after_last_user)) else "</think>" -}}
+            {%- endif -%}
+        {%- endif -%}
+    {%- elif m.role == "assistant" -%}
+        {%- if thinking and (has_tools or loop.index0 > ns.last_user) -%}
+            {{- (m.reasoning_content if (m.reasoning_content is defined and m.reasoning_content is string) else "") ~ "</think>" -}}
+        {%- endif -%}
+        {{- m.content if (m.content is defined and m.content is string) else "" -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {%- set ids = namespace(v=[]) -%}
+            {{- "\n\n<" ~ DSML ~ "tool_calls>\n" -}}
+            {%- for call in m.tool_calls -%}
+                {%- set ids.v = ids.v + [call.id if (call.id is defined and call.id is string) else ""] -%}
+                {%- set f = call.function if call.function is defined else call -%}
+                {{- "<" ~ DSML ~ "invoke name=\"" ~ f.name ~ "\">\n" -}}
+                {%- if f.arguments is defined and f.arguments is mapping -%}
+                    {%- for k, v in f.arguments | items -%}
+                        {{- "<" ~ DSML ~ "parameter name=\"" ~ k ~ "\" string=\"" ~ ("true" if v is string else "false") ~ "\">" ~ (v if v is string else (v | tojson)) ~ "</" ~ DSML ~ "parameter>" -}}
+                        {{- "\n" if not loop.last else "" -}}
+                    {%- endfor -%}
+                {%- endif -%}
+                {{- "\n</" ~ DSML ~ "invoke>" -}}
+                {{- "\n" if not loop.last else "" -}}
+            {%- endfor -%}
+            {{- "\n</" ~ DSML ~ "tool_calls>" -}}
+            {%- set ns.order = ids.v -%}
+        {%- endif -%}
+        {{- "<｜end▁of▁sentence｜>" -}}
+    {%- endif -%}
+{%- endfor -%}

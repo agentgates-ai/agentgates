@@ -1,0 +1,71 @@
+{#- Agentgates' chat template for DeepSeek V3.2, whose repository ships none. It writes a chat as the maker's own
+    encoding script writes it (encoding/encoding_dsv32.py of deepseek-ai/DeepSeek-V3.2, read 2026-12-18), and the
+    build holds it to the maker's test input and expected text and to that script on the chats the door serves.
+    Roles: system, user, assistant, tool. The tools are written on the first system message (on an empty one when
+    the chat has none). thinking (or enable_thinking) true: the last user's turn, and each tool's results after it,
+    end with <think>; false, the default: with </think>. A call's arguments are an object. -#}
+{%- set DSML = "｜DSML｜" -%}
+{%- if thinking is not defined or thinking is none -%}
+    {%- set thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else false -%}
+{%- endif -%}
+{%- set has_tools = tools is defined and tools is not none and tools | length > 0 -%}
+{%- set ns = namespace(last_user=-1, tooled=false) -%}
+{%- for m in messages -%}
+    {%- if m.role == "user" -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- macro tools_block(tools) -%}
+    {{- "## Tools\n\nYou have access to a set of tools you can use to answer the user's question.\nYou can invoke functions by writing a \"<" ~ DSML ~ "function_calls>\" block like the following as part of your reply to the user:\n<" ~ DSML ~ "function_calls>\n<" ~ DSML ~ "invoke name=\"$FUNCTION_NAME\">\n<" ~ DSML ~ "parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" ~ DSML ~ "parameter>\n...\n</" ~ DSML ~ "invoke>\n<" ~ DSML ~ "invoke name=\"$FUNCTION_NAME2\">\n...\n</" ~ DSML ~ "invoke>\n</" ~ DSML ~ "function_calls>\n\nString and scalar parameters should be specified as is without any escaping or quotes, while lists and objects should use JSON format. The \"string\" attribute should be set to \"true\" for string type parameters and \"false\" for other types (numbers, booleans, arrays, objects).\n\nIf the thinking_mode is enabled, then after function results you should strongly consider outputting a thinking block. Here is an example:\n\n<" ~ DSML ~ "function_calls>\n...\n</" ~ DSML ~ "function_calls>\n\n<function_results>\n...\n</function_results>\n\n<think>...thinking about results</think>\n\nHere are the functions available in JSONSchema format:\n<functions>\n" -}}
+    {%- for t in tools -%}
+        {{- (t.function if t.function is defined else t) | tojson -}}
+        {{- "\n" if not loop.last else "" -}}
+    {%- endfor -%}
+    {{- "\n</functions>\n" -}}
+{%- endmacro -%}
+{{- "<｜begin▁of▁sentence｜>" -}}
+{%- if has_tools and (messages | length == 0 or messages[0].role != "system") -%}
+    {{- "\n\n" ~ tools_block(tools) -}}
+    {%- set ns.tooled = true -%}
+{%- endif -%}
+{%- for m in messages -%}
+    {%- if m.role == "system" -%}
+        {{- m.content if (m.content is defined and m.content is string) else "" -}}
+        {%- if has_tools and not ns.tooled -%}
+            {{- "\n\n" ~ tools_block(tools) -}}
+            {%- set ns.tooled = true -%}
+        {%- endif -%}
+    {%- elif m.role == "user" -%}
+        {{- "<｜User｜>" ~ (m.content if (m.content is defined and m.content is string) else "") ~ "<｜Assistant｜>" -}}
+        {{- "<think>" if (thinking and loop.index0 == ns.last_user) else "</think>" -}}
+    {%- elif m.role == "tool" -%}
+        {%- if loop.first or loop.previtem.role != "tool" -%}
+            {{- "\n\n<function_results>" -}}
+        {%- endif -%}
+        {{- "\n<result>" ~ (m.content if (m.content is defined and m.content is string) else "") ~ "</result>" -}}
+        {%- if loop.last or loop.nextitem.role != "tool" -%}
+            {{- "\n</function_results>\n\n" -}}
+            {{- "<think>" if (thinking and loop.index0 >= ns.last_user) else "</think>" -}}
+        {%- endif -%}
+    {%- elif m.role == "assistant" -%}
+        {%- if thinking and loop.index0 > ns.last_user -%}
+            {{- (m.reasoning_content if (m.reasoning_content is defined and m.reasoning_content is string) else "") ~ "</think>" -}}
+        {%- endif -%}
+        {{- m.content if (m.content is defined and m.content is string) else "" -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {{- "\n\n<" ~ DSML ~ "function_calls>\n" -}}
+            {%- for call in m.tool_calls -%}
+                {%- set f = call.function if call.function is defined else call -%}
+                {{- "<" ~ DSML ~ "invoke name=\"" ~ f.name ~ "\">\n" -}}
+                {%- if f.arguments is defined and f.arguments is mapping -%}
+                    {%- for k, v in f.arguments | items -%}
+                        {{- "<" ~ DSML ~ "parameter name=\"" ~ k ~ "\" string=\"" ~ ("true" if v is string else "false") ~ "\">" ~ (v if v is string else (v | tojson)) ~ "</" ~ DSML ~ "parameter>" -}}
+                        {{- "\n" if not loop.last else "" -}}
+                    {%- endfor -%}
+                {%- endif -%}
+                {{- "\n</" ~ DSML ~ "invoke>" -}}
+                {{- "\n" if not loop.last else "" -}}
+            {%- endfor -%}
+            {{- "\n</" ~ DSML ~ "function_calls>" -}}
+        {%- endif -%}
+        {{- "<｜end▁of▁sentence｜>" -}}
+    {%- endif -%}
+{%- endfor -%}

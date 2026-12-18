@@ -49,7 +49,8 @@ if mode == "env":
     sys.exit(1)
 if mode == "slow_load":
     time.sleep(3)
-print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096}), flush=True)
+said = {"said": {"calls": "dsml", "toolsListed": True, "template": "deepseek_v4"}, "said_wrong": {"calls": "no-such-form", "toolsListed": "yes", "template": "someone-elses"}}.get(mode, {})
+print(json.dumps({"ready": True, "device": "cpu", "memoryGb": None, "context": 4096, **said}), flush=True)
 # The door's lines are read on a thread of their own, as server/serve.py
 # reads them: a stop ({"cancel": id}) reaches a chat while it is answered.
 import queue, threading
@@ -362,6 +363,25 @@ class ServeTests(ServeCase):
         self.assertEqual(self.chat({"messages": [{"role": "user", "content": "hi"}]})[1]["code"], "not_serving")
         self.assertIsNone(self.door.serving.busy())
 
+    def test_what_the_serving_process_found_of_its_calls_and_template_is_in_get_serve(self):
+        # The form its calls are read in, whether its template lists a
+        # chat's tools, and the model's type when its chats are written by
+        # the door's own template: as the serving process said them when it
+        # was ready, and nothing it could not have meant.
+        self.assertEqual((self.post("/serve", {"model": "toy-1b"})[1]["serving"]["template"]), None)
+        s = self.wait_serving()
+        self.assertEqual((s["calls"], s["toolsListed"], s["template"]), (None, None, None), "a serving process that says none")
+        self.call("DELETE", "/serve")
+        os.environ["FAKE_SERVE"] = "said"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["calls"], s["toolsListed"], s["template"]), ("ready", "dsml", True, "deepseek_v4"))
+        self.call("DELETE", "/serve")
+        os.environ["FAKE_SERVE"] = "said_wrong"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["calls"], s["toolsListed"], s["template"]), ("ready", None, None, None))
+
     def test_a_model_is_served_offline_with_no_kernels_from_hugging_face(self):
         # The serving process loads its model with transformers' GPU kernels
         # off: offline their download fails and no model loads (2026-12-16).
@@ -651,7 +671,7 @@ class FormTok:
 
     MARKS = ["<eos>", "<|user|>", "<|assistant|>", T.TOOL_CALLS, T.ARGS, T.CALL_ID, T.GEMMA_CALL_OPEN, T.GEMMA_CALL_CLOSE, T.GEMMA_QUOTE,
              "<|channel>", "<channel|>", T.H_START, T.H_END, T.H_MESSAGE, T.H_CHANNEL, T.H_CONSTRAIN, "<|call|>", "</function>", "<function",
-             "</param>", "<param", "[THINK]", "[/THINK]"]
+             "</param>", "<param", "[THINK]", "[/THINK]", T.DSML]
 
     def __init__(self, form: str, refuse: bool = False):
         self.form, self.refuse = form, refuse
@@ -682,6 +702,14 @@ class FormTok:
         if f == "harmony":
             c = calls[0]["function"]
             return f" to=functions.{c['name']}{T.H_CHANNEL}commentary json{T.H_MESSAGE}{json.dumps(c['arguments'])}<|call|>"
+        if f in ("dsml", "dsml-v4", "dsml-v41"):
+            # DeepSeek V3.2's, V4's and V4.1's ways, as their maker's own
+            # encoding writes a turn of calls.
+            d, group = (T.DSML + " ", "calls") if f == "dsml-v41" else (T.DSML, "tool_calls" if f == "dsml-v4" else "function_calls")
+            invokes = "\n".join(f'<{d}invoke name="{c["function"]["name"]}">\n' + "\n".join(
+                f'<{d}parameter name="{k}" string="{"true" if isinstance(v, str) else "false"}">{v if isinstance(v, str) else json.dumps(v)}</{d}parameter>'
+                for k, v in c["function"]["arguments"].items()) + f"\n</{d}invoke>" for c in calls)
+            return f"\n\n<{d}{group}>\n{invokes}\n</{d}{group}>"
         return ""  # a template that writes no call
 
     def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False, thinking=False):
@@ -1288,7 +1316,7 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual([n for n, _ in left], [1, 2])
         self.assertTrue(all("writes none of this answer's tool calls" in words for _, words in left))
         # Every other template is given a call's arguments as before: an object.
-        for form in ("glm", "llama3", "mistral", "mistral-list", "gemma4", "harmony", "minicpm", "none"):
+        for form in ("glm", "llama3", "mistral", "mistral-list", "gemma4", "harmony", "minicpm", "dsml", "dsml-v4", "dsml-v41", "none"):
             self.assertFalse(T.template_render(FormTok(form)).text_args, form)
         self.assertFalse(T.call_shape(FormTok("mistral", refuse=True)))
         self.assertFalse(T.call_shape(object()))
@@ -1517,6 +1545,149 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer("thinking " + holds + " more</think>The answer.", [])
         self.assertEqual(read["content"], "The answer.")
 
+    def test_deepseeks_dsml_is_read_in_the_three_ways_its_models_write_it(self):
+        # Train your AI session 26: DeepSeek V3.2, V4 and V4.1 write a call
+        # in a form their maker names DSML, which no reader read. The texts
+        # are their maker's own (the expected text of each model's encoding
+        # test, and V4.1's own chat template).
+        D = T.DSML
+        v32 = ('\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name="get_weather">\n<｜DSML｜parameter name="location" string="true">Hangzhou</｜DSML｜parameter>\n'
+               '<｜DSML｜parameter name="date" string="true">2024-01-16</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name="get_weather">\n'
+               '<｜DSML｜parameter name="location" string="true">Beijing</｜DSML｜parameter>\n<｜DSML｜parameter name="date" string="true">2024-01-16</｜DSML｜parameter>\n'
+               '</｜DSML｜invoke>\n</｜DSML｜function_calls>')
+        self.assertIn(D, v32)
+        weather = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}, "date": {"type": "string"},
+                                                                                                                    "unit": {"type": "string"}}}}}
+        read = T.read_answer(v32, [weather], form="dsml")
+        self.assertEqual((self.args(read), read["content"], read["unfinished"]),
+                         ([("get_weather", {"location": "Hangzhou", "date": "2024-01-16"}), ("get_weather", {"location": "Beijing", "date": "2024-01-16"})], "", False))
+        v4 = ('\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="get_weather">\n<｜DSML｜parameter name="location" string="true">Beijing</｜DSML｜parameter>\n'
+              '<｜DSML｜parameter name="unit" string="true">celsius</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>')
+        # V4's thinking, then its call, after a prompt that opened the thinking.
+        read = T.read_answer("The user wants the weather. I should use the get_weather tool.</think>" + v4, [weather], opened=True, form="dsml")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]),
+                         ("The user wants the weather. I should use the get_weather tool.", [("get_weather", {"location": "Beijing", "unit": "celsius"})], ""))
+        # V4.1 names the group calls and writes a space after its mark.
+        v41 = v4.replace(D, D + " ").replace(" tool_calls>", " calls>")
+        self.assertIn("<｜DSML｜ calls>", v41)
+        self.assertEqual(self.args(T.read_answer("I check." + v41, [weather], form="dsml")), [("get_weather", {"location": "Beijing", "unit": "celsius"})])
+        self.assertEqual(T.read_answer("I check." + v41, [weather], form="dsml")["content"], "I check.")
+
+        # A value that is no string is JSON (string="false"); one that is,
+        # is kept as it is, lines, quotes and the text of a close with it.
+        def one(params: str, group: str = "function_calls") -> str:
+            return f'<{D}{group}>\n<{D}invoke name="open_position">\n{params}\n</{D}invoke>\n</{D}{group}>'
+
+        def param(key: str, value: str, string: str | None = "false") -> str:
+            how = f' string="{string}"' if string else ""
+            return f'<{D}parameter name="{key}"{how}>{value}</{D}parameter>'
+
+        text = one("\n".join([param("market", "ETH", "true"), param("margin_usd", "20.5"), param("reduce", "false"), param("stops", "[101250.5, 99000]"),
+                              param("meta", '{"desk": "ZEBRA-7", "tags": ["a", "b"]}'), param("limit", "null"), param("note", 'two\nlines, "quoted" and </think>', "true"),
+                              param("count", "7", "true")]))
+        read = T.read_answer(text, [OPEN], form="dsml")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5, "reduce": False, "stops": [101250.5, 99000],
+                                                              "meta": {"desk": "ZEBRA-7", "tags": ["a", "b"]}, "limit": None, "note": 'two\nlines, "quoted" and </think>', "count": "7"})])
+        self.assertIsNone(read["reasoning"])
+        # A value marked as no string that is no JSON, or one with no mark,
+        # is read by the type the tool names for it.
+        read = T.read_answer(one(param("market", "ETH") + "\n" + param("margin_usd", "$20", None)), [OPEN], form="dsml")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20})])
+        # A call with no arguments, as the maker's script writes one.
+        self.assertEqual(self.args(T.read_answer(f'<{D}tool_calls>\n<{D}invoke name="wait">\n\n</{D}invoke>\n</{D}tool_calls>', [WAIT], form="dsml")), [("wait", {})])
+        # No call is made from what is none: an argument or a call left
+        # unclosed, words between the calls, a name that is no tool's name,
+        # a mark of another kind. Its text stays the answer's words.
+        for body in (f'<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">x\n</{D}invoke>', f'<{D}invoke name="wait">\n{param("reason", "x", "true")}',
+                     f'so <{D}invoke name="wait">\n</{D}invoke>', f'<{D}invoke name="not a name">\n</{D}invoke>', f'<{D}invoke name="wait">\n{param("reason", "x", "maybe")}\n</{D}invoke>',
+                     f'<{D}invoke name="wait">\nreason is x\n</{D}invoke>', ""):
+            text = f"<{D}function_calls>\n{body}\n</{D}function_calls>"
+            read = T.read_answer(text, [WAIT], form="dsml")
+            self.assertEqual((read["tool_calls"], read["content"], read["unfinished"]), ([], text, False), body)
+        # A group the answer's length cut off is a cut call, never half a
+        # call in the words; where the model stopped by itself, its words.
+        cut = f'I wait.\n\n<{D}function_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">qui'
+        read = T.read_answer(cut, [WAIT], form="dsml", ended=False)
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I wait.", [], True))
+        self.assertEqual(T.read_answer(cut, [WAIT], form="dsml")["content"], cut)
+        for piece in (f"<{D}function_ca", f"<{D}tool_calls", f"<{D} cal", "<\uff5cDS"):
+            read = T.read_answer("I wait.\n\n" + piece, [WAIT], form="dsml", ended=False)
+            self.assertEqual((read["content"], read["unfinished"]), ("I wait.", True), piece)
+        # Words alone, and words that only name the mark.
+        for words in ("Plain words.", f"DSML is a mark, {D}, that DeepSeek's models write."):
+            read = T.read_answer(words, [WAIT], form="dsml")
+            self.assertEqual((read["content"], read["tool_calls"]), (words, []))
+        # A thinking's close: in a call's argument it is the call's text; a
+        # thinking that names the opening, closes, and is followed by a
+        # call is read with its call; an answer that begins with a call
+        # holds no thinking.
+        holds = one(param("market", "close with </think> here", "true"))
+        read = T.read_answer("I open. " + holds, [OPEN], form="dsml")
+        self.assertEqual((self.args(read), read["reasoning"], read["content"]), ([("open_position", {"market": "close with </think> here"})], None, "I open."))
+        read = T.read_answer(f"I could write <{D}function_calls> here. </think> " + one(param("market", "ETH", "true")), [OPEN], form="dsml")
+        self.assertEqual((read["reasoning"], self.args(read)), (f"I could write <{D}function_calls> here.", [("open_position", {"market": "ETH"})]))
+        read = T.read_answer(one(param("market", "ETH", "true")) + " Done </think> now.", [OPEN], form="dsml")
+        self.assertEqual((self.args(read), read["reasoning"], read["content"]), ([("open_position", {"market": "ETH"})], None, "Done </think> now."))
+        # Another form's reader makes no call of it, and it makes none of theirs.
+        for form in ("qwen", "glm", "deepseek", "minimax", None):
+            self.assertEqual(T.read_answer(v32, [weather], form=form)["tool_calls"], [], form)
+        self.assertEqual(T.read_answer('<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>', [WAIT], form="dsml")["tool_calls"], [])
+
+    def test_the_door_carries_a_chat_template_for_a_model_that_ships_none(self):
+        # DeepSeek V3.2, V4 Flash and V4 Pro ship no chat template: they
+        # were served no chat and trained none. The door carries one for
+        # each type, found by the model's own config (the build holds each,
+        # with the model's real tokenizer, to its maker's expected text).
+        class Tok:
+            chat_template = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = {}
+            for kind in ("deepseek_v32", "deepseek_v4", "qwen3", None):
+                folders[kind] = Path(tmp) / str(kind)
+                folders[kind].mkdir()
+                if kind:
+                    (folders[kind] / "config.json").write_text(json.dumps({"model_type": kind, "architectures": ["X"]}))
+            got = T.carried_template(folders["deepseek_v32"])
+            self.assertEqual(got[0], "deepseek_v32")
+            self.assertIn("function_calls", got[1])
+            self.assertIn("tool_calls", T.carried_template(folders["deepseek_v4"])[1])
+            self.assertNotIn("function_calls", T.carried_template(folders["deepseek_v4"])[1])
+            for kind in ("qwen3", None):
+                self.assertIsNone(T.carried_template(folders[kind]))
+            self.assertIsNone(T.carried_template(Path(tmp) / "nowhere"))
+            (folders["qwen3"] / "config.json").write_text("{not json")
+            self.assertIsNone(T.carried_template(folders["qwen3"]))
+            # A tokenizer with none gets the door's, and the type is said.
+            tok = Tok()
+            self.assertEqual(T.own_or_carried(tok, folders["deepseek_v4"]), "deepseek_v4")
+            self.assertEqual(tok.chat_template, T.carried_template(folders["deepseek_v4"])[1])
+            self.assertIn("Agentgates' own template for DeepSeek V4", T.carried_words("deepseek_v4"))
+            # A model trained here that kept the door's template beside its
+            # weights is known by its text, whatever folder it is read from.
+            self.assertEqual(T.own_or_carried(tok, folders[None]), "deepseek_v4")
+            # A model with a template of its own keeps its own, whatever its type.
+            own = Tok()
+            own.chat_template = "{{ messages }}"
+            self.assertIsNone(T.own_or_carried(own, folders["deepseek_v32"]))
+            self.assertEqual(own.chat_template, "{{ messages }}")
+            # Any other model with none still has none.
+            bare = Tok()
+            self.assertIsNone(T.own_or_carried(bare, folders[None]))
+            self.assertIsNone(bare.chat_template)
+        # Each carried template is a file of the image. Outside its
+        # comments, every line of it begins and ends inside a mark that
+        # takes the space around it: a line of its own between two marks
+        # would be written into every chat.
+        import re
+        for kind, (label, name) in T.CARRIED.items():
+            text = (HERE.parent / "door" / "templates" / name).read_text("utf-8")
+            self.assertEqual(T.carried_kind(text), kind)
+            for line in re.sub(r"\{#-.*?-#\}", "", text, flags=re.S).splitlines():
+                stripped = line.strip()
+                if stripped:
+                    self.assertTrue(stripped.startswith(("{%-", "{{-")) and stripped.endswith(("-%}", "-}}")), f"{name}: {line[:80]!r}")
+
     def test_a_template_that_prints_an_object_as_python_does_is_given_text(self):
         class Printed(FormTok):
             """A template that prints a call's arguments as they come: an
@@ -1568,6 +1739,11 @@ class CallFormTests(unittest.TestCase):
         hostile["pythonic"] += [("<|tool_call_start|>[wait(reason='</think>')]<|tool_call_end|>") * 3000, "[" + "</think>" * n]
         hostile["llama3"] += ["{" + "</think>" * n]
         hostile["none"] = hostile["deepseek"] + hostile["qwen"]
+        D = T.DSML
+        hostile["dsml"] = [f"<{D}function_calls>" * m, f"<{D}function_calls>" + f'<{D}invoke name="wait">' * m, f"<{D}tool_calls>" + f'<{D}invoke name="wait">' + f'<{D}parameter name="x" string="true">' * m,
+                           (f'<{D}function_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true"></think></{D}parameter>\n</{D}invoke>\n</{D}function_calls>') * (m // 12),
+                           (f"<{D}function_calls></think>") * (m // 2), f"<{D} calls>" + f"</{D} invoke>" * m, f"<{D}function_calls>" + f'<{D}invoke name="wait">\n</{D}invoke>' * (m // 4) + "x",
+                           D * m, f"<{D}" * m]
         for form, texts in hostile.items():
             for text in texts:
                 for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):
@@ -1724,7 +1900,7 @@ class CallFormTests(unittest.TestCase):
     def test_each_models_form_is_found_from_its_own_template_and_its_marks_kept(self):
         served = [{"role": "user", "content": "go"}]
         for form, want in (("glm", "glm"), ("llama3", "llama3"), ("mistral", "mistral"), ("mistral-list", "mistral"), ("gemma4", "gemma4"),
-                           ("harmony", "harmony"), ("minicpm", "minicpm")):
+                           ("harmony", "harmony"), ("minicpm", "minicpm"), ("dsml", "dsml"), ("dsml-v4", "dsml"), ("dsml-v41", "dsml")):
             tok = FormTok(form)
             reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id, tok.ids["<|call|>"]})
             self.assertEqual(reader.form, want, (form, reader.words))
