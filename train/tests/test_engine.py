@@ -520,21 +520,27 @@ class QuantizeTests(EngineDoorCase):
         self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 8 bits")
         self.assertIn('"quantization": "fp8"', self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
 
-    def test_four_bit_weights_are_read_by_transformers(self):
-        # This image's engine reads weights at 8 bits at most (vLLM 0.35's
-        # bitsandbytes is a plugin it does not hold): 4 bits go to
-        # transformers, and the engine alone is refused in words.
-        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
-        self.assertEqual((status, body["code"]), (400, "bad_engine"))
+    def test_four_bit_weights_are_read_by_the_engine_and_by_transformers_when_asked(self):
+        # The engine reads weights at 4 bits through vLLM's own bitsandbytes
+        # plugin (train 0.15.0 on), many chats at once; transformers reads
+        # them so when asked for, one chat at a time.
         self.post("/serve", {"model": "toy-1b"})
         whole = self.wait_serving()["identity"]
         self.call("DELETE", "/serve")
-        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        for engine in ("auto", "vllm"):
+            status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": engine})
+            self.assertEqual(status, 202, body)
+            s = self.wait_serving()
+            self.assertEqual((s["state"], s["asked"].get("quantize")), ("ready", "4bit"), s)
+            self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, s)
+            self.assertIsNone(s["engineWhy"], s)
+            self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 4 bits")
+            self.assertIn('"quantization": "bitsandbytes"', self.call("GET", "/serve/logs?from=0&max=1000000")[1]["text"])
+            self.call("DELETE", "/serve")
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "transformers"})
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
         self.assertEqual((s["state"], s["slots"], s["asked"].get("quantize")), ("ready", 1, "4bit"), s)
-        self.assertIn("4 bits", s["engineWhy"])
-        self.assertNotEqual(s["identity"], whole, "a listing sees the weights read at 4 bits")
 
     def test_a_model_its_gpus_hold_only_at_4_bits_is_read_so_with_nothing_asked(self):
         # 27 billion parameters on one 24 GB card: about 59 GB at full width,
@@ -547,7 +553,8 @@ class QuantizeTests(EngineDoorCase):
         status, body = self.post("/serve", {"model": "toy-1b"})
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
-        self.assertEqual((s["state"], s.get("bits"), s["slots"]), ("ready", 4, 1), s)
+        self.assertEqual((s["state"], s.get("bits")), ("ready", 4), s)
+        self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, "read at 4 bits by the engine, many chats at once")
         self.assertNotIn("quantize", s["asked"], "what the owner asked stays as asked")
         # The same ask again is the same serving (rent out asks nothing).
         status, body = self.post("/serve", {"model": "toy-1b"})

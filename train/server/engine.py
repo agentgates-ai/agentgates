@@ -64,6 +64,9 @@ LORA_RANKS = (8, 16, 32, 64, 128, 256, 320, 512)
 GPU_SHARE = 0.90
 # A model up to this share of one GPU's memory is served on one GPU.
 ONE_GPU_SHARE = 0.70
+# What a model's weights take read at 4 bits, as a share of their files at
+# 16 bits (0.6 bytes a parameter and a quarter more, of 2: door/hub.py).
+FOUR_BIT_SHARE = 0.4
 # The fixed text both readings of an adapter's check are taken on.
 CHECK_TEXT = ("BTC trades at 97,250 after a week of falling funding rates. "
               "Write the one trade you would place now, its size, its stop and why.")
@@ -239,7 +242,9 @@ class Served:
         heads = int(getattr(text, "num_attention_heads", 0) or 0)
         size = int(spec.get("bytes") or 0) if self.method in ("lora", "base") else 0
         self.weights_bytes = size or folder_bytes(Path(weights))
-        self.tp = gpus_for(spec, heads, self.weights_bytes)
+        # Read at 4 bits, the weights take less of each GPU: the fewest GPUs
+        # that hold them so.
+        self.tp = gpus_for(spec, heads, int(self.weights_bytes * FOUR_BIT_SHARE) if spec.get("quantize") == "4bit" else self.weights_bytes)
         self.slots = max(1, min(int(spec.get("slots") or 16), 256))
         # The tokenizer and chat template server/serve.py reads, from the same folder.
         own = spec["path"] if self.method != "base" and spec.get("path") and any((Path(spec["path"]) / n).is_file() for n in TOKENIZER_FILES) else None
@@ -308,7 +313,9 @@ class Served:
             "load_format": "safetensors" if self.spec.get("safetensors_only") else "auto",
             "enforce_eager": bool(self.spec.get("eager")),
             # The owner's ask: the weights read at 8 bits on the GPU, or at 4
-            # bits through bitsandbytes (a model its GPU cannot hold at 8).
+            # bits through bitsandbytes (a model its GPU cannot hold at 8):
+            # vLLM's bitsandbytes plugin makes them 4 bits as it loads them
+            # (NF4, as the trainer read them), and sets its own loader.
             **({"quantization": "fp8"} if self.spec.get("quantize") == "fp8" else {}),
             **({"quantization": "bitsandbytes"} if self.spec.get("quantize") == "4bit" else {}),
             "seed": 0,
@@ -622,8 +629,21 @@ def check() -> int:
     if [c["function"]["name"] for c in read["tool_calls"]] != ["wait"]:
         print(json.dumps({"ok": False, "reader": read}))
         return 1
+    # vLLM's own bitsandbytes plugin, found and registered the way the engine
+    # finds it when it starts: weights read at 4 bits.
+    try:
+        from importlib.metadata import version as installed
+
+        from vllm.model_executor.layers.quantization import get_quantization_config
+        from vllm.plugins import load_general_plugins
+
+        load_general_plugins()
+        four_bits = f"{get_quantization_config('bitsandbytes').__name__}, vllm-bnb-plugin {installed('vllm-bnb-plugin')}"
+    except Exception as err:  # noqa: BLE001 - said, and the build stops
+        print(json.dumps({"ok": False, "fourBits": f"{type(err).__name__}: {str(err)[:300]}"}))
+        return 1
     print(json.dumps({"ok": True, "vllm": api["vllm"].__version__, "torch": torch.__version__, "cuda": torch.version.cuda,
-                      "transformers": transformers.__version__, "reader": "a tool call reads back"}))
+                      "transformers": transformers.__version__, "reader": "a tool call reads back", "fourBits": four_bits}))
     return 0
 
 

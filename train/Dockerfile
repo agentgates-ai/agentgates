@@ -62,7 +62,7 @@ RUN chmod 0755 /usr/local/bin/agentgates-data && python3 -m compileall -q /opt/t
 
 LABEL org.opencontainers.image.source="https://github.com/agentgates-ai/agentgates" \
       org.opencontainers.image.title="Agentgates training machine" \
-      org.opencontainers.image.description="Train an open-weight model on a sealed GPU machine: base models ready, a trainer with presets, and an API that answers only the machine's owner." \
+      org.opencontainers.image.description="Train an open-weight model on a GPU machine, confidential or plain: base models ready, a trainer with presets, and an API that answers only the machine's owner." \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 

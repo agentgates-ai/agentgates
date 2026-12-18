@@ -11,3 +11,9 @@ vllm==0.35.0
 # Serving at 4 bits (vLLM reads the weights through bitsandbytes, adapters on
 # them): the same bitsandbytes as the trainer's.
 bitsandbytes==0.50.2
+# vLLM 0.35 reads no bitsandbytes without its own project's plugin
+# (vllm-project/vllm-bnb-plugin), which registers itself when the engine
+# starts: with it the engine reads weights at 4 bits as it loads them (NF4,
+# as the trainer and transformers read them), many chats at once. 0.0.3 of
+# 2026-08-24; its wheel is the file its project's release workflow attests.
+vllm-bnb-plugin==0.0.3
