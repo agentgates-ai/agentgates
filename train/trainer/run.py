@@ -112,8 +112,16 @@ def load_rows(goal: str, paths: list[str], where: list | None = None) -> list[di
     """Every row of the job's files; `where` (a list) gets each row's file
     and line, to name a row the trainer leaves out."""
     out = []
+    unread: list[str] = []
     for p in paths:
         for line, row in R.read_rows(Path(p)):
+            if R.unreadable(row):
+                # Half of a character in its text: no tokenizer reads it, and
+                # one such row stopped the whole job, whatever its goal. The
+                # door's check refuses it among a file's first rows; one it
+                # did not see is left out here, and said.
+                unread.append(f"{Path(p).name} line {line}")
+                continue
             # A row that would make no example is left out below, and said:
             # the door's check, which reads a file's first rows, refuses it.
             problem = R.check_row(goal, row, answers=False)
@@ -122,8 +130,10 @@ def load_rows(goal: str, paths: list[str], where: list | None = None) -> list[di
             out.append(row)
             if where is not None:
                 where.append(f"{Path(p).name} line {line}")
+    if unread:
+        say(f"{len(unread)} rows were left out: {R.HALF_A_CHARACTER} (the first, {unread[0]})")
     if not out:
-        raise SystemExit("no rows to train on")
+        raise SystemExit("no rows to train on" + (f": {len(unread)} hold half of a character in their text, which no tokenizer reads" if unread else ""))
     return out
 
 
@@ -374,6 +384,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     prompt alone fills `limit` tokens is left out (TRL's rule)."""
     tok, render = chat_writer(path)
     pairs = []
+    unthought = 0
     # Rows that cannot be a pair (the same answer twice, an answer that does
     # not begin with the assistant's words): left out and said.
     unpaired: list[int] = []
@@ -392,7 +403,9 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
         say(f"the base model has no chat template (the door serves it no chat): {len(pairs)} pairs train as plain text")
     else:
         try:
-            pairs = [(p["prompt"], p["chosen"], p["rejected"], True) for p in R.preference_examples(rows, render, unpaired)]
+            made = R.preference_examples(rows, render, unpaired)
+            unthought = sum(1 for p in made if p.get("thinking_unwritten"))
+            pairs = [(p["prompt"], p["chosen"], p["rejected"], True) for p in made]
         except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
             raise chat_template_error(err)
     out, over, unlike = [], 0, 0
@@ -407,6 +420,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
         unlike += not (exact_a and exact_b)
         out.append({"prompt_ids": a[:start], "chosen_ids": a[start:], "rejected_ids": b[start:]})
     say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served" if render else "")
+        + (f"; {unthought} pairs train without an answer's thinking: this model's chat template cuts an answer's thinking out and its prompt opens none" if unthought else "")
         + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write: its own refusal, or tool calls of an answer it leaves out; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
         + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
     if unlike:

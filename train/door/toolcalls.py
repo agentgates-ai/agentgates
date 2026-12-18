@@ -340,26 +340,65 @@ def _first_call(text: str, opens: tuple = (CALL_OPEN, FUNCTION_OPEN)) -> int:
     return min(at) if at else -1
 
 
+def _close_outside_calls(text: str, at: int, close: str, opens: tuple, closes: tuple, whole: bool) -> int:
+    """Where the first close of a thinking at or after `at` stands that is
+    not inside a call, or -1. A close is inside a call when it stands after
+    a call's opening with none of the form's closes between them and one
+    after it (the call goes on past it: the close is text of its
+    arguments). A form whose calls have no close of their own (Mistral's):
+    every close after an opening. An answer that is itself a call
+    (`whole`, a form with no opening mark): every close. One pass, left to
+    right: each stretch of the text is read once, whatever it holds."""
+    if whole:
+        return -1
+    if not closes:
+        return at if max((text.rfind(o, 0, at) for o in opens), default=-1) < 0 else -1
+    later: dict[str, int] = {}
+    low = 0
+    while at >= 0:
+        last = max((text.rfind(o, low, at) for o in opens), default=-1)
+        if last < 0 or any(text.find(c, last, at) >= 0 for c in closes):
+            return at  # no call is open where it stands
+        end = -1
+        for c in closes:
+            k = later.get(c, -2)
+            if k != -1 and k < at:
+                k = later[c] = text.find(c, at)
+            if k >= 0 and (end < 0 or k + len(c) < end):
+                end = k + len(c)
+        if end < 0:
+            return at  # the call never closes: the close ends a thinking, as it always did
+        low = end
+        at = text.find(close, end)
+    return -1
+
+
 def split_thinking(text: str, opened: bool, think: tuple = (THINK_OPEN, THINK_CLOSE),
-                   opens: tuple = (CALL_OPEN, FUNCTION_OPEN)) -> tuple[str | None, str]:
+                   opens: tuple = (CALL_OPEN, FUNCTION_OPEN), closes: tuple = (CALL_CLOSE, FUNCTION_CLOSE), starts: tuple = ()) -> tuple[str | None, str]:
     """(its thinking, the rest). `opened`: the chat template began the
     answer with the thinking's opening (<think>), so the model's text starts
     inside its thinking. A model may go from its thinking straight to a
     call, with no close: the call ends the thinking, as these models' own
     templates read it. `think` is the form's opening and close of the
-    thinking, `opens` where its calls begin."""
+    thinking, `opens` and `closes` where its calls begin and end, `starts`
+    what an answer that is itself a call begins with (a form with no
+    opening mark)."""
     start, close = think
     at = text.find(close)
-    if at >= 0 and not (opened or text.lstrip().startswith(start)):
-        # The thinking was never opened: a close that stands after a call's
-        # opening is text inside that call's arguments (a file's words, a
-        # prompt), not a thinking's end. With thinking off, the usual case,
-        # such a call came back as half thinking, half words.
-        cut = _first_call(text, opens)
-        if 0 <= cut < at:
-            at = -1
+    if at >= 0 and not opened:
+        # The prompt opened no thinking. A close ends one the model opened
+        # itself (its opening stands before the close and before any call).
+        # Where none was opened, a close inside a call is text of that
+        # call's arguments (a file's words, a prompt), not a thinking's
+        # end: with thinking off, the usual case, such a call came back as
+        # half thinking, half words. Any other close is read as before.
+        whole = bool(starts) and text.lstrip().startswith(starts)
+        first = len(text) - len(text.lstrip()) if whole else _first_call(text, opens)
+        own = text.find(start)
+        if not (0 <= own < at and (first < 0 or own < first)):
+            at = _close_outside_calls(text, at, close, opens, closes, whole)
     if at >= 0:
-        head, _, rest = text.partition(close)
+        head, rest = text[:at], text[at + len(close):]
         head = head.split(start, 1)[-1]
         return head.strip() or None, rest.lstrip("\n")
     stripped = text.lstrip()
@@ -1063,9 +1102,11 @@ def _deepseek_calls(body: str, tools: list) -> list[dict] | None:
     if not sep:
         return None
     head, rest = head.strip(), rest.strip()
-    if not rest or rest.startswith("{"):
+    if (not rest or rest.startswith("{")) and (head != "function" or _known(head, tools)):
+        # (The call's type alone before the mark names no tool, unless the
+        # chat offers one named function.)
         name, text = head, rest
-    elif head == "function":
+    elif head == "function" and rest and not rest.startswith("{"):
         name, _, text = rest.partition("\n")
         name, text = name.strip(), text.strip()
         if text.startswith(_FENCE):
@@ -1106,26 +1147,34 @@ def _cut_mark(words: str, marks: tuple) -> int:
 
 
 def read_deepseek(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    """DeepSeek's calls by their own marks. An answer that holds none of
-    them is read in Qwen's forms, as these models' answers were read before
-    DeepSeek's had a reader: a model on one of these templates may write
-    Qwen's (R1 0528's distill is a Qwen3, whose tokenizer holds
-    <tool_call>)."""
+    """DeepSeek's calls by their own marks. In an answer that holds none of
+    them, a call in one of Qwen's forms is read too, as these models'
+    answers were read before DeepSeek's had a reader (R1 0528's distill is
+    a Qwen3, whose tokenizer holds <tool_call>); words that only name
+    Qwen's opening stay words."""
     if DS_CALL_OPEN not in text:
         words, calls, unfinished = read_calls(text, tools, ended)
-        if calls or unfinished or ended:
+        if calls:
             return words, calls, unfinished
+        words, unfinished = text.strip(), False
     else:
         words, calls, unfinished = _blocks(text, _find(DS_CALL_OPEN), DS_CALL_CLOSE, lambda b: _deepseek_calls(b, tools), ended)
         if calls:
             words = words.replace(DS_CALLS_OPEN, "").replace(DS_CALLS_CLOSE, "").strip()
     if not ended:
-        # Cut off where the answer's length ended it, a call's opening not
-        # yet whole: the piece of the mark is no word of the answer.
-        cut = len(DS_CALLS_OPEN) if words.endswith(DS_CALLS_OPEN) else _cut_mark(words, (DS_CALLS_OPEN, DS_CALL_OPEN))
+        # Cut off where the answer's length ended it, inside a mark: the
+        # piece of the mark is no word of the answer. Before any call it is
+        # a call's opening, cut; after the calls, the group's close.
+        cut = len(DS_CALLS_OPEN) if words.endswith(DS_CALLS_OPEN) else _cut_mark(words, (DS_CALLS_OPEN, DS_CALL_OPEN, DS_CALLS_CLOSE))
         if cut:
-            words, unfinished = words[:-cut].strip(), True
+            words, unfinished = words[:-cut].strip(), unfinished or not calls
     return words, calls, unfinished
+
+
+def read_no_form(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+    """Where no form was found for a model: Qwen's forms, read as they
+    always were, and DeepSeek's where its own marks stand."""
+    return read_deepseek(text, tools, ended) if DS_CALL_OPEN in text else read_calls(text, tools, ended)
 
 
 # Python's call syntax: [name(key=value, ...), ...], inside
@@ -1317,25 +1366,32 @@ class Form:
     close (None: the form reads its own), and where its calls begin (a call
     ends a thinking left open)."""
 
-    def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None):
+    def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None,
+                 closes: tuple = (), starts: tuple = ()):
         self.name, self.read, self.markers, self.think, self.opens, self.answer = name, read, markers, think, opens, answer
+        # Where its calls end, and what an answer that is itself a call
+        # begins with (a form with no opening mark): a thinking's close
+        # inside a call is no close (split_thinking).
+        self.closes, self.starts = closes, starts
 
 
 _THINK_MARKS = (THINK_OPEN, THINK_CLOSE)
 # In the order a model's call is tried: Qwen's first (the forms read before
 # every other), the forms with their own marks, the bare ones last.
 FORMS = {f.name: f for f in (
-    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN)),
-    Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,)),
+    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), closes=(CALL_CLOSE, FUNCTION_CLOSE)),
+    Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,), closes=(CALL_CLOSE,)),
     Form("mistral", read_mistral, (TOOL_CALLS, ARGS, CALL_ID) + MISTRAL_THINK, think=MISTRAL_THINK, opens=(TOOL_CALLS,)),
-    Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,)),
+    Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,),
+         closes=(GEMMA_CALL_CLOSE,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
-    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,)),
-    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="')),
+    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), closes=(MINIMAX_CLOSE,)),
+    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="'),
+         closes=(FUNCTION_CLOSE,)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
-         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN)),
-    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,)),
-    Form("llama3", read_llama3, _THINK_MARKS),
+         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE)),
+    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), closes=(PY_CLOSE,), starts=("[",)),
+    Form("llama3", read_llama3, _THINK_MARKS, starts=("{", PYTHON_TAG)),
 )}
 
 
@@ -1343,7 +1399,7 @@ FORMS = {f.name: f for f in (
 # none): Qwen's forms, as before, and DeepSeek's where its own marks stand
 # (DeepSeek V3's and R1's distills' templates write no call, and a model on
 # them may still write one the way DeepSeek's others do).
-NO_FORM = Form("none", read_deepseek, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN))
+NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE))
 
 
 def read_answer(text: str, tools: list, opened: bool = False, form: str | None = "qwen", ended: bool = True) -> dict:
@@ -1355,7 +1411,7 @@ def read_answer(text: str, tools: list, opened: bool = False, form: str | None =
     f = NO_FORM if form is None else FORMS.get(form) or FORMS["qwen"]
     if f.answer is not None:
         return f.answer(text, tools, opened, ended)
-    thinking, rest = split_thinking(text, opened, f.think, f.opens)
+    thinking, rest = split_thinking(text, opened, f.think, f.opens, f.closes, f.starts)
     content, calls, unfinished = f.read(rest, tools, ended) if tools else (rest.strip(), [], False)
     return {"content": content, "tool_calls": calls, "reasoning": thinking, "unfinished": unfinished,
             "cut_in_thinking": opened and f.think[1] not in text and _first_call(text, f.opens) < 0}

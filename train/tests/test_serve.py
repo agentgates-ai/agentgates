@@ -1021,7 +1021,8 @@ class CallFormTests(unittest.TestCase):
         # No arguments at all, either way; a tool named "function".
         self.assertEqual(self.args(T.read_answer(f"{O}{o}wait{sep}{c}{C}", [WAIT], form="deepseek")), [("wait", {})])
         self.assertEqual(self.args(T.read_answer(f"{O}{o}function{sep}wait{c}{C}", [WAIT], form="deepseek")), [("wait", {})])
-        self.assertEqual(self.args(T.read_answer(f'{O}{o}function{sep}{{"a": 1}}{c}{C}', [WAIT], form="deepseek")), [("function", {"a": 1})])
+        named_function = {"type": "function", "function": {"name": "function", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}}
+        self.assertEqual(self.args(T.read_answer(f'{O}{o}function{sep}{{"a": 1}}{c}{C}', [named_function], form="deepseek")), [("function", {"a": 1})])
         # A call cut off by the answer's length is no call; the calls before
         # it are kept. When the model stopped by itself, it is its words.
         cut = f'I wait.{O}{o}wait{sep}{{"reason": "x"}}{c}{o}open_position{sep}{{"mark'
@@ -1085,6 +1086,25 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual((read["content"], read["unfinished"]), ("I wait." + piece, False), "the model stopped by itself: its words")
         read = T.read_answer("a < b", [WAIT], form="deepseek", ended=False)
         self.assertEqual((read["content"], read["unfinished"]), ("a < b", False), "one character is no piece of a mark")
+        # Its second pass. The call's type alone before the mark names no
+        # tool, with arguments or with nothing, unless the chat offers a
+        # tool named function.
+        for body in (f"function{sep}", f'function{sep}{{"reason": "x"}}'):
+            text = f"{O}{o}{body}{c}{C}"
+            self.assertEqual(T.read_answer(text, [WAIT], form="deepseek")["tool_calls"], [], body)
+        # A cut inside the group's close after a whole call: the call is
+        # read, the piece is no word, and nothing was cut off the call.
+        read = T.read_answer(f'W.{O}{o}wait{sep}{{"reason": "x"}}{c}{C[:9]}', [WAIT], form="deepseek", ended=False)
+        self.assertEqual((read["content"], self.args(read), read["unfinished"]), ("W.", [("wait", {"reason": "x"})], False))
+        # Words that only name Qwen's opening stay words in this form (they
+        # were cut there); where no form was found they read as they always
+        # did, in Qwen's forms.
+        hermes = "A Hermes call starts with <tool_call> and holds JSON."
+        for ended in (True, False):
+            read = T.read_answer(hermes, [WAIT], form="deepseek", ended=ended)
+            self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), (hermes, [], False))
+            self.assertEqual({k: T.read_answer(hermes, [WAIT], form=None, ended=ended)[k] for k in ("content", "tool_calls", "unfinished")},
+                             {k: T.read_answer(hermes, [WAIT], ended=ended)[k] for k in ("content", "tool_calls", "unfinished")})
 
     def test_a_thinkings_close_inside_a_calls_arguments_is_no_close(self):
         # The second model's finding, there before session 25 and in every
@@ -1111,6 +1131,38 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual((read["reasoning"], self.args(read)), ("quick", want))
         read = T.read_answer("stray thinking</think>The answer.", [WAIT])
         self.assertEqual((read["reasoning"], read["content"]), ("stray thinking", "The answer."))
+        # The forms with no opening mark, where the answer is itself the
+        # call (its second pass): Llama 3's and Llama 4's.
+        read = T.read_answer('{"name": "wait", "parameters": {"reason": "close with </think> here"}}', [WAIT], form="llama3")
+        self.assertEqual((self.args(read), read["reasoning"]), (want, None))
+        read = T.read_answer('[wait(reason="close with </think> here")]', [WAIT], form="pythonic")
+        self.assertEqual((self.args(read), read["reasoning"]), (want, None))
+        read = T.read_answer("<|tool_call_start|>[wait(reason='close with </think> here')]<|tool_call_end|>", [WAIT], form="pythonic")
+        self.assertEqual((self.args(read), read["reasoning"]), (want, None))
+        read = T.read_answer('[TOOL_CALLS]wait[ARGS]{"reason": "close with [/THINK] here"}', [WAIT], form="mistral")
+        self.assertEqual((self.args(read), read["reasoning"]), ([("wait", {"reason": "close with [/THINK] here"})], None))
+        # Three answers its second pass found reading worse under the first
+        # mend, each as it read before: a thinking nobody opened that names
+        # a call's opening and then closes; the same with a whole call
+        # quoted in it; and a thinking the model opened after some words.
+        read = T.read_answer("I could write <tool_call> here but will not.</think>The answer is 4.", [WAIT])
+        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["unfinished"]),
+                         ("I could write <tool_call> here but will not.", "The answer is 4.", [], False))
+        quoted = '<tool_call>\n{"name": "wait", "arguments": {"reason": "x"}}\n</tool_call>'
+        for call in (quoted, texts["qwen"]):
+            read = T.read_answer("I could write " + call + " here.</think>The answer is 4.", [WAIT])
+            self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("The answer is 4.", [], False), call)
+            self.assertTrue(read["reasoning"].startswith("I could write <tool_call>") and read["reasoning"].endswith("here."), read["reasoning"])
+        # Two calls, each with a close in its arguments, then words.
+        two = texts["qwen"] + "\n" + texts["qwen"] + "\nDone."
+        read = T.read_answer(two, [WAIT])
+        self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want * 2, None, "Done."))
+        read = T.read_answer("Sure.\n<think>\nmaybe <tool_call> later\n</think>\nThe answer is 4.", [WAIT])
+        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["unfinished"]), ("maybe <tool_call> later", "The answer is 4.", [], False))
+        # An opening of the thinking that stands inside the arguments opens
+        # none: the call is read whole.
+        read = T.read_answer('<tool_call>\n{"name": "wait", "arguments": {"reason": "write <think>x</think> there"}}\n</tool_call>', [WAIT])
+        self.assertEqual((self.args(read), read["reasoning"]), ([("wait", {"reason": "write <think>x</think> there"})], None))
 
     def test_deepseeks_templates_get_a_calls_arguments_as_text_and_their_calls_are_read_back(self):
         from door import rows as R
@@ -1188,6 +1240,15 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual((ex["completion"], "thinking_unwritten" in ex), ("Funding is high.\n</think>\n\nZEBRA wait.<eos>", False))
         [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "ZEBRA wait."}], T.template_render(DeepSeekTok("v3.1")))
         self.assertNotIn("thinking_unwritten", ex)
+        # Thinking whose line also stands in the answer's own words, and a
+        # pair with an answer that carries its thinking (its second pass).
+        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "<think>\nI wait.\n</think>\n\nI wait."}], T.template_render(DeepSeekTok("v3.1")))
+        self.assertTrue(ex.get("thinking_unwritten"))
+        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "<think>\nI wait.\n</think>\n\nI wait."}], T.template_render(DeepSeekTok("r1")))
+        self.assertNotIn("thinking_unwritten", ex)
+        pair = {"prompt": "BTC moved 2%.", "chosen": "<think>\nFunding is high.\n</think>\n\nI wait.", "rejected": "Buy."}
+        self.assertTrue(R.preference_examples([pair], T.template_render(DeepSeekTok("v3.1")))[0].get("thinking_unwritten"))
+        self.assertNotIn("thinking_unwritten", R.preference_examples([pair], T.template_render(DeepSeekTok("r1")))[0])
         # Every other template is given a call's arguments as before: an object.
         for form in ("glm", "llama3", "mistral", "mistral-list", "gemma4", "harmony", "minicpm", "none"):
             self.assertFalse(T.template_render(FormTok(form)).text_args, form)
@@ -1236,6 +1297,14 @@ class CallFormTests(unittest.TestCase):
                                (T.DS_CALL_OPEN + "function" + T.DS_SEP + "wait\n```json\n") * (m // 4), T.DS_CALL_OPEN + "function" + T.DS_SEP + "wait\n" + "```" * m + T.DS_CALL_CLOSE,
                                (T.DS_CALL_OPEN + "wait" + T.DS_SEP + '{"reason": "x"}' + T.DS_CALL_CLOSE + T.DS_CALLS_OPEN + T.DS_CALLS_CLOSE) * (m // 8),
                                ("</think>" + T.DS_CALL_OPEN) * (m // 2), "<tool_call>" * m, T.DS_CALLS_OPEN[:-1] * m]
+        hostile["deepseek"] += [(T.DS_CALL_OPEN + "wait" + T.DS_SEP + '{"reason": "</think>"}' + T.DS_CALL_CLOSE) * (m // 6),
+                                (T.DS_CALL_OPEN + "</think>") * (m // 2), "</think>" * m]
+        hostile["qwen"] += [('<tool_call>\n{"name": "wait", "arguments": {"reason": "</think>"}}\n</tool_call>') * 4000, ("<tool_call></think>") * n, "</think>" * n,
+                            ("<function=wait></think></function>") * n]
+        hostile["glm"] += [("<tool_call>wait<arg_key>reason</arg_key><arg_value></think></arg_value></tool_call>") * 3000]
+        hostile["mistral"] += [("[TOOL_CALLS]wait[ARGS]{}[/THINK]") * n]
+        hostile["pythonic"] += [("<|tool_call_start|>[wait(reason='</think>')]<|tool_call_end|>") * 3000, "[" + "</think>" * n]
+        hostile["llama3"] += ["{" + "</think>" * n]
         hostile["none"] = hostile["deepseek"] + hostile["qwen"]
         for form, texts in hostile.items():
             for text in texts:

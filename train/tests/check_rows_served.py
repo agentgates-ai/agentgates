@@ -599,7 +599,7 @@ def thinking_kept(name: str, tok, trainer, path: str, out: dict) -> None:
         [ex], record = trainer.imitate_rows([THOUGHT], path, 4096)
     except (Exception, SystemExit) as err:  # noqa: BLE001 - said, never what stops the other checks
         out["thinkingRow"] = f"stopped: {str(err)[:160]}"
-        if name in THINKING_CUT:
+        if name.startswith("deepseek"):
             out["problems"].append(f"a row with its thinking: {out['thinkingRow']}")
         return
     finally:
@@ -677,7 +677,8 @@ def limits(work: Path, trainer) -> dict:
             said(f"a mixed job, the plain row {words}: it is left out and the chat kept: {[len(e['input_ids']) for e in rest]}, {record}")
     # A row whose text holds half of a pair of two code units (an emoji cut
     # in two, as a file may hold it): it never stops the job. The tokenizer
-    # takes it, or the row is left out and said; the other row trains.
+    # refuses it (measured here: before, one such row stopped the job), so
+    # the row is left out and said, and the other row trains.
     half = {"prompt": "Question 3: BTC moved 2% in the hour.", "completion": "ZEBRA-7 desk: wait \ud83d and see."}
     try:
         kept, record = trainer.imitate_rows([PLAIN, half], path, 4096)
@@ -686,6 +687,25 @@ def limits(work: Path, trainer) -> dict:
         out["halfAnEmoji"] = f"{len(kept)} examples, {record.get('untaken', 0)} rows the tokenizer does not take left out"
     except (Exception, SystemExit) as err:  # noqa: BLE001 - the finding itself
         said(f"a row with half an emoji stopped the job: {type(err).__name__}: {str(err)[:200]}")
+    # The same from a job's files, whatever its goal: the trainer leaves
+    # the row out as it reads the files, says so, and keeps the others.
+    files = {"imitate": [PLAIN, half], "prefer": [PAIR, {**PAIR, "chosen": "ZEBRA \udc00 wait."}], "reward": [REWARD, {**REWARD, "prompt": "BTC \ud83d moved."}]}
+    loaded = {}
+    for goal, rows_of_goal in files.items():
+        file = work / f"half-{goal}.jsonl"
+        file.write_text("".join(json.dumps(r) + "\n" for r in rows_of_goal), encoding="utf-8")
+        lines, quiet = [], trainer.say
+        trainer.say = lines.append
+        try:
+            got = trainer.load_rows(goal, [str(file)])
+            loaded[goal] = len(got)
+            if len(got) != 1 or "half of a character" not in " ".join(lines) or "line 2" not in " ".join(lines):
+                said(f"a {goal} file with a row that holds half a character: {len(got)} rows read, said: {' '.join(lines)[:300]}")
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - the finding itself
+            said(f"a {goal} file with a row that holds half a character stopped the job: {type(err).__name__}: {str(err)[:200]}")
+        finally:
+            trainer.say = quiet
+    out["halfACharacterInAFile"] = loaded
     # A model with no chat template: its prompt and completion as plain text.
     bare = work / "no-template"
     shutil.copytree(path, bare)

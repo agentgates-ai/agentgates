@@ -405,46 +405,102 @@ class ToolRowTests(unittest.TestCase):
         chat = {"messages": TURN["messages"][:4] + [{"role": "assistant", "content": "Then I wait."}], "tools": TURN_TOOLS}
         plain = {"messages": [m for m in chat["messages"] if m["role"] != "tool" and not m.get("tool_calls")], "tools": TURN_TOOLS}
         # A template that writes calls: an answer with a call costs as many
-        # writings as an answer of words (one more, once a template, to
-        # learn that it writes calls at all).
+        # writings as an answer of words. Three more, once a template, tell
+        # what it writes of a turn's calls: one call, two, a call beside
+        # words.
         render, seen = counted(chat_template(False))
         rows.chat_examples([plain], render)
         words_alone = seen["n"]
         render, seen = counted(chat_template(False))
         rows.chat_examples([chat], render)
         first = seen["n"]
-        rows.chat_examples([chat], render)
-        self.assertEqual(seen["n"] - first, 2 * words_alone, "two answers, each written as often as an answer of words")
-        self.assertEqual(first, 2 * words_alone + 1, "and the probe, once a template")
-        # A name the template writes another way: the answer is written
-        # again, found written, and trained.
-        def renamed(messages, tools, add_generation_prompt):
-            return chat_template(False)(messages, tools, add_generation_prompt).replace('"name": "open_position"', '"name": "open-position"')
+        rows.chat_examples([chat, TURN], render)
+        self.assertEqual(seen["n"] - first, 4 * words_alone, "four answers, each written as often as an answer of words")
+        self.assertEqual(first, 2 * words_alone + 3, "and the three probes, once a template")
+        # A chat that offers no tools, or a turn of several calls beside
+        # words: written again to know, and trained.
+        bare = {"messages": chat["messages"]}
+        both = {"messages": TURN["messages"][:2] + [{"role": "assistant", "content": "I open and wait.", "tool_calls": [TURN["messages"][2]["tool_calls"][0], TURN["messages"][4]["tool_calls"][0]]}],
+                "tools": TURN_TOOLS}
+        for row, answers in ((bare, 2), (both, 1)):
+            render, seen = counted(chat_template(False))
+            self.assertEqual(len(rows.chat_examples([row], render)), answers)
+            self.assertGreater(seen["n"], answers * words_alone, "written again, to know")
 
-        render, seen = counted(renamed)
-        self.assertEqual(len(rows.chat_examples([chat], render)), 2)
-        self.assertGreater(seen["n"], first)
-        # Words that name the tool beside calls a template drops: a template
-        # that writes no calls is asked again every time, and the answer is
-        # left out.
+    def test_what_a_template_writes_of_a_turns_calls_is_asked_of_the_template_not_of_names(self):
+        # The second model's second pass: knowing an answer's calls written
+        # by finding each call's name in the text let these through on a
+        # template that writes a turn's first call alone (gpt-oss's): one
+        # call of two trained, nothing said.
+        def first_call_alone(messages, tools, add_generation_prompt):
+            return chat_template(False)([{**m, "tool_calls": m["tool_calls"][:1]} if m.get("tool_calls") else m for m in messages], tools, add_generation_prompt)
+
+        def call(name, args, n):
+            return {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": args}}
+
+        def turn(calls, words=None):
+            return {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": words, "tool_calls": calls}], "tools": TURN_TOOLS}
+
+        cases = {
+            "the first call's text holds the second's name": turn([call("search", {"q": "search engines"}, 1), call("search", {"q": "maps"}, 2)]),
+            "words that name the tool beside two calls": turn([call("search", {"q": "a"}, 1), call("search", {"q": "b"}, 2)], "I search twice."),
+            "one name inside the other": turn([call("open_position", {"market": "BTC"}, 1), call("open", {"market": "ETH"}, 2)]),
+            "a name inside a value": turn([call("cat", {"q": "false"}, 1), call("ls", {"path": "/"}, 2)]),
+        }
+        for why, row in cases.items():
+            left: list = []
+            self.assertEqual(rows.chat_examples([row], first_call_alone, left), [], why)
+            self.assertEqual(len(left), 1, why)
+            self.assertIn("does not write every tool call of this answer", left[0][1], why)
+            self.assertEqual(len(rows.chat_examples([row], chat_template(False))), 1, "a template that writes both trains the turn")
+        # A template that writes a turn's calls only where the turn has no
+        # words: words that name the tool beside a call train as words
+        # alone unless the answer is asked again. It is, and is left out.
+        def calls_without_words(messages, tools, add_generation_prompt):
+            return chat_template(False)([{k: v for k, v in m.items() if k != "tool_calls"} if m.get("tool_calls") and (m.get("content") or "").strip() else m for m in messages],
+                                        tools, add_generation_prompt)
+
+        named = turn([call("open_position", {"market": "BTC"}, 1)], "I call open_position now.")
+        left = []
+        self.assertEqual((rows.chat_examples([named, turn([call("open_position", {"market": "BTC"}, 1)])], calls_without_words, left), [n for n, _ in left])[1], [1])
+        self.assertIn("writes none of this answer's tool calls", left[0][1])
+        # A template that writes no calls at all, and one that writes
+        # neither the calls nor the words of a turn with calls (it trained
+        # as an answer of nothing): each reads the same whatever its calls
+        # say, and is left out.
         def no_calls(messages, tools, add_generation_prompt):
             out = "".join(f"<|{m['role']}|>\n{m.get('content') or ''}<|end|>\n" for m in messages if m["role"] != "tool")
             return out + ("<|assistant|>\n" if add_generation_prompt else "")
 
-        named = {"messages": TURN["messages"][:2] + [{"role": "assistant", "content": "I call open_position now.", "tool_calls": TURN["messages"][2]["tool_calls"]}], "tools": TURN_TOOLS}
-        left: list = []
-        self.assertEqual((rows.chat_examples([named], no_calls, left), [n for n, _ in left]), ([], [1]))
-        # A template that writes neither the calls nor the words of a turn
-        # with calls (the second model's finding): the answer read as
-        # another one without its calls, so it trained as an answer of
-        # nothing. It reads the same whatever its calls say: left out.
         def neither(messages, tools, add_generation_prompt):
             out = "".join(f"<|{m['role']}|>\n{'' if m.get('tool_calls') else m.get('content') or ''}<|end|>\n" for m in messages if m["role"] != "tool")
             return out + ("<|assistant|>\n" if add_generation_prompt else "")
 
-        left = []
-        self.assertEqual((rows.chat_examples([named], neither, left), [n for n, _ in left]), ([], [1]))
-        self.assertIn("writes none of this answer's tool calls", left[0][1])
+        for template in (no_calls, neither):
+            left = []
+            self.assertEqual((rows.chat_examples([named], template, left), [n for n, _ in left]), ([], [1]))
+            self.assertIn("writes none of this answer's tool calls", left[0][1])
+
+    def test_a_row_whose_text_no_tokenizer_reads_is_refused_with_its_line(self):
+        # Half of a pair of two code units, as a file may hold an emoji cut
+        # in two: GitHub's CPU check measured that the tokenizer refuses it,
+        # so one such row stopped a whole paid job.
+        half = {"prompt": "BTC moved 2%.", "completion": "wait \ud83d and see"}
+        whole = {"prompt": "BTC moved 2%.", "completion": "wait \U0001f600 and see"}
+        self.assertTrue(rows.unreadable(half))
+        self.assertFalse(rows.unreadable(whole))
+        self.assertEqual(rows.check_row("imitate", half), rows.HALF_A_CHARACTER)
+        self.assertEqual(rows.check_row("prefer", {"prompt": "q", "chosen": "a \udc00", "rejected": "b"}, answers=False), rows.HALF_A_CHARACTER)
+        self.assertEqual(rows.check_row("reward", {"prompt": "q \ud83d", "outcomes": {"long": 1, "short": 0}}), rows.HALF_A_CHARACTER)
+        self.assertIsNone(rows.check_row("imitate", whole))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            path.write_text(json.dumps(whole) + "\n" + json.dumps(half) + "\n")
+            self.assertIn("\\ud83d", path.read_text(), "the file holds it as JSON writes it")
+            with self.assertRaises(rows.RowError) as err:
+                rows.check_file("imitate", path)
+            self.assertIn("line 2", str(err.exception))
+            self.assertIn("half of a character", str(err.exception))
 
     def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
         calls = {"n": 0}

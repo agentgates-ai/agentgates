@@ -303,7 +303,9 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         # opens none (DeepSeek R1 0528's, V3.1's, V3.2 Exp's): the example
         # holds the answer without it. Marked, so the trainer says so.
         line = next((l.strip() for t in (_thinking_of(m) for m in after) if t for l in t.splitlines() if l.strip()), "")
-        if line and line not in answer:
+        # (Counted: the same line may stand in the answer's own words.)
+        own = sum(str(m.get("content") or "").split(THINK_CLOSE)[-1].count(line) for m in after if isinstance(m, dict)) if line else 0
+        if line and answer.count(line) <= own:
             out["thinking_unwritten"] = True
     return out
 
@@ -312,38 +314,49 @@ NO_CALLS = "this model's chat template writes none of this answer's tool calls (
 NOT_EVERY_CALL = "this model's chat template does not write every tool call of this answer (it writes the answer the same whatever one of them says), so the model cannot learn them all from it"
 
 
-# A call no row holds: what a template makes of it says whether it writes
-# calls at all.
-_CALL_PROBE_WORD = "AGENTGATESCALLPROBE"
+# Calls no row holds: what a template makes of them, written once, says
+# which turns of calls it is known to write.
+_PROBE_ONE, _PROBE_TWO, _PROBE_WORDS = "AGENTGATESCALLPROBE", "AGENTGATESSECONDPROBE", "AGENTGATESWORDSPROBE"
 _CALL_PROBE_TOOLS = [{"type": "function", "function": {"name": "agentgates_probe", "description": "A probe.",
                                                        "parameters": {"type": "object", "properties": {"word": {"type": "string"}}}}}]
-_CALL_PROBE = [{"role": "user", "content": "probe"},
-               {"role": "assistant", "content": None, "tool_calls": [{"id": "call00001", "type": "function",
-                                                                      "function": {"name": "agentgates_probe", "arguments": {"word": _CALL_PROBE_WORD}}}]}]
+
+
+def _probe_call(word: str, n: int) -> dict:
+    return {"id": f"call0000{n}", "type": "function", "function": {"name": "agentgates_probe", "arguments": {"word": word}}}
 
 
 @functools.lru_cache(maxsize=16)
-def _writes_calls(render) -> bool:
-    """Whether a template is known to write an assistant's calls: it writes
-    the probe call's own word into the chat. False when it writes none, and
-    when it refuses the probe (not known)."""
-    try:
-        return _CALL_PROBE_WORD in render(_CALL_PROBE, _CALL_PROBE_TOOLS, False)
-    except Exception:  # noqa: BLE001 - not known
+def _calls_a_template_writes(render) -> tuple[bool, bool, bool]:
+    """What a template is known to write of an assistant's calls, from three
+    turns written once: (a turn of one call with no words, both calls of a
+    turn of two, a call beside the turn's words). Each is true only when
+    the call's own word stands in the chat it wrote; false when it does
+    not, and when the template refuses the turn (not known)."""
+    def writes(turn: dict, *words: str) -> bool:
+        try:
+            text = render([{"role": "user", "content": "probe"}, {"role": "assistant", **turn}], _CALL_PROBE_TOOLS, False)
+        except Exception:  # noqa: BLE001 - not known
+            return False
+        return isinstance(text, str) and all(w in text for w in words)
+
+    return (writes({"content": None, "tool_calls": [_probe_call(_PROBE_ONE, 1)]}, _PROBE_ONE),
+            writes({"content": None, "tool_calls": [_probe_call(_PROBE_ONE, 1), _probe_call(_PROBE_TWO, 2)]}, _PROBE_ONE, _PROBE_TWO),
+            writes({"content": _PROBE_WORDS, "tool_calls": [_probe_call(_PROBE_ONE, 1)]}, _PROBE_ONE, _PROBE_WORDS))
+
+
+def _known_written(after: list, tools, write, render) -> bool:
+    """An answer of a shape this template is known to write whole, so it
+    need not be written again to know: one message of the assistant, in a
+    chat that offers tools, written with thinking off; one call, or several
+    with no words beside them."""
+    if write is not render or not tools or len(after) != 1 or not isinstance(after[0], dict):
         return False
-
-
-def _names_written(after: list, completion: str) -> bool:
-    """Every call's name stands in the written answer at least as often as
-    the answer calls it."""
-    need: dict[str, int] = {}
-    for m in after:
-        for c in (m.get("tool_calls") or []) if isinstance(m, dict) else []:
-            name = (c.get("function") or {}).get("name") if isinstance(c, dict) else None
-            if not isinstance(name, str) or not name:
-                return False
-            need[name] = need.get(name, 0) + 1
-    return all(completion.count(name) >= k for name, k in need.items())
+    calls = len(after[0].get("tool_calls") or [])
+    words = bool((after[0].get("content") or "").strip())
+    one, two, beside = _calls_a_template_writes(render)
+    if words:
+        return beside and calls == 1
+    return one and (calls == 1 or two)
 
 
 def _calls_unwritten(before: list, after: list, tools, write, render, n: int, completion: str) -> str | None:
@@ -359,21 +372,21 @@ def _calls_unwritten(before: list, after: list, tools, write, render, n: int, co
     first call alone): the model would learn to make fewer calls than the
     row.
 
-    The answer is written again only where that is needed to know. A
-    template that writes calls (_writes_calls) and wrote each call's name
-    as often as the answer calls it wrote them all: nothing more is
-    written, as for nearly every answer of every family that takes tools."""
+    The answer is written again only where that is needed to know: not for
+    a turn of a shape the template is known to write whole
+    (_known_written), as nearly every answer of every family that takes
+    tools is."""
     at = [(i, k) for i, m in enumerate(after) if isinstance(m, dict) for k in range(len(m.get("tool_calls") or []))]
     if not at:
         return None
-    if _writes_calls(render) and _names_written(after, completion):
+    if _known_written(after, tools, write, render):
         return None
 
     def written(which: tuple[int, int]) -> bool:
         i, k = which
         calls = list(after[i]["tool_calls"])
         call = dict(calls[k]) if isinstance(calls[k], dict) else {}
-        call["function"] = {**(call.get("function") or {}), "arguments": {_CALL_PROBE_WORD: _CALL_PROBE_WORD}}
+        call["function"] = {**(call.get("function") or {}), "arguments": {_PROBE_ONE: _PROBE_ONE}}
         calls[k] = call
         other = [{**m, "tool_calls": calls} if j == i else m for j, m in enumerate(after)]
         try:
@@ -561,7 +574,8 @@ def preference_examples(rows, render, left_out: list | None = None) -> list[dict
                 raise
             left_out.append(n)
             continue
-        out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"]})
+        out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"],
+                    **({"thinking_unwritten": True} if a.get("thinking_unwritten") or b.get("thinking_unwritten") else {})})
     return out
 
 
@@ -594,6 +608,22 @@ def outcomes_of(value) -> dict[str, float] | None:
     return out
 
 
+HALF_A_CHARACTER = 'its text holds half of a character (one of a pair of two code units, like "\\ud83d" alone): no tokenizer reads it'
+
+
+def unreadable(row) -> bool:
+    """A row whose text holds half of a pair of two code units (an emoji
+    cut in two, as a file may hold it): it is no UTF-8, and a tokenizer
+    stops on it."""
+    try:
+        json.dumps(row, ensure_ascii=False).encode("utf-8")
+    except UnicodeError:
+        return True
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return False
+
+
 def check_row(goal: str, row, answers: bool = True) -> str | None:
     """None when the row trains this goal, else what is wrong with it.
     `answers` false: a row that would make no example (a chat with no
@@ -602,6 +632,8 @@ def check_row(goal: str, row, answers: bool = True) -> str | None:
     a file's first rows, refuses it before the job."""
     if not isinstance(row, dict):
         return "a row is not a JSON object"
+    if unreadable(row):
+        return HALF_A_CHARACTER
     if goal == "imitate":
         if "messages" in row:
             if has_tools(row):
