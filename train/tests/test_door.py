@@ -376,6 +376,22 @@ class ToolRowTests(unittest.TestCase):
         # A template that writes its calls is not touched by the check.
         self.assertEqual(len(rows.chat_examples([chat, TURN], chat_template(False))), 4)
 
+        def first_call_alone(messages, tools, add_generation_prompt):
+            """In the shape gpt-oss's template has: a turn's first call, and
+            no other."""
+            return chat_template(False)([{**m, "tool_calls": m["tool_calls"][:1]} if m.get("tool_calls") else m for m in messages], tools, add_generation_prompt)
+
+        two = {"id": "c9", "type": "function", "function": {"name": "wait", "arguments": {"reason": "then"}}}
+        pair = {"messages": TURN["messages"][:2] + [{"role": "assistant", "content": None, "tool_calls": TURN["messages"][2]["tool_calls"] + [two]},
+                                                    {"role": "tool", "tool_call_id": "c1", "content": "opened"}, {"role": "tool", "tool_call_id": "c9", "content": "ok"},
+                                                    {"role": "assistant", "content": "Then I wait."}], "tools": TURN_TOOLS}
+        left = []
+        examples = rows.chat_examples([pair, chat], first_call_alone, left)
+        self.assertEqual(len(examples), 3, "the turn of two calls is left out; a turn of one call, and the words, train")
+        self.assertEqual([n for n, _ in left], [1])
+        self.assertIn("does not write every tool call of this answer", left[0][1])
+        self.assertEqual(len(rows.chat_examples([pair, chat], chat_template(False))), 4, "a template that writes both calls trains them")
+
     def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
         calls = {"n": 0}
 

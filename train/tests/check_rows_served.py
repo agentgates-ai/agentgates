@@ -268,6 +268,22 @@ def probe_texts(tok, render, ends: set[int]) -> dict:
         return {"error": f"{type(err).__name__}: {str(err)[:200]}"}
 
 
+def shape_texts(tok) -> dict:
+    """What a family's template makes of the probe call given each way the
+    door can give it one (toolcalls.SHAPES): its text after the user's turn,
+    or its refusal. Said when its shape is not the one expected."""
+    out = {}
+    for text_args, null_content in T.SHAPES:
+        key = f"argumentsAsText={text_args},noContentBesideCalls={null_content}"
+        try:
+            text = tok.apply_chat_template(T.template_messages(T.PROBE, text_args, null_content), tools=T.PROBE_TOOLS, add_generation_prompt=False,
+                                           tokenize=False, enable_thinking=False)
+            out[key] = text.split("Decide with your tools.")[-1][:300]
+        except Exception as err:  # noqa: BLE001 - said as it is
+            out[key] = f"{type(err).__name__}: {str(err)[:200]}"
+    return out
+
+
 def served_answer(reader, tok, ends: set[int], ex: dict) -> dict:
     """An example's answer as the serving process reads it when the model
     writes it: its tokens up to where the model is stopped, turned into text
@@ -308,12 +324,13 @@ def loops(tok, ends: set[int], reader, trainer, path: str) -> dict:
 
 # What a family's own template does not write of those two chats, each read
 # in its template and seen in this check's print. Llama 3's templates take
-# one call a turn. DeepSeek V3's, R1's and R1's distills' write a chat's
-# second turn of calls without its opening marks, where their prompt ends
-# another way: that answer is left out and said, the chat's other answers
-# kept.
+# one call a turn, and say so. gpt-oss's writes a turn's first call alone
+# and says nothing: the turn is left out and said. DeepSeek V3's, R1's and
+# R1's distills' write a chat's second turn of calls without its opening
+# marks, where their prompt ends another way: that answer is left out and
+# said, the chat's other answers kept.
 LOOP_KNOWN = {
-    "llama3.2": {"twoCallsInATurn"}, "llama3.1": {"twoCallsInATurn"},
+    "llama3.2": {"twoCallsInATurn"}, "llama3.1": {"twoCallsInATurn"}, "gpt-oss": {"twoCallsInATurn"},
     "r1-distill": {"twoTurnsOfCalls"}, "deepseek-r1-distill-llama": {"twoTurnsOfCalls"}, "deepseek-v3": {"twoTurnsOfCalls"}, "deepseek-r1": {"twoTurnsOfCalls"},
 }
 
@@ -339,6 +356,8 @@ def loop_problems(name: str, got: dict) -> list[str]:
             problems.append(f"{words[key]}: {json.dumps(got.get(key))}")
     if "twoTurnsOfCalls" in known and not (isinstance(loop, dict) and loop["leftOut"] == 1 and loop["readBack"][:1] == [[WANT_CALL]] and len(loop["readBack"]) == 2):
         problems.append(f"a chat that calls its tool twice, on a template that does not write its second turn of calls: its first call and its last words train, the second call left out and said: {json.dumps(loop)}")
+    if name == "gpt-oss" and not (isinstance(pair, dict) and pair["leftOut"] == 1 and len(pair["readBack"]) == 1 and isinstance(pair["readBack"][0], str)):
+        problems.append(f"a turn of two calls on a template that writes the first alone: the turn is left out and said, never trained as one call: {json.dumps(pair)}")
     return problems
 
 
@@ -525,7 +544,7 @@ def shape_and_tools(name: str, render, reader, out: dict) -> None:
     shape = (render.text_args, render.null_content)
     out["callShape"] = {"argumentsAsText": shape[0], "noContentBesideCalls": shape[1]}
     if shape != CALL_SHAPE.get(name, (False, False)):
-        out["problems"].append(f"its template is given a call in the shape {shape}, not {CALL_SHAPE.get(name, (False, False))}")
+        out["problems"].append(f"its template is given a call in the shape {shape}, not {CALL_SHAPE.get(name, (False, False))}: {json.dumps(shape_texts(reader.tokenizer))}")
     out["toolsListed"] = reader.tools_listed
     if reader.tools_listed is not (name not in NO_TOOLS_LISTED):
         out["problems"].append(f"its template lists a chat's tools: {reader.tools_listed}, not {name not in NO_TOOLS_LISTED}")

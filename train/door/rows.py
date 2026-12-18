@@ -283,8 +283,9 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         after = [_reasoning_apart(m) if _writes_reasoning(render) else _reasoning_into_words(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
-    if _calls_unwritten(before, after, tools, write, n, example["completion"]):
-        raise NoCalls(f"row {n}: {NO_CALLS}")
+    unwritten = _calls_unwritten(before, after, tools, write, n, example["completion"])
+    if unwritten:
+        raise (NoCalls if unwritten == NO_CALLS else RowError)(f"row {n}: {unwritten}")
     prompt, answer = example["prompt"], example["completion"]
     if prompt.rstrip().endswith(THINK_OPEN):
         if answer.lstrip().startswith(THINK_OPEN):
@@ -300,21 +301,33 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
 
 
 NO_CALLS = "this model's chat template writes none of this answer's tool calls (it writes the answer the same without them), so the model cannot learn them from it"
+NOT_EVERY_CALL = "this model's chat template does not write every tool call of this answer (it writes the answer the same without its last call), so the model cannot learn them all from it"
 
 
-def _calls_unwritten(before: list, after: list, tools, write, n: int, completion: str) -> bool:
-    """An answer that calls tools, written by a template the same as the
-    answer without its calls: the template wrote none of them (one that
-    takes no tools, as Phi 3.5's and Gemma 3's; DeepSeek V3's and R1's
-    distills' beside an answer's words). Trained so, the model would learn
-    to answer with nothing where the row calls a tool."""
-    if not any(isinstance(m, dict) and m.get("tool_calls") for m in after):
-        return False
-    bare = [{k: v for k, v in m.items() if k != "tool_calls"} for m in after]
-    try:
-        return _written(before, bare, tools, write, n)["completion"] == completion
-    except Exception:  # noqa: BLE001 - it refuses the answer without its calls: it wrote them
-        return False
+def _calls_unwritten(before: list, after: list, tools, write, n: int, completion: str) -> str | None:
+    """What a template leaves out of an answer's tool calls, in words, or
+    None when it writes them. NO_CALLS: it writes the answer the same
+    without its calls (a template that takes no tools, as Phi 3.5's and
+    Gemma 3's; DeepSeek V3's and R1's distills'): trained so, the model
+    would learn to answer with nothing where the row calls a tool.
+    NOT_EVERY_CALL: it writes a turn of several calls the same without the
+    last (gpt-oss's writes a turn's first call alone): the model would
+    learn to make fewer calls than the row."""
+    counts = [len(m.get("tool_calls") or []) if isinstance(m, dict) else 0 for m in after]
+    if not any(counts):
+        return None
+
+    def same(cut: list) -> bool:
+        try:
+            return _written(before, cut, tools, write, n)["completion"] == completion
+        except Exception:  # noqa: BLE001 - it refuses the answer cut so: it wrote what was cut
+            return False
+
+    if same([{k: v for k, v in m.items() if k != "tool_calls"} for m in after]):
+        return NO_CALLS
+    if any(c > 1 for c in counts) and same([{**m, "tool_calls": m["tool_calls"][:-1]} if c > 1 else m for m, c in zip(after, counts)]):
+        return NOT_EVERY_CALL
+    return None
 
 
 def answer_of(before: list, after: list, tools, render) -> dict:
