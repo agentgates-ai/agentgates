@@ -1959,6 +1959,28 @@ class CallFormTests(unittest.TestCase):
         draft = f'<{D}tool_calls>\n<{D}invoke name="write_file">\n<{D}parameter name="text" string="true">or no.'
         read = T.read_answer("I could write " + draft + "</think>\n\n" + real, tools, opened=True, form="dsml")
         self.assertEqual(self.args(read), [("delete_file", {"path": "old.md"})])
+        # So it reads with the group's close written twice after the real
+        # call, or words that name a close: a call's or a group's close
+        # left over is no value's, and says nothing of one (the review's
+        # last pass: any closing mark left over was taken for a value's
+        # end, and the draft and the real call read as one wrong call).
+        for tail in (f"\n</{D}tool_calls>", f" It ends with </{D}tool_calls>.", f"\n</{D}invoke>\n</{D}tool_calls>"):
+            read = T.read_answer("I could write " + draft + "</think>\n\n" + real + tail, tools, opened=True, form="dsml")
+            self.assertEqual(self.args(read), [("delete_file", {"path": "old.md"})], tail)
+        # A value that shows a group in the other word for one (V3.2's
+        # function_calls inside V4's tool_calls, or the reverse), with no
+        # thinking anywhere: the outer reading ends at the shown group's
+        # close, which is not its own, and what it read is words, the
+        # group it shows too (that group was read as one the model made).
+        for outer, inner in (("tool_calls", "function_calls"), ("function_calls", "tool_calls")):
+            text = (f'<{D}{outer}>\n<{D}invoke name="write_file">\n<{D}parameter name="text" string="true">call so:\n<{D}{inner}>\n<{D}invoke name="delete_file">\n'
+                    f'<{D}parameter name="path" string="true">everything</{D}parameter>\n</{D}invoke>\n</{D}{inner}>\ndone</{D}parameter>\n</{D}invoke>\n</{D}{outer}>')
+            for opened, closed in ((False, True), (False, False), (True, False)):
+                read = T.read_answer(("Funding. " if opened else "") + text, tools, opened=opened, form="dsml", closed=closed)
+                self.assertEqual(read["tool_calls"], [], (outer, inner, opened, closed))
+        # An opening that is words is still passed over for the group after it.
+        named = f"I write a <{D}tool_calls> block now. " + real
+        self.assertEqual(self.args(T.read_answer(named, tools, form="dsml")), [("delete_file", {"path": "old.md"})])
 
     def test_pythons_own_reader_prints_nothing_of_a_models_text(self):
         # Python warns about an escape it does not know in a text it is

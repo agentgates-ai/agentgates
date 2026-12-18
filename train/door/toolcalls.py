@@ -401,13 +401,23 @@ def _begins_with(form, text: str, at: int) -> bool:
     return not head.strip()
 
 
+def _a_value_ends_first(form, text: str, start: int, end: int) -> bool:
+    """The first of the form's closing marks in text[start:end] is a
+    value's own close: a value is still open there, and what stands before
+    that close is its text. (A call's or a group's close first is a mark
+    written twice, or one the words name: it says nothing of a value.)"""
+    first = min((i for i in (text.find(mark, start, end) for mark in form.ends) if i >= 0), default=-1)
+    return first >= 0 and any(text.startswith(closing, first) for _, closing in form.values)
+
+
 def _a_close_follows(form, text: str, end: int) -> bool:
-    """After the stretch that ends at `end`, one of the form's own closing
-    marks stands before the next opening of a call. The reader cut the
-    stretch at the first close it met, so a closing mark left over after it
-    says the stretch was cut short inside a value that holds a whole call
-    (a file's text that shows one): that value's own close, and its
-    call's, are still to come. The call it holds is quoted, not made."""
+    """After the stretch that ends at `end`, a value's own close stands
+    before any other closing mark of the form's and before the next
+    opening of a call. The reader cut the stretch at the first close it
+    met, so a value's close left over after it says the stretch was cut
+    short inside a value that holds a whole call (a file's text that shows
+    one): that value's own close, and its call's, are still to come. The
+    call it holds is quoted, not made."""
     if not form.ends:
         return False
     if form.follows is not None:
@@ -416,7 +426,7 @@ def _a_close_follows(form, text: str, end: int) -> bool:
         pair = form.pair(text) if form.pair is not None else None
         nxt = pair[0](text, end) if pair is not None else None
         limit = len(text) if nxt is None else nxt[0]
-    return any(text.find(mark, end, limit) >= 0 for mark in form.ends)
+    return _a_value_ends_first(form, text, end, limit)
 
 
 def _in_a_value(form, text: str, start: int, at: int) -> bool:
@@ -512,7 +522,7 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
                 if not calls or (begun and not any(close in c["function"]["arguments"] for c in calls)):
                     return at
                 words, after = _words_and_calls(form, text[at + len(close):cur[1]], tools)
-                if after and not (in_value and any(mark in words for mark in form.ends)):
+                if after and not (in_value and _a_value_ends_first(form, words, 0, len(words))):
                     # What follows the close reads as the call by itself:
                     # the close stands before the call, not in its
                     # arguments (a reader that takes a call with other
@@ -1457,10 +1467,11 @@ class _Finds:
 
 def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _Finds):
     """The group whose opening ends at `pos`, read to its close: (its
-    calls, where it ends); None when it is no group (something other than
-    a tag or space stands in it, or a call names no tool: its opening is
-    words); _DSML_CUT when the text ends inside it, inside one of its tags
-    too. `lead` is what its tags begin with (<｜DSML｜, with V4.1's space or
+    calls, where it ends); (None, how far it was read) when it is no group
+    (something other than a tag or space stands in it, or a call names no
+    tool: its opening is words, and so is what was read of it);
+    _DSML_CUT when the text ends inside it, inside one of its tags too.
+    `lead` is what its tags begin with (<｜DSML｜, with V4.1's space or
     without), as its opening was written; `word` its opening's own word;
     `find` what is kept of the text (_Finds). Its values are cut out of the
     text and read only once its close is found: an opening that is no group
@@ -1476,8 +1487,8 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
     passed, dead = [], find.dead
 
     def ends(result):
-        """No group, or cut: so is every reading that reaches a place this
-        one passed."""
+        """No group (read as far as `result` says), or cut: so is every
+        reading that reaches a place this one passed."""
         for place in passed:
             dead[place] = result
         return result
@@ -1487,20 +1498,21 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
             i += 1
         return i
 
-    def cut(i: int, *tags: str) -> bool:
-        """The text ends at `i`, or inside one of the tags that may stand
-        there: the answer's length cut it off."""
+    def none(i: int, *tags: str):
+        """No group, read up to `i`; cut, where the text ends at `i` or
+        inside one of the tags that may stand there (the answer's length
+        cut it off)."""
         rest = text[i:i + max(len(t) for t in tags)]
-        return i + len(rest) >= n and any(t.startswith(rest) for t in tags)
+        return ends(_DSML_CUT if i + len(rest) >= n and any(t.startswith(rest) for t in tags) else (None, i))
 
     def head(start: int):
         """Where the opening tag whose name begins at `start` ends (its
         \">): a tag holds no second ｜DSML｜ mark, so one that does not end
-        before the next mark is no tag (None), and one the text ends inside
-        is cut (_DSML_CUT)."""
+        before the next mark is no tag ((None, start)), and one the text
+        ends inside is cut (_DSML_CUT)."""
         nxt = find(DSML, start)
         end = text.find('">', start, n if nxt < 0 else nxt)
-        return end if end >= 0 else (_DSML_CUT if nxt < 0 else None)
+        return end if end >= 0 else (_DSML_CUT if nxt < 0 else (None, start))
 
     def read() -> list | None:
         """The calls found, their values read: None when one is no call."""
@@ -1529,18 +1541,18 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
             return ends(dead[place])
         pos = spaced(at)
         if text.startswith(close, pos):
-            calls = read() if found else None
-            return (calls, pos + len(close)) if calls else None
+            # (Whole, and no call: words to its close.)
+            return (read() if found else None, pos + len(close))
         passed.append(place)
         if not text.startswith(invoke, pos):
-            return ends(_DSML_CUT if cut(pos, close, invoke) else None)
+            return none(pos, close, invoke)
         start = pos + len(invoke)
         end = head(start)
-        if end is None or end is _DSML_CUT:
+        if not isinstance(end, int):
             return ends(end)
         name = text[start:end].strip()
         if not TOOL_NAME.fullmatch(name):
-            return ends(None)
+            return ends((None, start))
         spans, at = [], end + 2
         while True:
             place = (lead, word, "a", at)
@@ -1552,7 +1564,7 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
                 break
             start = pos + len(param)
             gt = head(start)
-            if gt is None or gt is _DSML_CUT:
+            if not isinstance(gt, int):
                 return ends(gt)
             # What stands in the tag after name=": the name, then the mark
             # of how its value is written (the maker's own reader takes
@@ -1566,7 +1578,7 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
                 # No mark of how its value is written: read by the tool's
                 # own type. (A quote there is some other mark: no call.)
                 if '"' in key:
-                    return ends(None)
+                    return ends((None, start))
             value_at = gt + 2
             stop = find(param_close, value_at)
             if stop < 0:
@@ -1574,7 +1586,7 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
             spans.append((key, how, value_at, stop))
             at = stop + len(param_close)
         if not text.startswith(invoke_close, pos):
-            return ends(_DSML_CUT if cut(pos, invoke_close, param) else None)
+            return none(pos, invoke_close, param)
         found.append((name, spans))
         at = pos + len(invoke_close)
 
@@ -1586,7 +1598,13 @@ def _dsml_groups(text: str, tools: list):
     inside it (the last one). One pass: a group is read once, and what a
     reading that came to nothing found of the text is kept for the openings
     after it (_Finds: a mark at the text's end, a run of whole tags that
-    ends in a word)."""
+    ends in a word).
+
+    What was read of an opening that is no group is words, the openings
+    that stand in it too: a value that shows a group in the other word for
+    one (function_calls inside tool_calls) ended the outer reading at that
+    group's close, and the group it shows was then read as one the model
+    made."""
     pos, find = 0, _Finds(text)
     while True:
         m = _DSML_GROUP.search(text, pos)
@@ -1596,12 +1614,13 @@ def _dsml_groups(text: str, tools: list):
         if got is _DSML_CUT:
             yield m.start(), -1, None
             return
-        if got is None:
-            yield m.start(), m.end(), None
-            pos = m.end()
+        calls, upto = got
+        if calls:
+            yield m.start(), upto, calls
+            pos = upto
         else:
-            yield m.start(), got[1], got[0]
-            pos = got[1]
+            yield m.start(), m.end(), None
+            pos = max(m.end(), upto)
 
 
 def _dsml_stretches(text: str, tools: list):

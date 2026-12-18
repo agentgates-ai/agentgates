@@ -835,6 +835,15 @@ class ServedRowTests(unittest.TestCase):
         for render in (whole, marks):
             self.assertEqual(later_prompt("<think>The funding is high. I wait.", render), "<|user|>a<|assistant|><|end|><|user|>c<|assistant|>")
         self.assertEqual(handed("<think>The funding is high. I wait.")["reasoning_content"], "The funding is high. I wait.")
+        # On a prompt that itself opens the thinking (DeepSeek R1's, its
+        # distills', QwQ's) the row's opening is the prompt's: such an
+        # answer was learned after an empty thinking, and the door gives
+        # its words back (the review's last pass: it was given back with
+        # no words at all).
+        def opening(messages, tools, add_generation_prompt, thinking=False):
+            return whole(messages, tools, add_generation_prompt, thinking) + ("<think>\n" if add_generation_prompt else "")
+
+        self.assertEqual(later_prompt("<think>The funding is high. I wait.", opening), "<|user|>a<|assistant|>The funding is high. I wait.<|end|><|user|>c<|assistant|><think>\n")
         # A model read by its channels alone (gpt-oss's) is given back
         # such words as they are.
         def channels(messages, tools, add_generation_prompt, thinking=False):

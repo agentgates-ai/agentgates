@@ -252,6 +252,16 @@ def _writes_reasoning(render, calls: bool = False) -> bool:
     return _REASONING_PROBE in text
 
 
+@functools.lru_cache(maxsize=32)
+def _opens_thinking(render) -> bool:
+    """A template whose prompt opens the thinking whether a chat asks to
+    think or not (DeepSeek R1's, its distills', QwQ's)."""
+    try:
+        return render([{"role": "user", "content": "x"}], None, True).rstrip().endswith(THINK_OPEN)
+    except Exception:  # noqa: BLE001 - no writer, or one that refuses: none opened
+        return False
+
+
 def _without_empty_thinking(m: dict) -> dict:
     """An answer whose words open with an empty thinking, without it: the
     same answer as one that has none."""
@@ -301,7 +311,8 @@ def as_given_back(m, render=None):
     Cut as the door's reader cuts an answer (toolcalls._split): the
     thinking between the opening and its first close, the words all that
     follows that close; an empty thinking is none; an opening with no
-    close is a thinking to the answer's end, and no words. How the model's
+    close is a thinking to the answer's end, and no words (the answer's
+    words, on a prompt that itself opens the thinking). How the model's
     answers are read is on its writer (`render.reads_think_tags`, set by
     toolcalls.reader_for: True; "start" for marks of its own, Mistral's
     and Gemma 4's; False for gpt-oss's channels). Where it is not True, an
@@ -323,8 +334,13 @@ def as_given_back(m, render=None):
             head, rest = content.split(THINK_CLOSE, 1)
             words, thinking = rest.strip(), head.split(THINK_OPEN, 1)[-1].strip()
     elif not given and leads and reads in (True, "start"):
-        # (An opening never closed: its thinking, to the end.)
-        words, thinking = "", content.lstrip()[len(THINK_OPEN):].strip()
+        # An opening never closed: its thinking, to the end. Not on a
+        # prompt that itself opens the thinking (DeepSeek R1's, its
+        # distills', QwQ's): there the row's opening is the prompt's, the
+        # answer was learned after an empty thinking, and the door gives
+        # its words back.
+        rest = content.lstrip()[len(THINK_OPEN):].strip()
+        words, thinking = (rest, "") if _opens_thinking(render) else ("", rest)
     if thinking is None:
         return m if words == content else {**m, "content": words}
     # (An empty "reasoning_content" beside a thinking in the words is none:
