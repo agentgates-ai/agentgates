@@ -1378,13 +1378,18 @@ _DSML_CUT = object()
 
 
 class _Finds:
-    """str.find for marks a reader looks for again and again from places
-    further on in one text: the place found last answers every search that
-    starts at or before it, so a mark that stands only at the text's end is
-    looked for once, however many openings ask for it."""
+    """What a reader keeps of one text while it reads it from many
+    openings, so each part of the text is read once however many openings
+    reach it. `find`: str.find for a mark looked for again and again from
+    places further on (the place found last answers every search that
+    starts at or before it, so a mark that stands only at the text's end
+    is looked for once). `dead`: the places from which a group was read on
+    and turned out to be none (or cut), with what it turned out to be: a
+    later opening whose reading reaches one of them ends the same way,
+    without reading the run of whole tags after it again."""
 
     def __init__(self, text: str):
-        self.text, self.last = text, {}
+        self.text, self.last, self.dead = text, {}, {}
 
     def __call__(self, mark: str, pos: int) -> int:
         got = self.last.get(mark)
@@ -1402,13 +1407,25 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
     words); _DSML_CUT when the text ends inside it, inside one of its tags
     too. `lead` is what its tags begin with (<｜DSML｜, with V4.1's space or
     without), as its opening was written; `word` its opening's own word;
-    `find` the text's searches (_Finds). Its values are cut out of the text
-    and read only once its close is found: an opening that is no group
+    `find` what is kept of the text (_Finds). Its values are cut out of the
+    text and read only once its close is found: an opening that is no group
     costs no copy of what follows it."""
     invoke, invoke_close = lead + 'invoke name="', "</" + lead[1:] + "invoke>"
     param, param_close = lead + 'parameter name="', "</" + lead[1:] + "parameter>"
     close = "</" + lead[1:] + word + ">"
     found, n = [], len(text)
+    # Where this reading stood between two tags: before a call or the
+    # group's close ("g"), before an argument or the call's close ("a").
+    # What follows from such a place does not depend on what was read
+    # before it, but for the group's close itself.
+    passed, dead = [], find.dead
+
+    def ends(result):
+        """No group, or cut: so is every reading that reaches a place this
+        one passed."""
+        for place in passed:
+            dead[place] = result
+        return result
 
     def spaced(i: int) -> int:
         while i < n and text[i].isspace():
@@ -1450,26 +1467,38 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
             calls.append(call)
         return calls
 
-    pos = spaced(pos)
+    at = pos
     while True:
+        place = (lead, word, "g", at)
+        if place in dead:
+            return ends(dead[place])
+        pos = spaced(at)
         if text.startswith(close, pos):
             calls = read() if found else None
             return (calls, pos + len(close)) if calls else None
+        passed.append(place)
         if not text.startswith(invoke, pos):
-            return _DSML_CUT if cut(pos, close, invoke) else None
+            return ends(_DSML_CUT if cut(pos, close, invoke) else None)
         start = pos + len(invoke)
         end = head(start)
         if end is None or end is _DSML_CUT:
-            return end
+            return ends(end)
         name = text[start:end].strip()
         if not TOOL_NAME.fullmatch(name):
-            return None
-        spans, pos = [], spaced(end + 2)
-        while text.startswith(param, pos):
+            return ends(None)
+        spans, at = [], end + 2
+        while True:
+            place = (lead, word, "a", at)
+            if place in dead:
+                return ends(dead[place])
+            passed.append(place)
+            pos = spaced(at)
+            if not text.startswith(param, pos):
+                break
             start = pos + len(param)
             gt = head(start)
             if gt is None or gt is _DSML_CUT:
-                return gt
+                return ends(gt)
             # What stands in the tag after name=": the name, then the mark
             # of how its value is written (the maker's own reader takes
             # the name up to that mark), or the name alone.
@@ -1482,26 +1511,27 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
                 # No mark of how its value is written: read by the tool's
                 # own type. (A quote there is some other mark: no call.)
                 if '"' in key:
-                    return None
+                    return ends(None)
             value_at = gt + 2
             stop = find(param_close, value_at)
             if stop < 0:
-                return _DSML_CUT
+                return ends(_DSML_CUT)
             spans.append((key, how, value_at, stop))
-            pos = spaced(stop + len(param_close))
+            at = stop + len(param_close)
         if not text.startswith(invoke_close, pos):
-            return _DSML_CUT if cut(pos, invoke_close, param) else None
+            return ends(_DSML_CUT if cut(pos, invoke_close, param) else None)
         found.append((name, spans))
-        pos = spaced(pos + len(invoke_close))
+        at = pos + len(invoke_close)
 
 
 def _dsml_groups(text: str, tools: list):
     """Each opening of a group in a text, left to right: (where it starts,
     where the group ends, its calls), with its calls None and its end the
     opening's own where it is no group, and its end -1 where the text ends
-    inside it (the last one). One pass: a group is read once, an opening
-    that is no group costs what was read of it, and a mark looked for from
-    many openings is found once (_Finds)."""
+    inside it (the last one). One pass: a group is read once, and what a
+    reading that came to nothing found of the text is kept for the openings
+    after it (_Finds: a mark at the text's end, a run of whole tags that
+    ends in a word)."""
     pos, find = 0, _Finds(text)
     while True:
         m = _DSML_GROUP.search(text, pos)

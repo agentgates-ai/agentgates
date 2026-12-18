@@ -1976,6 +1976,17 @@ class CallFormTests(unittest.TestCase):
                             (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="false">') * m + f"</{D}parameter>\n</{D}invoke> word",
                             (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">') * m + f"</{D}parameter>\n</{D}invoke>\n</{D}tool_calls> word",
                             (f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="x') * m + '" string="true">v']
+        # Many openings that each read on over the same long run of whole
+        # tags before they turn out to be no group (the review's third
+        # pass: each opening read the run again): whole calls, whole
+        # arguments, or space, then a word.
+        begun = f'<{D}tool_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">'
+        whole_call = f'<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">v</{D}parameter>\n</{D}invoke>\n'
+        k = m // 2
+        hostile["dsml"] += [begun * k + f"v</{D}parameter>\n</{D}invoke>\n" + whole_call * k + "word",
+                            begun * k + f"v</{D}parameter>\n" + f'<{D}parameter name="reason" string="true">v</{D}parameter>\n' * k + "word",
+                            begun * k + f"v</{D}parameter>\n" + " " * (k * 40) + "word",
+                            (begun + "</think>") * k + f"v</{D}parameter>\n</{D}invoke>\n" + whole_call * k + "word"]
         for form, texts in hostile.items():
             for text in texts:
                 for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):
