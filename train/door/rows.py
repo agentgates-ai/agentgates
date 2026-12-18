@@ -283,7 +283,7 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         after = [_reasoning_apart(m) if _writes_reasoning(render) else _reasoning_into_words(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
-    unwritten = _calls_unwritten(before, after, tools, write, n, example["completion"])
+    unwritten = _calls_unwritten(before, after, tools, write, render, n, example["completion"])
     if unwritten:
         raise (NoCalls if unwritten == NO_CALLS else RowError)(f"row {n}: {unwritten}")
     prompt, answer = example["prompt"], example["completion"]
@@ -297,38 +297,93 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
                 answer = (inner + "\n" if inner else "\n") + THINK_CLOSE + "\n\n" + answer.lstrip("\n")
             else:
                 answer = inner + THINK_CLOSE + answer
-    return {"prompt": prompt, "completion": answer}
+    out = {"prompt": prompt, "completion": answer}
+    if thinking:
+        # A template that cuts an answer's thinking out and whose prompt
+        # opens none (DeepSeek R1 0528's, V3.1's, V3.2 Exp's): the example
+        # holds the answer without it. Marked, so the trainer says so.
+        line = next((l.strip() for t in (_thinking_of(m) for m in after) if t for l in t.splitlines() if l.strip()), "")
+        if line and line not in answer:
+            out["thinking_unwritten"] = True
+    return out
 
 
-NO_CALLS = "this model's chat template writes none of this answer's tool calls (it writes the answer the same without them), so the model cannot learn them from it"
-NOT_EVERY_CALL = "this model's chat template does not write every tool call of this answer (it writes the answer the same without its last call), so the model cannot learn them all from it"
+NO_CALLS = "this model's chat template writes none of this answer's tool calls (it writes the answer the same whatever they say), so the model cannot learn them from it"
+NOT_EVERY_CALL = "this model's chat template does not write every tool call of this answer (it writes the answer the same whatever one of them says), so the model cannot learn them all from it"
 
 
-def _calls_unwritten(before: list, after: list, tools, write, n: int, completion: str) -> str | None:
+# A call no row holds: what a template makes of it says whether it writes
+# calls at all.
+_CALL_PROBE_WORD = "AGENTGATESCALLPROBE"
+_CALL_PROBE_TOOLS = [{"type": "function", "function": {"name": "agentgates_probe", "description": "A probe.",
+                                                       "parameters": {"type": "object", "properties": {"word": {"type": "string"}}}}}]
+_CALL_PROBE = [{"role": "user", "content": "probe"},
+               {"role": "assistant", "content": None, "tool_calls": [{"id": "call00001", "type": "function",
+                                                                      "function": {"name": "agentgates_probe", "arguments": {"word": _CALL_PROBE_WORD}}}]}]
+
+
+@functools.lru_cache(maxsize=16)
+def _writes_calls(render) -> bool:
+    """Whether a template is known to write an assistant's calls: it writes
+    the probe call's own word into the chat. False when it writes none, and
+    when it refuses the probe (not known)."""
+    try:
+        return _CALL_PROBE_WORD in render(_CALL_PROBE, _CALL_PROBE_TOOLS, False)
+    except Exception:  # noqa: BLE001 - not known
+        return False
+
+
+def _names_written(after: list, completion: str) -> bool:
+    """Every call's name stands in the written answer at least as often as
+    the answer calls it."""
+    need: dict[str, int] = {}
+    for m in after:
+        for c in (m.get("tool_calls") or []) if isinstance(m, dict) else []:
+            name = (c.get("function") or {}).get("name") if isinstance(c, dict) else None
+            if not isinstance(name, str) or not name:
+                return False
+            need[name] = need.get(name, 0) + 1
+    return all(completion.count(name) >= k for name, k in need.items())
+
+
+def _calls_unwritten(before: list, after: list, tools, write, render, n: int, completion: str) -> str | None:
     """What a template leaves out of an answer's tool calls, in words, or
-    None when it writes them. NO_CALLS: it writes the answer the same
-    without its calls (a template that takes no tools, as Phi 3.5's and
-    Gemma 3's; DeepSeek V3's and R1's distills', which write calls only
-    beside a content that is null, a field transformers drops): trained so,
-    the model would learn to answer with nothing where the row calls a tool.
-    NOT_EVERY_CALL: it writes a turn of several calls the same without the
-    last (gpt-oss's writes a turn's first call alone): the model would
-    learn to make fewer calls than the row."""
-    counts = [len(m.get("tool_calls") or []) if isinstance(m, dict) else 0 for m in after]
-    if not any(counts):
+    None when it writes them. A call is written when the answer reads
+    another way once the call's arguments are others. NO_CALLS: the answer
+    reads the same whatever its calls say (a template that takes no tools,
+    as Phi 3.5's and Gemma 3's; DeepSeek V3's and R1's distills', which
+    write calls only beside a content that is null, a field transformers
+    drops): trained so, the model would learn to answer with nothing, or
+    with its words alone, where the row calls a tool. NOT_EVERY_CALL: the
+    first call is written and the last is not (gpt-oss's writes a turn's
+    first call alone): the model would learn to make fewer calls than the
+    row.
+
+    The answer is written again only where that is needed to know. A
+    template that writes calls (_writes_calls) and wrote each call's name
+    as often as the answer calls it wrote them all: nothing more is
+    written, as for nearly every answer of every family that takes tools."""
+    at = [(i, k) for i, m in enumerate(after) if isinstance(m, dict) for k in range(len(m.get("tool_calls") or []))]
+    if not at:
+        return None
+    if _writes_calls(render) and _names_written(after, completion):
         return None
 
-    def same(cut: list) -> bool:
+    def written(which: tuple[int, int]) -> bool:
+        i, k = which
+        calls = list(after[i]["tool_calls"])
+        call = dict(calls[k]) if isinstance(calls[k], dict) else {}
+        call["function"] = {**(call.get("function") or {}), "arguments": {_CALL_PROBE_WORD: _CALL_PROBE_WORD}}
+        calls[k] = call
+        other = [{**m, "tool_calls": calls} if j == i else m for j, m in enumerate(after)]
         try:
-            return _written(before, cut, tools, write, n)["completion"] == completion
-        except Exception:  # noqa: BLE001 - it refuses the answer cut so: it wrote what was cut
-            return False
+            return _written(before, other, tools, write, n)["completion"] != completion
+        except Exception:  # noqa: BLE001 - it refuses the call changed so: it reads it
+            return True
 
-    if same([{k: v for k, v in m.items() if k != "tool_calls"} for m in after]):
-        return NO_CALLS
-    if any(c > 1 for c in counts) and same([{**m, "tool_calls": m["tool_calls"][:-1]} if c > 1 else m for m, c in zip(after, counts)]):
-        return NOT_EVERY_CALL
-    return None
+    if written(at[0]):
+        return None if len(at) == 1 or written(at[-1]) else NOT_EVERY_CALL
+    return NO_CALLS if len(at) == 1 or not written(at[-1]) else NOT_EVERY_CALL
 
 
 def answer_of(before: list, after: list, tools, render) -> dict:

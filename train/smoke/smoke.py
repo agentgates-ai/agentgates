@@ -251,7 +251,9 @@ from transformers import AutoTokenizer
 from door import toolcalls as T
 folder, chat = sys.argv[1], json.load(open(sys.argv[2]))
 tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=False)
-text = tok.apply_chat_template(T.template_messages(chat["messages"]), tools=chat["tools"], add_generation_prompt=True, tokenize=False, enable_thinking=False)
+# The door's one writer, as server/engine.py writes a chat (how this
+# template is given a call's arguments is found here, in this Python).
+text = T.template_render(tok)(chat["messages"], chat["tools"], True, False)
 print(json.dumps(tok(text, add_special_tokens=False)["input_ids"]))
 '''
 

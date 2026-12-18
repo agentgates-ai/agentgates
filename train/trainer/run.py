@@ -256,11 +256,24 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     # one, whether it comes from a "messages" row)
     examples: list[tuple[list[int], int, bool, bool]] = []
     plain = 0
+    unthought = 0
+    # Rows whose text the tokenizer does not take (half of a pair of two
+    # code units, as "\ud83d" alone in a row's JSON): left out and said,
+    # where one stopped the whole paid job.
+    untaken: list[str] = []
+
+    def tokens(make, *args):
+        try:
+            return make(tok, *args)
+        except Exception as err:  # noqa: BLE001 - one row's text
+            untaken.append(f"{type(err).__name__}: {str(err)[:120]}")
+            return None
+
     if chats and render is None:
         # Never served a chat: rows of text keep training as plain text.
         if any("messages" in r or not isinstance(r.get("prompt"), str) or not isinstance(r.get("completion"), str) for r in chats):
             raise SystemExit(NO_TEMPLATE)
-        examples += [(*plain_example(tok, r["prompt"], r["completion"]), False) for r in chats]
+        examples += [(*made, False) for made in (tokens(plain_example, r["prompt"], r["completion"]) for r in chats) if made]
         plain = len(chats)
         say(f"the base model has no chat template (the door serves it no chat): {plain} rows of a prompt and a completion train as plain text")
     elif chats:
@@ -274,7 +287,8 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         if refused and not written and not texts:
             n, words = refused[0]
             raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
-        examples += [(*served_example(tok, e["prompt"], e["completion"]), chat) for e, chat in written]
+        unthought = sum(1 for e, _ in written if e.get("thinking_unwritten"))
+        examples += [(*made, chat) for made, chat in ((tokens(served_example, e["prompt"], e["completion"]), chat) for e, chat in written) if made]
         if what == "train on" and any(R.has_tools(r) for r in chats):
             # The calls it learns, as the serving process will read them:
             # said once, and never what stops a paid job.
@@ -284,8 +298,11 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
             except Exception as err:  # noqa: BLE001 - a log line only
                 calls = None
                 say(f"chats with tools: how the served model's calls are read was not found ({type(err).__name__})")
-    examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True, False) for r in texts]
+    as_text = [(made, 0, True, False) for made in (tokens(lambda t, text: t(end_with_eos(t, text))["input_ids"], r["text"]) for r in texts) if made]
+    examples += as_text
     if not examples:
+        if untaken:
+            raise SystemExit(f"no row's text could be turned into tokens: {len(untaken)} the tokenizer does not take (the first: {untaken[0]})")
         raise SystemExit(f"no row holds an answer to learn: {R.ANSWER_AFTER_READING}")
     kept, unlike, longest = [], 0, 0
     # Each count twice: [0] under `cut_at` and `hold` (every example of a
@@ -310,11 +327,20 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         unlike += not exact
         longest = max(longest, min(len(ids), cut_here))
         kept.append({"input_ids": ids, "labels": [-100] * start + ids[start:]})
-    answers = len(examples) - len(texts)
+    answers = len(examples) - len(as_text)
+    # Why answers were left out, each reason with how many it left out (the
+    # three that left out the most).
+    why: dict[str, int] = {}
+    for _, words in refused:
+        why[words] = why.get(words, 0) + 1
+    reasons = "; ".join(f"{n} because {words}" for words, n in sorted(why.items(), key=lambda kv: -kv[1])[:3])
     say(f"{len(rows)} rows make {len(examples)} examples to {what}"
         + (f": {answers} answers, each read after its chat written by the model's own template as it is served, the loss on the answer alone" if answers and not plain else "")
         + (f" ({thinking} rows carry their thinking, trained as the model writes it when asked to think: \"thinking\": true when it is served, or every time for a model with no thinking switch)" if thinking and not plain else "")
-        + (f"; {len(refused)} answers the template does not write were left out, their chats' other answers kept (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'}: {refused[0][1]})" if refused else "")
+        + (f"; {unthought} answers train without their thinking: this model's chat template cuts an answer's thinking out and its prompt opens none" if unthought else "")
+        + (f"; {len(refused)} answers the template does not write were left out, their chats' other answers kept: {reasons} (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'})" if refused else "")
+        + ("; the kept answers of those chats are read after a chat this template writes without the calls, as it writes it when the model is served" if any(R.NO_CALLS in words or R.NOT_EVERY_CALL in words for _, words in refused) else "")
+        + (f"; {len(untaken)} rows were left out because the tokenizer does not take their text (the first: {untaken[0]})" if untaken else "")
         + (f"; {len(texts)} rows of text trained as plain text" if texts else "")
         + (f"; {unanswered} chats with no answer after what they read were left out" if unanswered else "")
         + f"; the longest kept {longest} tokens"
@@ -332,6 +358,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
                                                          + ([f"{held[1]} {PLAIN_ROWS} longer than {plain_hold} tokens ({GPU_WORDS})"] if held[1] else [])
                                                          + ([f"{filled[1]} {PLAIN_ROWS} whose prompt alone fills {plain_cut} tokens ({cut_words})"] if filled[1] else [])))
     return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
+                  **({"thinking_unwritten": unthought} if unthought else {}), **({"untaken": len(untaken)} if untaken else {}),
                   "left_out": sum(held) + sum(filled), "cut": sum(cut), "longest_tokens": longest,
                   "written": "plain text" if plain else "the model's own chat template, as it is served",
                   **({"calls": calls.form, "tools_listed": calls.tools_listed} if calls is not None else {})}
@@ -380,12 +407,12 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
         unlike += not (exact_a and exact_b)
         out.append({"prompt_ids": a[:start], "chosen_ids": a[start:], "rejected_ids": b[start:]})
     say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served" if render else "")
-        + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the template does not write; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
+        + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write: its own refusal, or tool calls of an answer it leaves out; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
         + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
     if unlike:
         say(f"on {unlike} pairs this tokenizer joins an answer's first word to the prompt's last: their prompt ends one token unlike the served one")
     if not pairs:
-        raise SystemExit("no row can be a pair: each has the same answer twice, an answer that does not begin with the assistant's words, or a pair the template does not write")
+        raise SystemExit("no row can be a pair: each has the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write (its own refusal, or tool calls of an answer it leaves out)")
     if not out:
         raise SystemExit(f"no pair's prompt fits {limit} tokens: raise \"max_length\" in the settings")
     return out, {"pairs": len(rows), "unpaired": len(unpaired), "left_out": over, "written": "the model's own chat template, as it is served" if render else "plain text"}

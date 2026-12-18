@@ -274,6 +274,10 @@ def template_messages(messages: list[dict], text_args: bool = False) -> list[dic
                         args = json.loads(args) if args.strip() else {}
                     except (ValueError, RecursionError):
                         args = {"arguments": args}
+                if args is None:
+                    # A call that names no arguments has none (a training
+                    # row may leave them out; a served chat's are "{}").
+                    args = {}
                 if not isinstance(args, dict):
                     args = {"value": args}
                 call = {"type": "function", "function": {"name": f.get("name", ""), "arguments": _args_text(args) if text_args else args}}
@@ -345,7 +349,16 @@ def split_thinking(text: str, opened: bool, think: tuple = (THINK_OPEN, THINK_CL
     templates read it. `think` is the form's opening and close of the
     thinking, `opens` where its calls begin."""
     start, close = think
-    if close in text:
+    at = text.find(close)
+    if at >= 0 and not (opened or text.lstrip().startswith(start)):
+        # The thinking was never opened: a close that stands after a call's
+        # opening is text inside that call's arguments (a file's words, a
+        # prompt), not a thinking's end. With thinking off, the usual case,
+        # such a call came back as half thinking, half words.
+        cut = _first_call(text, opens)
+        if 0 <= cut < at:
+            at = -1
+    if at >= 0:
         head, _, rest = text.partition(close)
         head = head.split(start, 1)[-1]
         return head.strip() or None, rest.lstrip("\n")
@@ -1039,23 +1052,37 @@ _FENCE = "```"
 
 def _deepseek_calls(body: str, tools: list) -> list[dict] | None:
     """The call between <｜tool▁call▁begin｜> and <｜tool▁call▁end｜>, in
-    either of DeepSeek's two ways of writing one, or None."""
+    either of DeepSeek's two ways of writing one, or None. The name, the
+    mark, the arguments as JSON (or nothing after the mark: no arguments);
+    or the call's type, which is always function, the mark, the name, and
+    on the lines after it the arguments, inside a fenced block when the
+    model wrote one. Anything else between the marks is no call (a word
+    after the mark is not a name: "wait", the mark, "later" called a tool
+    named later)."""
     head, sep, rest = body.partition(DS_SEP)
     if not sep:
         return None
-    rest = rest.strip()
+    head, rest = head.strip(), rest.strip()
     if not rest or rest.startswith("{"):
-        name, text = head.strip(), rest
-    else:
-        # The type before the mark; the name, then its arguments on the
-        # lines after it, inside ```json and ``` when the model wrote them.
+        name, text = head, rest
+    elif head == "function":
         name, _, text = rest.partition("\n")
         name, text = name.strip(), text.strip()
         if text.startswith(_FENCE):
+            # The fence's own word (json, JSON, jsonc) ends its first line.
             text = text[len(_FENCE):]
-            text = text[4:] if text.startswith("json") else text
+            tag, line, after = text.partition("\n")
+            if line and (not tag.strip() or tag.strip().isalnum()):
+                text = after
+            elif text[:4].lower() == "json":
+                text = text[4:]
             text = text.rstrip()
             text = (text[:-len(_FENCE)] if text.endswith(_FENCE) else text).strip()
+        elif not text and not _known(name, tools):
+            # A name alone, and no tool of the chat's: not a call.
+            return None
+    else:
+        return None
     if not TOOL_NAME.fullmatch(name):
         return None
     args, ok = _json(text) if text else ({}, True)
@@ -1065,13 +1092,39 @@ def _deepseek_calls(body: str, tools: list) -> list[dict] | None:
     return [call] if call else None
 
 
+def _cut_mark(words: str, marks: tuple) -> int:
+    """How many characters at the end of `words` are the start of one of
+    `marks`, cut off before its end (three characters or more: a tokenizer
+    that holds a mark as ordinary text writes it piece by piece)."""
+    best = 0
+    for mark in marks:
+        for k in range(min(len(mark) - 1, len(words)), 2, -1):
+            if words.endswith(mark[:k]):
+                best = max(best, k)
+                break
+    return best
+
+
 def read_deepseek(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    words, calls, unfinished = _blocks(text, _find(DS_CALL_OPEN), DS_CALL_CLOSE, lambda b: _deepseek_calls(b, tools), ended)
-    if calls:
-        words = words.replace(DS_CALLS_OPEN, "").replace(DS_CALLS_CLOSE, "").strip()
-    elif not ended and words.endswith(DS_CALLS_OPEN):
-        # Cut off where the answer's length ended it, its first call not begun.
-        words, unfinished = words[:-len(DS_CALLS_OPEN)].strip(), True
+    """DeepSeek's calls by their own marks. An answer that holds none of
+    them is read in Qwen's forms, as these models' answers were read before
+    DeepSeek's had a reader: a model on one of these templates may write
+    Qwen's (R1 0528's distill is a Qwen3, whose tokenizer holds
+    <tool_call>)."""
+    if DS_CALL_OPEN not in text:
+        words, calls, unfinished = read_calls(text, tools, ended)
+        if calls or unfinished or ended:
+            return words, calls, unfinished
+    else:
+        words, calls, unfinished = _blocks(text, _find(DS_CALL_OPEN), DS_CALL_CLOSE, lambda b: _deepseek_calls(b, tools), ended)
+        if calls:
+            words = words.replace(DS_CALLS_OPEN, "").replace(DS_CALLS_CLOSE, "").strip()
+    if not ended:
+        # Cut off where the answer's length ended it, a call's opening not
+        # yet whole: the piece of the mark is no word of the answer.
+        cut = len(DS_CALLS_OPEN) if words.endswith(DS_CALLS_OPEN) else _cut_mark(words, (DS_CALLS_OPEN, DS_CALL_OPEN))
+        if cut:
+            words, unfinished = words[:-cut].strip(), True
     return words, calls, unfinished
 
 
@@ -1279,18 +1332,27 @@ FORMS = {f.name: f for f in (
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
     Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,)),
     Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="')),
-    Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP) + _THINK_MARKS, opens=(DS_CALLS_OPEN, DS_CALL_OPEN)),
+    Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
+         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN)),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,)),
     Form("llama3", read_llama3, _THINK_MARKS),
 )}
 
 
-def read_answer(text: str, tools: list, opened: bool = False, form: str = "qwen", ended: bool = True) -> dict:
+# A model whose template writes no call a form reads (reader_for found
+# none): Qwen's forms, as before, and DeepSeek's where its own marks stand
+# (DeepSeek V3's and R1's distills' templates write no call, and a model on
+# them may still write one the way DeepSeek's others do).
+NO_FORM = Form("none", read_deepseek, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN))
+
+
+def read_answer(text: str, tools: list, opened: bool = False, form: str | None = "qwen", ended: bool = True) -> dict:
     """The model's written answer as an assistant message's parts, read in
     the form its chat template writes (reader_for finds it; Qwen's by
-    default). `ended`: the model stopped by itself, not at the answer's
-    length (a call left unclosed or unread is then words, not a cut call)."""
-    f = FORMS.get(form) or FORMS["qwen"]
+    default; None: no form was found, NO_FORM). `ended`: the model stopped
+    by itself, not at the answer's length (a call left unclosed or unread is
+    then words, not a cut call)."""
+    f = NO_FORM if form is None else FORMS.get(form) or FORMS["qwen"]
     if f.answer is not None:
         return f.answer(text, tools, opened, ended)
     thinking, rest = split_thinking(text, opened, f.think, f.opens)
@@ -1410,7 +1472,7 @@ class Reader:
         self.tools_listed = tools_listed
         if tools_listed is False:
             self.words += "; " + NO_TOOLS_SHOWN
-        self._form = FORMS[form or "qwen"]
+        self._form = FORMS[form] if form else NO_FORM
 
     def text(self, ids: list[int]) -> str:
         return decode_kept(self.tokenizer, ids, self.keep, self.special)
@@ -1425,7 +1487,7 @@ class Reader:
         given back as its words, the failure's kind in "error" (the serving
         process says it in its log; the model stays served)."""
         try:
-            return read_answer(text, tools, opened, self._form.name, ended)
+            return read_answer(text, tools, opened, self.form, ended)
         except Exception as err:  # noqa: BLE001 - one answer's text, given back
             return {"content": text.strip(), "tool_calls": [], "reasoning": None, "unfinished": False, "cut_in_thinking": False,
                     "error": type(err).__name__}

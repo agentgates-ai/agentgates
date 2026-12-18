@@ -392,6 +392,60 @@ class ToolRowTests(unittest.TestCase):
         self.assertIn("does not write every tool call of this answer", left[0][1])
         self.assertEqual(len(rows.chat_examples([pair, chat], chat_template(False))), 4, "a template that writes both calls trains them")
 
+    def test_an_answer_is_written_again_only_where_that_is_needed_to_know_its_calls_were_written(self):
+        def counted(inner):
+            seen = {"n": 0}
+
+            def render(messages, tools, add_generation_prompt):
+                seen["n"] += 1
+                return inner(messages, tools, add_generation_prompt)
+
+            return render, seen
+
+        chat = {"messages": TURN["messages"][:4] + [{"role": "assistant", "content": "Then I wait."}], "tools": TURN_TOOLS}
+        plain = {"messages": [m for m in chat["messages"] if m["role"] != "tool" and not m.get("tool_calls")], "tools": TURN_TOOLS}
+        # A template that writes calls: an answer with a call costs as many
+        # writings as an answer of words (one more, once a template, to
+        # learn that it writes calls at all).
+        render, seen = counted(chat_template(False))
+        rows.chat_examples([plain], render)
+        words_alone = seen["n"]
+        render, seen = counted(chat_template(False))
+        rows.chat_examples([chat], render)
+        first = seen["n"]
+        rows.chat_examples([chat], render)
+        self.assertEqual(seen["n"] - first, 2 * words_alone, "two answers, each written as often as an answer of words")
+        self.assertEqual(first, 2 * words_alone + 1, "and the probe, once a template")
+        # A name the template writes another way: the answer is written
+        # again, found written, and trained.
+        def renamed(messages, tools, add_generation_prompt):
+            return chat_template(False)(messages, tools, add_generation_prompt).replace('"name": "open_position"', '"name": "open-position"')
+
+        render, seen = counted(renamed)
+        self.assertEqual(len(rows.chat_examples([chat], render)), 2)
+        self.assertGreater(seen["n"], first)
+        # Words that name the tool beside calls a template drops: a template
+        # that writes no calls is asked again every time, and the answer is
+        # left out.
+        def no_calls(messages, tools, add_generation_prompt):
+            out = "".join(f"<|{m['role']}|>\n{m.get('content') or ''}<|end|>\n" for m in messages if m["role"] != "tool")
+            return out + ("<|assistant|>\n" if add_generation_prompt else "")
+
+        named = {"messages": TURN["messages"][:2] + [{"role": "assistant", "content": "I call open_position now.", "tool_calls": TURN["messages"][2]["tool_calls"]}], "tools": TURN_TOOLS}
+        left: list = []
+        self.assertEqual((rows.chat_examples([named], no_calls, left), [n for n, _ in left]), ([], [1]))
+        # A template that writes neither the calls nor the words of a turn
+        # with calls (the second model's finding): the answer read as
+        # another one without its calls, so it trained as an answer of
+        # nothing. It reads the same whatever its calls say: left out.
+        def neither(messages, tools, add_generation_prompt):
+            out = "".join(f"<|{m['role']}|>\n{'' if m.get('tool_calls') else m.get('content') or ''}<|end|>\n" for m in messages if m["role"] != "tool")
+            return out + ("<|assistant|>\n" if add_generation_prompt else "")
+
+        left = []
+        self.assertEqual((rows.chat_examples([named], neither, left), [n for n, _ in left]), ([], [1]))
+        self.assertIn("writes none of this answer's tool calls", left[0][1])
+
     def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
         calls = {"n": 0}
 
