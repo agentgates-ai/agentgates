@@ -403,6 +403,11 @@ class ServeTests(ServeCase):
         time.sleep(4)  # past the stand-in's "ready"
         self.assertEqual(self.serving()["state"], "stopped")
         self.assertIsNone(self.door.serving.busy())
+        # The process is ended and let go; on a busy machine that took more
+        # than the 4 seconds above once (a run on GitHub, 2026-12-18).
+        end = time.time() + 20
+        while time.time() < end and self.door.serving.proc is not None:
+            time.sleep(0.1)
         self.assertIsNone(self.door.serving.proc)
 
     def test_a_hung_answer_ends_the_process_and_says_so_not_another_reason(self):
