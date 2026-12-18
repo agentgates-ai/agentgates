@@ -612,18 +612,18 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
     """A row that carries its thinking, on a family held to its calls
     alone, in its words and as reasoning_content, and a pair whose chosen
     answer carries it. Held for every such family: the example holds the
-    thinking (no row trains without it). Held for DeepSeek's besides, and
-    printed for the others (their rows with thinking were never read here
-    past that): its prompt is exactly the served prompt of a chat asked to
-    think; the answer, as the serving process reads it, is that thinking
-    and those words; the thinking goes in front of the answer on the
-    families THINKING_IN_FRONT names, and nowhere else, and the trainer's
-    own line says so; a pair is written the same way. With a call after
-    the thinking, for DeepSeek's that write one: the thinking and the call
-    are read back."""
+    thinking (no row trains without it); its prompt is exactly the served
+    prompt of a chat asked to think; the answer, as the serving process
+    reads it, is that thinking and those words (Ministral 3's, whose
+    template writes no thinking, came back with it in its words); the
+    thinking goes in front of the answer on the families THINKING_IN_FRONT
+    names, and nowhere else, and the trainer's own line says so; a pair
+    with thinking in one answer is written the same way, never refused
+    (Nemotron 3's was). With a call after the thinking, for DeepSeek's
+    that write one: the thinking and the call are read back."""
     user = [{"role": "user", "content": PLAIN["prompt"]}]
     want = served(tok, user, thinking=True)
-    strict = name.startswith("deepseek")
+    strict = True
     made: dict = {}
     problems = []
     said, quiet = [], trainer.say
@@ -665,10 +665,12 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
             if strict and "The funding is high." in tok.decode(pair["rejected_ids"], skip_special_tokens=False):
                 problems.append("a pair with thinking: the rejected answer holds the chosen one's thinking")
         except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+            # Nemotron 3's template writes an empty thinking before an
+            # answer that carries none, where its prompt asked to think
+            # opens one: such a pair was refused.
             made["a pair"] = f"stopped: {str(err)[:160]}"
-            if strict:
-                problems.append(f"a pair with thinking: {made['a pair']}")
-        if strict and reader.form is not None:
+            problems.append(f"a pair with thinking: {made['a pair']}")
+        if name.startswith("deepseek") and reader.form is not None:
             # Its thinking, then a call: both read back by the serving process.
             chat = {"messages": [TOOL_CHAT["messages"][1], {**TOOL_CHAT["messages"][2], "reasoning_content": "The funding is high."}] + TOOL_CHAT["messages"][3:], "tools": TOOLS}
             try:

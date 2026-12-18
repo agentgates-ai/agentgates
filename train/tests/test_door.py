@@ -721,6 +721,42 @@ class ServedRowTests(unittest.TestCase):
         [ex] = rows.chat_examples([thought], own)
         self.assertEqual((ex["completion"], ex.get("thinking_unwritten"), "thinking_in_front" in ex), ("<think>\n\n</think>\n\nanswer<|im_end|>", True, False))
 
+    def test_a_chat_that_holds_an_empty_thinking_where_the_prompt_opens_one(self):
+        # A template in Nemotron 3's shape: an answer that carries no
+        # thinking is written after an empty one, <think></think>, and a
+        # prompt asked to think opens the thinking. A pair with thinking in
+        # one answer reads both after the prompt asked to think: the answer
+        # without any was refused ("begins an answer one way in a prompt
+        # and another way in a chat"), and a job of such pairs stopped.
+        def empty(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for m in messages:
+                content = m.get("content") or ""
+                if m["role"] == "assistant":
+                    r = m.get("reasoning_content")
+                    if isinstance(r, str) and r.strip():
+                        content = "<think>\n" + r + "\n</think>\n" + content
+                    elif "<think>" not in content and "</think>" not in content:
+                        content = "<think></think>" + content
+                    out += "<|im_start|>assistant\n" + content.strip() + "<|im_end|>\n"
+                else:
+                    out += f"<|im_start|>{m['role']}\n{content}<|im_end|>\n"
+            return out + ("<|im_start|>assistant\n" + ("<think>\n" if thinking else "<think></think>") if add_generation_prompt else "")
+
+        [pair] = rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], empty)
+        self.assertEqual(pair, {"prompt": empty([{"role": "user", "content": "q"}], None, True, True), "chosen": "why\n</think>\nwait<|im_end|>",
+                                "rejected": "\n</think>\n\nbuy<|im_end|>"})
+        # Not asked to think, the prompt ends with the empty thinking and
+        # the answer follows it, as before.
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "answer"}], empty)
+        self.assertEqual((ex["prompt"].endswith("<think></think>"), ex["completion"]), (True, "answer<|im_end|>"))
+        # Any other difference between the prompt and the chat is refused.
+        def other(messages, tools, add_generation_prompt, thinking=False):
+            return empty(messages, tools, add_generation_prompt, thinking).replace("<think></think>", "<plan></plan>")
+
+        with self.assertRaises(rows.RowError):
+            rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], other)
+
     def test_a_close_in_a_calls_arguments_is_not_the_templates_close(self):
         # A prompt that opens the thinking (QwQ's, DeepSeek R1's), and a
         # call whose arguments hold the text of a close: the template

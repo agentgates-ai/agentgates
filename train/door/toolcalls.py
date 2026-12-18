@@ -443,6 +443,21 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
 
 
 def split_thinking(text: str, opened: bool, form=None, tools: list | None = None, closed: bool = False) -> tuple[str | None, str]:
+    """(its thinking, the rest), read by the form's own marks for a
+    thinking (_split). A form whose marks are others than <think> and
+    </think> (Mistral's [THINK], Gemma 4's thought channel), where it finds
+    no thinking and the answer begins with <think>: read by those. A model
+    whose chat template writes no thinking at all (Mistral 7B v0.3's,
+    Ministral 3's) learns a row's thinking between them
+    (rows._reasoning_into_words), and it came back in the answer's words."""
+    form = FORMS["qwen"] if form is None else form
+    thinking, rest = _split(text, opened, form.think, form, tools or [], closed)
+    if thinking is None and form.think != _THINK_MARKS and rest == text and text.lstrip().startswith(THINK_OPEN):
+        return _split(text, False, _THINK_MARKS, form, tools or [], False)
+    return thinking, rest
+
+
+def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: bool) -> tuple[str | None, str]:
     """(its thinking, the rest). `opened`: the chat template began the
     answer with the thinking's opening (<think>), so the model's text starts
     inside its thinking. `closed`: the template ended the prompt with the
@@ -450,12 +465,10 @@ def split_thinking(text: str, opened: bool, form=None, tools: list | None = None
     answer begins outside any thinking: a close in it, with no opening of
     the model's own before it, is words. A model may go from its thinking
     straight to a call, with no close: the call ends the thinking, as these
-    models' own templates read it. `form` is the form the model writes its
-    calls in (Qwen's by default: its thinking's marks, where its calls
+    models' own templates read it. `think` is the thinking's opening and
+    close, `form` the form the model writes its calls in (where its calls
     begin, its reader), `tools` the tools the chat offered."""
-    form = FORMS["qwen"] if form is None else form
-    start, close = form.think
-    tools = tools or []
+    start, close = think
     at = text.find(close)
     if at >= 0:
         begun = opened

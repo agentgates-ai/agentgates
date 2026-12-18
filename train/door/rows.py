@@ -193,13 +193,17 @@ def _answer_after(ctx: list, after: list, tools, render, n: int) -> tuple[str, s
     header = marked[len(base):at] if at >= 0 and marked.startswith(base) else None
     if header and tail.startswith(header) and not begun.startswith(header):
         # A prompt that opens the thinking where a chat, once the answer is
-        # written, closes it (DeepSeek V3.1's and V3.2 Exp's, asked to
-        # think: the prompt ends "<｜Assistant｜><think>" and the chat holds
-        # "<｜Assistant｜></think>" before the answer): the model answers
+        # written, holds the thinking closed before it: its close alone
+        # (DeepSeek V3.1's and V3.2 Exp's, asked to think: the prompt ends
+        # "<｜Assistant｜><think>" and the chat holds "<｜Assistant｜></think>"
+        # before the answer), or an empty thinking (Nemotron 3's, for an
+        # answer that carries none: "<think></think>"). The model answers
         # after the prompt, inside its thinking, and what the template
         # writes past its own close is the answer without its thinking.
         opened = begun.rstrip("\n")
-        if header.endswith(THINK_CLOSE) and opened.endswith(THINK_OPEN) and opened[:-len(THINK_OPEN)] == header[:-len(THINK_CLOSE)]:
+        start = opened[:-len(THINK_OPEN)] if opened.endswith(THINK_OPEN) else None
+        own = header[len(start):].strip() if start is not None and header.startswith(start) else ""
+        if own.endswith(THINK_CLOSE) and own[:-len(THINK_CLOSE)].strip() in ("", THINK_OPEN):
             return prompt, tail[len(header):], begun
     if not header or not begun.startswith(header) or not tail.startswith(header):
         raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")

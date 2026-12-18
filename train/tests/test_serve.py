@@ -1481,6 +1481,22 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual((read["reasoning"], read["content"], read["unfinished"]), (None, "", True))
         self.assertEqual(T.read_answer(cut, [WAIT], form="mistral")["content"], cut)
 
+        # A form with marks of its own for a thinking, and a model whose
+        # chat template writes no thinking at all (Mistral 7B v0.3's,
+        # Ministral 3's): a row's thinking is learned between <think> and
+        # </think>, and is read back as its thinking (it came back in the
+        # answer's words). The form's own marks read as before.
+        read = T.read_answer("<think>\nFunding is crowded.\n</think>\n\nI wait.", [WAIT], form="mistral")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
+        read = T.read_answer('<think>\nFunding is crowded.\n</think>\n\n[TOOL_CALLS]wait[ARGS]{"reason": "x"}', [WAIT], form="mistral")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("Funding is crowded.", want, ""))
+        read = T.read_answer("<think>\nFunding is crowded.\n</think>\n\nI wait.", [WAIT], form="gemma4")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
+        read = T.read_answer("[THINK]Funding is crowded.[/THINK]I wait.", [WAIT], form="mistral")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
+        said = "I wait. The mark <think> opens a thinking and </think> ends it."
+        self.assertEqual((T.read_answer(said, [WAIT], form="mistral")["reasoning"], T.read_answer(said, [WAIT], form="mistral")["content"]), (None, said))
+
         # A thinking that is open (the prompt opened it). A whole call
         # quoted in it is no call: the close ends the thinking.
         read = T.read_answer("I could call " + quoted + " but will not.</think>No call.", [WAIT], opened=True)
