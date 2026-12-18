@@ -1525,6 +1525,45 @@ class CallFormTests(unittest.TestCase):
         said = "I wait. The mark <think> opens a thinking and </think> ends it."
         self.assertEqual((T.read_answer(said, [WAIT], form="mistral")["reasoning"], T.read_answer(said, [WAIT], form="mistral")["content"]), (None, said))
 
+        # The second model's review of this change (its first pass), each
+        # as it read before the change. An open thinking that names
+        # Mistral's mark ends at its close: the mark, which begins no call,
+        # held the close, and the thinking was cut at the mark.
+        for text in ("[THINK]I could use [TOOL_CALLS] here, but no.[/THINK]I do nothing.", "<think>\nI could use [TOOL_CALLS] here, but no.\n</think>\n\nI do nothing."):
+            read = T.read_answer(text, [WAIT], form="mistral")
+            self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), ("I could use [TOOL_CALLS] here, but no.", "I do nothing.", []), text)
+        read = T.read_answer('[THINK]I could use [TOOL_CALLS] here.[/THINK][TOOL_CALLS]wait[ARGS]{"reason": "x"}', [WAIT], form="mistral")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("I could use [TOOL_CALLS] here.", want, ""))
+        # A thinking that names an opening with a tool's name, closes, and
+        # words after it that hold the closing mark: no call is made. In
+        # these readers an opening with a name and a close is a call with
+        # no arguments, and the thinking's close was taken for its text: a
+        # call the model never made.
+        named = (("qwen", "I might write <tool_call>\n<function=wait>\n later.\n</think>\n\nThe call ends with </function>\n</tool_call>.", True, False),
+                 ("qwen", "<think>\nI might write <function=wait> later.\n</think>\n\nThe call ends with </function>.", False, True),
+                 ("deepseek", "<think>\nI might write <function=wait> later.\n</think>\n\nThe call ends with </function>.", False, False),
+                 (None, "<think>\nI might write <function=wait> later.\n</think>\n\nThe call ends with </function>.", False, False),
+                 ("minimax", 'I might write <minimax:tool_call>\n<invoke name="wait"> later.\n</think>\n\nIt ends with </invoke>\n</minimax:tool_call>.', True, False),
+                 ("minicpm", 'I might write <function name="wait"> later.\n</think>\n\nThe call ends with </function>.', True, False))
+        for form, text, opened, closed in named:
+            read = T.read_answer(text, [WAIT], opened=opened, form=form, closed=closed)
+            self.assertEqual(read["tool_calls"], [], (form, text))
+            self.assertTrue(read["reasoning"].startswith("I might write") and read["reasoning"].endswith("later."), (form, read["reasoning"]))
+            self.assertTrue(read["content"].startswith(("The call ends with", "It ends with")), (form, read["content"]))
+        # The call such a thinking goes straight to, its arguments holding
+        # a close, is still read whole in these readers.
+        read = T.read_answer("Funding is crowded.<function=wait>\n<parameter=reason>\nclose with </think> here\n</parameter>\n</function>", [WAIT], opened=True)
+        self.assertEqual((read["reasoning"], self.args(read)), ("Funding is crowded.", want_close))
+        read = T.read_answer('Funding is crowded.<minimax:tool_call><invoke name="wait"><parameter name="reason">close with </think> here</parameter></invoke></minimax:tool_call>',
+                             [WAIT], opened=True, form="minimax")
+        self.assertEqual((read["reasoning"], self.args(read)), ("Funding is crowded.", want_close))
+        # An answer of JSON that is no call keeps the close its text holds
+        # (Llama 3's and Llama 4's forms: it was cut in two at the close).
+        for form, text in (("llama3", '{"note": "close with </think> here"}'), ("pythonic", '[1, "</think>", 2]'), ("llama3", ' {"a": {"b": ["</think>"]}}')):
+            for tools in ([WAIT], []):
+                read = T.read_answer(text, tools, form=form)
+                self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, text.strip(), []), (form, text))
+
         # A thinking that is open (the prompt opened it). A whole call
         # quoted in it is no call: the close ends the thinking.
         read = T.read_answer("I could call " + quoted + " but will not.</think>No call.", [WAIT], opened=True)

@@ -43,14 +43,16 @@ import asyncio, dataclasses, json, os, sys, time, types
 class Tok:
     eos_token_id = 0
 
-    def __init__(self, template="stand-in"):
-        self.chat_template = template
+    def __init__(self, template="stand-in", closes=False):
+        self.chat_template, self.closes = template, closes
 
-    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False, thinking=False):
         parts = [f"<|{m['role']}|>{m.get('content') or ''}" for m in messages]
         if tools:
             parts.insert(0, "<|tools|>" + json.dumps([t["function"]["name"] for t in tools]))
-        return "".join(parts) + "<|assistant|>" + ("<think>" if enable_thinking else "")
+        # (`closes`: a template that ends its prompt with the thinking's
+        # close when thinking is off, as Qwen3's and DeepSeek V3.1's do.)
+        return "".join(parts) + "<|assistant|>" + ("<think>" if enable_thinking else "</think>" if self.closes else "")
 
     def __call__(self, text, add_special_tokens=False):
         return {"input_ids": [ord(c) for c in text]}
@@ -74,7 +76,7 @@ def hf(mode=""):
     class AutoTokenizer:
         @staticmethod
         def from_pretrained(path, trust_remote_code=False):
-            return Tok(None if mode == "no_template" else "stand-in")
+            return Tok(None if mode == "no_template" else "stand-in", closes=mode == "closes")
 
     class AutoProcessor:
         @staticmethod
@@ -274,6 +276,35 @@ class ServedTests(unittest.TestCase):
         self.assertEqual(got["finish_reason"], "stop")
         self.assertEqual(got["usage"]["prompt_tokens"], len("<|user|>BTC is flat.<|assistant|>"))
         self.assertEqual(got["usage"]["completion_tokens"], len("answer to BTC is flat.") + 1, "the end token counts, as transformers counts it")
+
+    def test_how_the_prompt_ended_reaches_the_reader(self):
+        # The prompt opened the thinking, closed it, or neither: the
+        # engine's process reads the answer by it, as server/serve.py does.
+        s = self.served()
+        self.assertEqual(s.prompt(chat("x"))[1:3], (False, False))
+        self.assertEqual(s.prompt(chat("x", thinking=True))[1:3], (True, False))
+        # Neither: words before a close read as a thinking, as always.
+        got = self.answer(s, chat("a </think> b"))
+        self.assertEqual((got["message"]["content"], got["message"].get("reasoning_content")), ("b", "answer to a"))
+        # The prompt itself ended with the close: a close in the words is words.
+        closing = self.served("closes")
+        self.assertEqual(closing.prompt(chat("x"))[1:3], (False, True))
+        got = self.answer(closing, chat("a </think> b"))
+        self.assertEqual(got["message"], {"role": "assistant", "content": "answer to a </think> b"})
+
+    def test_a_model_that_ships_no_chat_template_is_written_by_the_doors_own(self):
+        # A model whose config names a type the door carries a template
+        # for (DeepSeek V4): served, and said; any other with none is not.
+        import tempfile
+        with self.assertRaises(E.NotServed):
+            self.served("no_template")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+            s = self.served("no_template", path=tmp, base={"id": "toy-1b", "path": tmp})
+            self.assertEqual(s.ours, "deepseek_v4")
+            self.assertIn("tool_calls", s.tokenizer.chat_template)
+            self.assertEqual(self.answer(s, chat("BTC is flat."))["message"]["content"], "answer to BTC is flat.")
+        self.assertIsNone(self.served().ours, "a model with its own template keeps its own")
 
     def test_a_tool_call_is_read_by_the_doors_own_reader(self):
         s = self.served()

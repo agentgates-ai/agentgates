@@ -366,7 +366,7 @@ def _stretches(form, text: str, tools: list):
     right and one at a time, as (where it opens, where it ends, what it
     is), cut the way the reader itself cuts them (an opening, then the
     first close after it). What it is: True, a call; HELD; None, ask the
-    reader (_reads_a_call); and for the last, an opening never closed: it
+    reader (_calls_read); and for the last, an opening never closed: it
     ends at -1 and is False."""
     if form.stretches is not None:
         yield from form.stretches(text, tools)
@@ -399,37 +399,45 @@ def _begins_with(form, text: str, at: int) -> bool:
     return not head.strip()
 
 
-def _reads_a_call(form, text: str, tools: list) -> bool:
-    """The form's own reader reads a call in this text."""
+def _calls_read(form, text: str, tools: list) -> list:
+    """The calls the form's own reader reads in this text; none when it
+    reads none, or fails on it."""
     try:
-        return bool(form.read(text, tools, True)[1])
+        return form.read(text, tools, True)[1]
     except Exception:  # noqa: BLE001 - not a call it reads
-        return False
+        return []
 
 
 def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bool) -> int:
     """Where the close that ends the thinking stands, at or after `at` (the
     first close in the text), or -1 when none does.
 
-    A close inside a call the form's reader reads is text of that call's
-    arguments (a file's words, a prompt about these marks), never a
-    thinking's end: the call is read whole. A close inside a stretch that
-    reads as no call (an opening the thinking only names, then a later
-    call's close) ends the thinking, and the call after it is read.
+    A close is text of a call's arguments (a file's words, a prompt about
+    these marks), never a thinking's end, when it stands inside a stretch
+    the form's reader reads as a call whose arguments hold that text: the
+    call is read whole. A close inside a stretch that reads as no call, or
+    as a call whose arguments hold no close (an opening the thinking only
+    names, then a closing mark in the words after it: Qwen's <function=,
+    MiniMax M2's and MiniCPM5's readers take an opening with a name and a
+    close for a call with no arguments), ends the thinking, and no call is
+    made of it.
 
     `begun`: a thinking is known to be open (the prompt opened it, or the
     model did before any call). Where none is, an answer that begins with a
     call holds no thinking, and a close in the words after that call is
-    words: the call is never lost into a thinking.
+    words: the call is never lost into a thinking. A stretch that is HELD
+    keeps its closes only where no thinking is open: an open thinking ends
+    at its first close, whatever mark it named before.
 
-    One pass, left to right: each stretch is cut once and read once."""
+    One pass, left to right: each stretch is cut once and read at most
+    twice."""
     stretches = _stretches(form, text, tools)
     cur = next(stretches, None)
     first = True
     while at >= 0:
         while cur is not None and 0 <= cur[1] <= at:
             # A stretch that ended before the close.
-            if first and not begun and _begins_with(form, text, cur[0]) and (cur[2] is True or (cur[2] is None and _reads_a_call(form, text[cur[0]:cur[1]], tools))):
+            if first and not begun and _begins_with(form, text, cur[0]) and (cur[2] is True or (cur[2] is None and _calls_read(form, text[cur[0]:cur[1]], tools))):
                 return -1
             first = False
             cur = next(stretches, None)
@@ -437,16 +445,20 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
             # No call is open where it stands, or one that never closes:
             # the close ends a thinking, as it always did.
             return at
-        kind = _reads_a_call(form, text[cur[0]:cur[1]], tools) if cur[2] is None else cur[2]
-        if kind is False:
-            return at
-        if cur[2] is None and _reads_a_call(form, text[at + len(close):cur[1]], tools):
-            # What follows the close reads as the call by itself: the close
-            # stands before the call, not in its arguments (a reader that
-            # takes a call with other text before it in its stretch, as
-            # MiniMax M2's does, or Qwen's for a bare <function=).
-            return at
-        if kind is True and first and not begun and _begins_with(form, text, cur[0]):
+        if cur[2] is HELD:
+            if begun:
+                return at
+        elif cur[2] is not True:
+            calls = _calls_read(form, text[cur[0]:cur[1]], tools)
+            if not any(close in c["function"]["arguments"] for c in calls):
+                return at
+            if _calls_read(form, text[at + len(close):cur[1]], tools):
+                # What follows the close reads as the call by itself: the
+                # close stands before the call, not in its arguments (a
+                # reader that takes a call with other text before it in
+                # its stretch, as MiniMax M2's does).
+                return at
+        if cur[2] is not HELD and first and not begun and _begins_with(form, text, cur[0]):
             return -1
         at = text.find(close, cur[1])
     return -1
@@ -492,12 +504,20 @@ def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: boo
             begun = 0 <= own < at and (first < 0 or own < first)
         if not begun and closed:
             at = -1
-        elif whole and not begun and _reads_a_call(form, text, tools):
+        elif whole and not begun and _calls_read(form, text, tools):
             # An answer that is itself a call (a form with no opening
             # mark): every close in it is the call's text, or words after.
             at = -1
         else:
-            at = _thinking_close(text, at, close, form, tools, begun)
+            if whole and not begun:
+                # An answer that begins with a whole JSON value and is no
+                # call (words a user asked for as JSON): a close inside
+                # that value is its text.
+                value = _json_at(text, 0)
+                if value is not None and at < value[1]:
+                    at = text.find(close, value[1])
+            if at >= 0:
+                at = _thinking_close(text, at, close, form, tools, begun)
     if at >= 0:
         head, rest = text[:at], text[at + len(close):]
         head = head.split(start, 1)[-1]

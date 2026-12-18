@@ -235,12 +235,18 @@ def carries_thinking(messages) -> bool:
 _REASONING_PROBE = "AGENTGATESREASONINGPROBE"
 
 
-@functools.lru_cache(maxsize=16)
-def _writes_reasoning(render) -> bool:
+@functools.lru_cache(maxsize=32)
+def _writes_reasoning(render, calls: bool = False) -> bool:
     """Whether a template writes an answer's "reasoning_content" (Qwen3's,
-    Qwen3.5's and on, GLM's); some of them read thinking from there alone."""
+    Qwen3.5's and on, GLM's); some of them read thinking from there alone.
+    Asked with an answer of words, or (`calls`) with one that calls a tool:
+    a template may write a message's reasoning only beside its calls (the
+    older Gemma 4 template), and a thinking moved into such a turn's words
+    was written after the call."""
+    answer = {"role": "assistant", "content": "" if calls else "y", "reasoning_content": _REASONING_PROBE,
+              **({"tool_calls": [_probe_call(_PROBE_ONE, 1)]} if calls else {})}
     try:
-        text = render([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y", "reasoning_content": _REASONING_PROBE}], None, False, True)
+        text = render([{"role": "user", "content": "x"}, answer], _CALL_PROBE_TOOLS if calls else None, False, True)
     except Exception:  # noqa: BLE001 - a template that takes no thinking switch writes none
         return False
     return _REASONING_PROBE in text
@@ -345,10 +351,12 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     answer comes after the thinking closes, the row's own thinking inside,
     as these models write one; the model would otherwise learn to answer
     inside its thinking. One that cuts an answer's thinking out and whose
-    prompt opens none (DeepSeek R1 0528's): the row's thinking goes back in
-    front of the answer between <think> and </think>, as the model itself
-    writes it; the example is marked ("thinking_in_front"), so the trainer
-    says so. Before, such a row trained without its thinking."""
+    prompt opens none (DeepSeek R1 0528's, a model that itself writes
+    <think>, its thinking, </think> and its answer; a turn of calls on a
+    template that writes none of that turn's words): the row's thinking
+    goes back in front of the answer between <think> and </think>; the
+    example is marked ("thinking_in_front"), so the trainer says so.
+    Before, such a row trained without its thinking."""
     after = [_without_empty_thinking(m) for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
@@ -356,7 +364,7 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         # Its thinking where the template reads it: in reasoning_content for
         # a template that writes it (Qwen3.5 and on read none from an
         # answer's words), else in its words (it would drop the field).
-        after = [_reasoning_apart(m) if _writes_reasoning(render) else _reasoning_into_words(m) for m in after]
+        after = [_reasoning_apart(m) if _writes_reasoning(render, bool(isinstance(m, dict) and m.get("tool_calls"))) else _reasoning_into_words(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
     unwritten = _calls_unwritten(before, after, tools, write, render, n, example["completion"])

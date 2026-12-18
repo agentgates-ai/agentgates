@@ -546,13 +546,14 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             said(f"an answer with its thinking {shape}: {err}")
             continue
         problem = check_example(tok, ends, ex, served(tok, user, thinking=True), "ZEBRA-7 desk:")
-        k = sum(1 for l in ex["labels"] if l == -100)
-        reasoning, _ = T.split_thinking(tok.decode(ex["input_ids"][k:], skip_special_tokens=True),
-                                        tok.decode(ex["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN))
+        # Read back as the serving process reads it, with this family's own
+        # reader (the form found from its template, its marks kept).
+        read = served_answer(reader, tok, ends, ex)
+        reasoning = read["reasoning"]
         if problem:
             said(f"an answer with its thinking {shape}: {problem}")
-        elif (reasoning or "").strip() != "The funding is high.":
-            said(f"an answer's thinking {shape} is not learned as written: {reasoning!r}")
+        elif (reasoning or "").strip() != "The funding is high." or not (read["content"] or "").startswith("ZEBRA-7 desk:"):
+            said(f"an answer's thinking {shape} is not read back as written: {reasoning!r}, words {(read['content'] or '')[:40]!r}")
         out.setdefault("thinking", []).append((reasoning or "").strip()[:30] or None)
     # A pair with its thinking in one answer: one prompt asked to think.
     try:
@@ -768,8 +769,9 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
     thinking goes in front of the answer on the families THINKING_IN_FRONT
     names, and nowhere else, and the trainer's own line says so; a pair
     with thinking in one answer is written the same way, never refused
-    (Nemotron 3's was). With a call after the thinking, for DeepSeek's
-    that write one: the thinking and the call are read back."""
+    (Nemotron 3's was). With a call after the thinking: for DeepSeek's
+    that write one, the thinking and the call are read back; for every
+    other family that writes a call, what it makes of it is printed."""
     user = [{"role": "user", "content": PLAIN["prompt"]}]
     want = served(tok, user, thinking=True)
     strict = True
@@ -819,8 +821,12 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
             # opens one: such a pair was refused.
             made["a pair"] = f"stopped: {str(err)[:160]}"
             problems.append(f"a pair with thinking: {made['a pair']}")
-        if name.startswith("deepseek") and reader.form is not None:
-            # Its thinking, then a call: both read back by the serving process.
+        if reader.form is not None:
+            # Its thinking, then a call: both read back by the serving
+            # process. Held for DeepSeek's; printed for the others, whose
+            # templates' ways with a call turn's words were never read here
+            # (where one writes none of them, the thinking goes in front).
+            hold = problems.append if name.startswith("deepseek") else (lambda words: None)
             chat = {"messages": [TOOL_CHAT["messages"][1], {**TOOL_CHAT["messages"][2], "reasoning_content": "The funding is high."}] + TOOL_CHAT["messages"][3:], "tools": TOOLS}
             try:
                 examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
@@ -829,13 +835,14 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
                 read = served_answer(reader, tok, ends, first)
                 made["before a call"] = {"examples": len(examples), "inFront": int(record.get("thinking_in_front", 0)),
                                          "readBack": [(read["reasoning"] or "")[:30] or None, calls_of(read)]}
+                made["before a call"]["promptAsServed"] = first["input_ids"][:k] == served(tok, chat["messages"][:1], TOOLS, thinking=True)
                 if (read["reasoning"] or "").strip() != "The funding is high." or not reads_the_call(read) or len(examples) != 2:
-                    problems.append(f"a call after its thinking: {made['before a call']}")
-                if first["input_ids"][:k] != served(tok, chat["messages"][:1], TOOLS, thinking=True):
-                    problems.append("a call after its thinking: its prompt is not the served prompt of a chat asked to think")
+                    hold(f"a call after its thinking: {made['before a call']}")
+                if not made["before a call"]["promptAsServed"]:
+                    hold("a call after its thinking: its prompt is not the served prompt of a chat asked to think")
             except (Exception, SystemExit) as err:  # noqa: BLE001 - said
                 made["before a call"] = f"stopped: {str(err)[:160]}"
-                problems.append(f"a call after its thinking: {made['before a call']}")
+                hold(f"a call after its thinking: {made['before a call']}")
     finally:
         trainer.say = quiet
     out["thinkingRow"] = made

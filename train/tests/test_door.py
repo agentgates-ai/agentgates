@@ -757,6 +757,38 @@ class ServedRowTests(unittest.TestCase):
         with self.assertRaises(rows.RowError):
             rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], other)
 
+    def test_a_template_that_writes_reasoning_only_beside_calls(self):
+        # The older Gemma 4 template's shape (the second model's review of
+        # session 26): a message's reasoning is written only beside its
+        # calls, in the template's own marks, and a turn's words after its
+        # calls. Whether a template writes "reasoning_content" was asked
+        # with an answer of words alone, so a call's thinking was moved
+        # into its words and written after the call.
+        def beside(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for m in messages:
+                if m["role"] == "assistant":
+                    out += "<|turn>model\n"
+                    if m.get("tool_calls"):
+                        if isinstance(m.get("reasoning_content"), str):
+                            out += "<|channel>thought\n" + m["reasoning_content"] + "\n<channel|>"
+                        out += "".join(f"<|tool_call>call:{c['function']['name']}{json.dumps(c['function']['arguments'])}<tool_call|>" for c in m["tool_calls"])
+                    out += (m.get("content") or "") + "<turn|>\n"
+                else:
+                    out += f"<|turn>{m['role']}\n{m.get('content') or ''}<turn|>\n"
+            return out + ("<|turn>model\n" if add_generation_prompt else "")
+
+        self.assertFalse(rows._writes_reasoning(beside))
+        self.assertTrue(rows._writes_reasoning(beside, True))
+        call = {"id": "c1", "type": "function", "function": {"name": "wait", "arguments": {"reason": "x"}}}
+        tools = [{"type": "function", "function": {"name": "wait", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}}}]
+        turn = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": None, "reasoning_content": "why", "tool_calls": [call]}], "tools": tools}
+        [ex] = rows.chat_examples([turn], beside)
+        self.assertEqual(ex["completion"], '<|channel>thought\nwhy\n<channel|><|tool_call>call:wait{"reason": "x"}<tool_call|><turn|>')
+        # An answer of words on it: its thinking in its words, as before.
+        [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why"}]}], beside)
+        self.assertEqual(ex["completion"], "<think>\nwhy\n</think>\n\nanswer<turn|>")
+
     def test_a_close_in_a_calls_arguments_is_not_the_templates_close(self):
         # A prompt that opens the thinking (QwQ's, DeepSeek R1's), and a
         # call whose arguments hold the text of a close: the template
