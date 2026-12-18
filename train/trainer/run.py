@@ -578,7 +578,12 @@ def main(job_path: str) -> None:
         named = job.get("settings", {})
         tools = any(R.has_tools(r) for r in train + (evals or []))
         if tools and any("messages" not in r for r in train + (evals or [])):
-            raise SystemExit(R.MIXED)
+            # The door refuses such rows in one file among its first rows.
+            # Ones it did not see (a chat with tools after a file's 200th
+            # row, or in another file of the job) train together, under the
+            # chats with tools' own settings: a paid job is never stopped
+            # for it (it stopped here until Train your AI session 24).
+            say('rows of a prompt and a completion, or of text, train beside the chats with tools, as those train: one example a step, none cut short')
         # Chats with tools are long: none cut short, one a step unless the
         # settings say otherwise. At 4 bits an example longer than the GPU
         # holds is left out; others are cut at max_length, as at 16 bits.

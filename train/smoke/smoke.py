@@ -719,6 +719,20 @@ def main() -> None:
             results.append(f"{model:40} one step {job.get('state')}; its adapter left zero: {moved}")
             if not moved:
                 failures.append(f"{model} one step: {job.get('state')} {job.get('error')}; its adapter left zero: {moved}")
+            # Chats with tools in one file and rows of a prompt and a
+            # completion in another: each file passes the door's own check,
+            # and the job trains them together (the trainer stopped it after
+            # the job was paid, until session 24): 14 and 8 examples.
+            status, body = client.post("/jobs", {"goal": "imitate", "base": model, "data": ["turns.jsonl", "imitate.jsonl"],
+                                                 "settings": {**SETTINGS, "max_length": 4096}, "name": "smoke turns and rows"})
+            job = wait(client, body["job"]["id"]) if status == 201 else {"state": f"refused {body}", "id": None}
+            record = None
+            if job.get("state") == "done":
+                got_status, data = client.raw("GET", f"/jobs/{job['id']}/outputs/model.json")
+                record = json.loads(data).get("examples") if got_status == 200 else None
+            results.append(f"{model:40} turns and rows {job.get('state')} {record}")
+            if not (job.get("state") == "done" and record and record.get("examples") == 22 and record.get("left_out") == 0):
+                failures.append(f"{model} turns and rows together: {job.get('state')} {job.get('error')} record {record}")
             with urllib.request.urlopen(f"http://127.0.0.1:{client.port}/health", timeout=30) as r:
                 health = json.loads(r.read())
             if health.get("job", {}).get("state") != "done" or not health["job"].get("n"):
