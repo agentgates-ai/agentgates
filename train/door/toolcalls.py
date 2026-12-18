@@ -86,6 +86,7 @@ serving process reads answers with it.
 from __future__ import annotations
 
 import ast
+import bisect
 import hashlib
 import json
 import keyword
@@ -401,34 +402,6 @@ def _begins_with(form, text: str, at: int) -> bool:
     return not head.strip()
 
 
-def _a_value_ends_first(form, text: str, start: int, end: int) -> bool:
-    """The first of the form's closing marks in text[start:end] is a
-    value's own close: a value is still open there, and what stands before
-    that close is its text. (A call's or a group's close first is a mark
-    written twice, or one the words name: it says nothing of a value.)"""
-    first = min((i for i in (text.find(mark, start, end) for mark in form.ends) if i >= 0), default=-1)
-    return first >= 0 and any(text.startswith(closing, first) for _, closing in form.values)
-
-
-def _a_close_follows(form, text: str, end: int) -> bool:
-    """After the stretch that ends at `end`, a value's own close stands
-    before any other closing mark of the form's and before the next
-    opening of a call. The reader cut the stretch at the first close it
-    met, so a value's close left over after it says the stretch was cut
-    short inside a value that holds a whole call (a file's text that shows
-    one): that value's own close, and its call's, are still to come. The
-    call it holds is quoted, not made."""
-    if not form.ends:
-        return False
-    if form.follows is not None:
-        limit = form.follows(text, end)
-    else:
-        pair = form.pair(text) if form.pair is not None else None
-        nxt = pair[0](text, end) if pair is not None else None
-        limit = len(text) if nxt is None else nxt[0]
-    return _a_value_ends_first(form, text, end, limit)
-
-
 def _in_a_value(form, text: str, start: int, at: int) -> bool:
     """`at` stands inside an argument's value of the call that opens at
     `start`: the last opening of a value before it has no close of its own
@@ -441,14 +414,57 @@ def _in_a_value(form, text: str, start: int, at: int) -> bool:
     return False
 
 
-def _words_and_calls(form, text: str, tools: list) -> tuple[str, list]:
-    """(the words, the calls) the form's own reader reads in this text;
-    none of either when it fails on it."""
-    try:
-        words, calls, _ = form.read(text, tools, True)
-        return words, calls
-    except Exception:  # noqa: BLE001 - not a call it reads
-        return "", []
+def _json_spans(text: str, start: int, at: int) -> bool:
+    """A JSON value that begins in text[start:at], at its first brace,
+    ends after `at`: `at` stands inside it."""
+    brace = text.find("{", start, at)
+    if brace < 0:
+        return False
+    value = _json_at(text, brace)
+    return value is not None and value[1] > at
+
+
+class _Values:
+    """Where a form's values open and close in one text (Form.values),
+    found once: whether a place is followed by a value's close that no
+    opening of a value after that place answers, with the call's next mark
+    after it."""
+
+    def __init__(self, form, text: str):
+        events = []
+        for opening, closing in form.values:
+            for mark, step in ((opening, -1), (closing, 1)):
+                i = text.find(mark)
+                while i >= 0:
+                    events.append((i, step, i + len(mark)))
+                    i = text.find(mark, i + len(mark))
+        events.sort()
+        self.text, self.at, self.ends = text, [i for i, _, _ in events], [e for _, _, e in events]
+        # The closes less the openings up to each mark, a 0 before the
+        # first; and for each, the next place where that count is higher:
+        # a close nobody after it opened.
+        self.run, total = [0], 0
+        for _, step, _ in events:
+            total += step
+            self.run.append(total)
+        self.higher, waiting = [-1] * len(self.run), []
+        for j, v in enumerate(self.run):
+            while waiting and self.run[waiting[-1]] < v:
+                self.higher[waiting.pop()] = j
+            waiting.append(j)
+
+    def closed_later(self, at: int) -> bool:
+        """The value open at `at` is closed after it by a close of its
+        own, and the call goes on from there: a mark follows that close
+        (the call's next argument or its end). A close the words only
+        name is followed by words."""
+        j = self.higher[bisect.bisect_left(self.at, at)]
+        if j < 0:
+            return False
+        i, text = self.ends[j - 1], self.text
+        while i < len(text) and text[i].isspace():
+            i += 1
+        return text.startswith("<", i)
 
 
 def _calls_read(form, text: str, tools: list) -> list:
@@ -460,77 +476,106 @@ def _calls_read(form, text: str, tools: list) -> list:
         return []
 
 
+def _close_outside_calls(text: str, at: int, close: str, opens: tuple, closes: tuple) -> int:
+    """Where no thinking is open: where the first close of a thinking at
+    or after `at` stands that is not inside a call, or -1. A close is
+    inside a call when it stands after a call's opening with none of the
+    form's closes between them and one after it (the call goes on past it:
+    the close is text of the call). The rule of every image before this
+    one, kept as it was. One pass, left to right."""
+    if not closes:
+        return at if max((text.rfind(o, 0, at) for o in opens), default=-1) < 0 else -1
+    later: dict[str, int] = {}
+    low = 0
+    while at >= 0:
+        last = max((text.rfind(o, low, at) for o in opens), default=-1)
+        if last < 0 or any(text.find(c, last, at) >= 0 for c in closes):
+            return at  # no call is open where it stands
+        end = -1
+        for c in closes:
+            k = later.get(c, -2)
+            if k != -1 and k < at:
+                k = later[c] = text.find(c, at)
+            if k >= 0 and (end < 0 or k + len(c) < end):
+                end = k + len(c)
+        if end < 0:
+            return at  # the call never closes: the close ends a thinking, as it always did
+        low = end
+        at = text.find(close, end)
+    return -1
+
+
 def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bool) -> int:
     """Where the close that ends the thinking stands, at or after `at` (the
     first close in the text), or -1 when none does.
 
-    A close is text of a call's arguments (a file's words, a prompt about
-    these marks), never a thinking's end, when it stands inside a stretch
-    the form's reader reads as a call whose arguments hold that text: the
-    call is read whole. A close inside a stretch that reads as no call ends
-    the thinking. A value that holds a close and then a whole call (a
-    file's text that shows one) is the hard case: no reader can read a
-    value that holds its own close, but the call such a value quotes is
-    not taken for one the model made after its thinking (the close stands
-    inside a value, _in_a_value, and the form's closing marks are left over
-    after the quoted call, _a_close_follows).
-
     `begun`: a thinking is known to be open (the prompt opened it, or the
-    model did before any call). Where one is, a close inside a stretch that
-    reads as a call whose arguments hold no close ends the thinking too,
-    and no call is made of it (an opening the thinking only names, then a
-    closing mark in the words after it: Qwen's <function=, MiniMax M2's
-    and MiniCPM5's readers take an opening with a name and a close for a
-    call with no arguments). Where none is, nothing says a thinking was
-    ever open: a call whose text holds a close outside its arguments
-    (another field of its JSON, between its tags) is read whole; an answer
-    that begins with a call holds no thinking, and a close in the words
-    after that call is words: the call is never lost into a thinking. A
-    stretch that is HELD keeps its closes only where no thinking is open:
-    an open thinking ends at its first close, whatever mark it named
-    before.
+    model did before any call).
 
-    One pass, left to right: each stretch is cut once and read at most
-    twice."""
+    Where none is open, nothing says one ever was, and a close inside a
+    call is that call's text, as in every image before this one
+    (_close_outside_calls): a file's words, a prompt about these marks, and
+    whatever such a text shows after it, a call it quotes too. One thing
+    is new there: an answer that begins with a call holds no thinking, so
+    a close in the words after that call is words, and the call is no
+    longer lost into a thinking.
+
+    Where one is open, its close ends it, but for a close that is the text
+    of a call the model went straight on to:
+    - inside an argument's value, in a form whose values hold their text
+      as it is (_in_a_value): the close is that value's text where the
+      value is closed later by a close of its own (_Values.closed_later),
+      and the call is read whole, whatever the value shows after the
+      close, a call too. A value that is never closed was begun in the
+      thinking and broken off: the close ends the thinking, and the call
+      after it is the model's.
+    - inside a JSON value that begins in the stretch before it and ends
+      after it (_json_spans): JSON escapes what it holds, so the call was
+      written whole around the close, which is its text, whatever that
+      text shows after it.
+    - anywhere else in a stretch the form's reader takes for a call: the
+      close is the call's text only where the reader reads the stretch as
+      a call whose arguments hold it and what follows the close does not
+      read as a call by itself. A stretch that reads as no call, or as a
+      call whose arguments hold no close (an opening the thinking only
+      names, then a closing mark in the words after it), ends the
+      thinking and no call is made of it; so does a close that stands
+      before the whole call (a reader that takes a call with other text
+      before it in its stretch, as MiniMax M2's does).
+    A stretch that is HELD (Mistral's mark and what does not read as a
+    call after it) keeps its closes only where no thinking is open.
+
+    What this cannot tell: a value that is never closed because the
+    answer's length cut it, with a call shown inside it, reads as a call
+    begun in the thinking. One pass, left to right: each stretch is cut
+    once and read at most once."""
     stretches = _stretches(form, text, tools)
     cur = next(stretches, None)
-    first = True
+    if not begun:
+        if cur is not None and cur[1] >= 0 and _begins_with(form, text, cur[0]) \
+                and (cur[2] is True or (cur[2] is None and _calls_read(form, text[cur[0]:cur[1]], tools))):
+            return -1
+        if form.stretches is None:
+            return _close_outside_calls(text, at, close, form.opens, form.closes)
+    values = None
     while at >= 0:
         while cur is not None and 0 <= cur[1] <= at:
-            # A stretch that ended before the close.
-            if first and not begun and _begins_with(form, text, cur[0]) and (cur[2] is True or (cur[2] is None and _calls_read(form, text[cur[0]:cur[1]], tools))):
-                return -1
-            first = False
-            cur = next(stretches, None)
+            cur = next(stretches, None)  # (a stretch that ended before the close)
         if cur is None or cur[0] > at or cur[1] < 0:
             # No call is open where it stands, or one that never closes:
             # the close ends a thinking, as it always did.
             return at
-        if cur[2] is HELD:
-            if begun:
-                return at
-        elif cur[2] is not True:
-            # A close inside an argument's value, and a closing mark of the
-            # form's own left over after what follows it: a value that
-            # holds a whole call (a file's text that shows one), cut short
-            # by the reader at that call's close. The close is the value's
-            # text, and the call after it is quoted, not made: read as a
-            # thinking's end, it was handed to the caller.
-            in_value = _in_a_value(form, text, cur[0], at)
-            if not (in_value and _a_close_follows(form, text, cur[1])):
+        if begun and cur[2] is HELD:
+            return at
+        if begun and cur[2] is None:
+            if _in_a_value(form, text, cur[0], at):
+                values = values or _Values(form, text)
+                if not values.closed_later(at):
+                    return at
+            elif not _json_spans(text, cur[0], at):
                 calls = _calls_read(form, text[cur[0]:cur[1]], tools)
-                if not calls or (begun and not any(close in c["function"]["arguments"] for c in calls)):
+                if not any(close in c["function"]["arguments"] for c in calls) or _calls_read(form, text[at + len(close):cur[1]], tools):
                     return at
-                words, after = _words_and_calls(form, text[at + len(close):cur[1]], tools)
-                if after and not (in_value and _a_value_ends_first(form, words, 0, len(words))):
-                    # What follows the close reads as the call by itself:
-                    # the close stands before the call, not in its
-                    # arguments (a reader that takes a call with other
-                    # text before it in its stretch, as MiniMax M2's does;
-                    # a group a thinking began and broke off).
-                    return at
-        if cur[2] is not HELD and first and not begun and _begins_with(form, text, cur[0]):
-            return -1
         at = text.find(close, cur[1])
     return -1
 
@@ -570,8 +615,8 @@ def _close_after_a_bracket(text: str, at: int, close: str, form, tools: list) ->
     -1 when none does.
 
     Such an answer is most often no thinking at all, and its closes are its
-    own text or words after it: a call (a value, in both forms), a call
-    the answer's length cut (its bracket never closes), a call of a tool
+    own text or words after it: a call (the reader says), a call the
+    answer's length cut (its bracket never closes), a call of a tool
     the chat did not offer, a value a user asked for (JSON, a list as
     Python writes one). It holds a thinking only where what it begins with
     is none of those (words that happen to open with a bracket): its first
@@ -580,9 +625,11 @@ def _close_after_a_bracket(text: str, at: int, close: str, form, tools: list) ->
     a value ([1], ["note"]), or holds an apostrophe, or never closes, is
     not found, as before this rule; and an answer whose first bracket is
     nearly a value (JSON's words mixed with Python's, a link) is cut at a
-    close in its later words."""
+    close in its later words. It is for the bracket the form's own calls
+    open with: an answer that opens with the other one is read as any
+    words are, as it always was."""
     lead = len(text) - len(text.lstrip())
-    if text[lead] not in "[{":
+    if text[lead] not in "[{" or _calls_read(form, text, tools):
         return -1
     end = _bracket_end(text, lead)
     if end < 0 or _a_value(text[lead:end], tools):
@@ -1637,13 +1684,6 @@ def _dsml_stretches(text: str, tools: list):
             yield start, end, None
 
 
-def _dsml_next_opening(text: str, end: int) -> int:
-    """Where the next opening of a group stands after `end`, or the text's
-    end (_a_close_follows)."""
-    nxt = _DSML_GROUP.search(text, end)
-    return len(text) if nxt is None else nxt.start()
-
-
 def read_dsml(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     words, calls, unfinished, pos = [], [], False, 0
     for start, end, got in _dsml_groups(text, tools):
@@ -1864,28 +1904,23 @@ class Form:
     ends a thinking left open)."""
 
     def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None,
-                 starts: tuple = (), pair=None, stretches=None, lead: tuple = (), ends: tuple = (), values: tuple = (), follows=None):
+                 starts: tuple = (), pair=None, stretches=None, lead: tuple = (), closes: tuple = (), values: tuple = ()):
         self.name, self.read, self.markers, self.think, self.opens, self.answer = name, read, markers, think, opens, answer
-        # `ends`: the closing marks of its calls and of their parts, where
-        # a value may hold them as they are (none for a form whose values
-        # are JSON alone, which escapes what it holds, and none that
-        # stands after a call as a matter of course, as DeepSeek's group
-        # close does); `follows(text, end)`: where the next opening of
-        # a call stands after `end`, for a form that cuts its own stretches
-        # (one with a pair is asked by its pair). Both for
-        # _a_close_follows. `values`: the opening and the close of an
-        # argument's value, each pair of them, where a value holds its
-        # text as it is (_in_a_value).
-        self.ends, self.values, self.follows = ends, values, follows
+        # `closes`: where its calls end, for the rule of where no thinking
+        # is open (_close_outside_calls, with `opens`). `values`: the
+        # opening and the close of an argument's value, each pair of them,
+        # where a value holds its text as it is (_in_a_value, _Values);
+        # none for a form whose values are JSON, which escapes what it
+        # holds.
+        self.closes, self.values = closes, values
         # How its reader cuts its calls out of a text, for telling a
         # thinking's close inside a call from one that ends a thinking
         # (_thinking_close): `pair(text)`, the opening it looks for in this
         # text (a find) and the close that ends it, or None; `stretches`,
         # its own cutting (a form whose calls have no close); `starts`, what
         # an answer that is itself a call, or a value, begins with (a form
-        # with no opening mark: either bracket, whichever its calls use,
-        # _close_after_a_bracket); `lead`, marks it writes before its first
-        # call that are no words.
+        # with no opening mark: _close_after_a_bracket); `lead`, marks it
+        # writes before its first call that are no words.
         self.starts, self.pair, self.stretches, self.lead = starts, pair, stretches, lead
 
 
@@ -1919,32 +1954,32 @@ def _mistral_stretches(text: str, tools: list):
 
 
 _THINK_MARKS = (THINK_OPEN, THINK_CLOSE)
-# The closing marks of Qwen's two ways. DeepSeek's form reads those ways
-# too; its own marks hold JSON, which escapes what it holds, and its group's
-# close stands after its last call as a matter of course.
-_QWEN_ENDS = (CALL_CLOSE, FUNCTION_CLOSE, PARAMETER_CLOSE)
+# A value in Qwen's function way. DeepSeek's form reads that way too; its
+# own marks hold JSON, which escapes what it holds.
 _QWEN_VALUES = (("<parameter=", PARAMETER_CLOSE),)
 # In the order a model's call is tried: Qwen's first (the forms read before
 # every other), the forms with their own marks, the bare ones last.
 FORMS = {f.name: f for f in (
-    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), pair=_qwen_pair, ends=_QWEN_ENDS, values=_QWEN_VALUES),
+    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), pair=_qwen_pair,
+         closes=(CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES),
     Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,),
-         pair=lambda text: (_find(CALL_OPEN), CALL_CLOSE), ends=(CALL_CLOSE, ARG_VALUE_CLOSE, ARG_KEY_CLOSE), values=((ARG_VALUE, ARG_VALUE_CLOSE),)),
+         pair=lambda text: (_find(CALL_OPEN), CALL_CLOSE), closes=(CALL_CLOSE,), values=((ARG_VALUE, ARG_VALUE_CLOSE),)),
     Form("mistral", read_mistral, (TOOL_CALLS, ARGS, CALL_ID) + MISTRAL_THINK, think=MISTRAL_THINK, opens=(TOOL_CALLS,), stretches=_mistral_stretches),
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,),
-         pair=lambda text: (_find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE), ends=(GEMMA_CALL_CLOSE,)),
+         pair=lambda text: (_find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE), closes=(GEMMA_CALL_CLOSE,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
     Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), pair=lambda text: (_find(MINIMAX_OPEN), MINIMAX_CLOSE),
-         ends=(MINIMAX_CLOSE, "</invoke>", PARAMETER_CLOSE), values=(('<parameter name="', PARAMETER_CLOSE),)),
+         closes=(MINIMAX_CLOSE,), values=(('<parameter name="', PARAMETER_CLOSE),)),
     Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="'),
-         pair=lambda text: (_find_minicpm, FUNCTION_CLOSE), ends=(FUNCTION_CLOSE, "</param>"), values=(("<param", "</param>"),)),
+         pair=lambda text: (_find_minicpm, FUNCTION_CLOSE), closes=(FUNCTION_CLOSE,), values=(("<param", "</param>"),)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
-         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,), ends=_QWEN_ENDS, values=_QWEN_VALUES),
-    Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches, ends=("</" + DSML,), follows=_dsml_next_opening,
+         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,),
+         closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES),
+    Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches,
          values=tuple(("<" + DSML + gap + 'parameter name="', "</" + DSML + gap + "parameter>") for gap in ("", " "))),
-    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[", "{"),
-         pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None, ends=(PY_CLOSE,)),
-    Form("llama3", read_llama3, _THINK_MARKS, starts=("{", "[", PYTHON_TAG)),
+    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[",),
+         pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None, closes=(PY_CLOSE,)),
+    Form("llama3", read_llama3, _THINK_MARKS, starts=("{", PYTHON_TAG)),
 )}
 
 
@@ -1952,7 +1987,8 @@ FORMS = {f.name: f for f in (
 # none): Qwen's forms, as before, and DeepSeek's where its own marks stand
 # (DeepSeek V3's and R1's distills' templates write no call, and a model on
 # them may still write one the way DeepSeek's others do).
-NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,), ends=_QWEN_ENDS, values=_QWEN_VALUES)
+NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,),
+               closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES)
 
 
 def read_answer(text: str, tools: list, opened: bool = False, form: str | None = "qwen", ended: bool = True, closed: bool = False) -> dict:
