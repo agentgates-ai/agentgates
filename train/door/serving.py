@@ -36,8 +36,11 @@ engineWhy), "vllm" (the engine alone) or "transformers". Both read a chat the
 same way: the model's own chat template, written here and turned into tokens
 here, and its answer read back by door/toolcalls.py from the tokens it wrote,
 in the call form its template writes (GET /serve's "calls": qwen, glm,
-llama3, mistral, gemma4, harmony, pythonic, minimax or minicpm; null when its
-template writes no call a form reads, and its calls are read in Qwen's forms).
+llama3, mistral, gemma4, harmony, pythonic, minimax, minicpm or deepseek;
+null when its template writes no call a form reads, and its calls are read
+in Qwen's forms). GET /serve's "toolsListed" is false for a model whose
+template writes no list of a chat's tools into the prompt (DeepSeek's): it
+knows its tools from its training and its system message alone.
 
 Chats wait their turn in the order they came, the owner's and renters' alike
 (a machine that serves renters: door/server.py), and as many are answered at
@@ -497,7 +500,7 @@ class Serving:
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
                 "left": 0, "rentLeft": 0,
                 # What was asked for, and what answers once it is ready.
-                "asked": options, "engine": None, "engineWhy": None, "slots": None, "calls": None,
+                "asked": options, "engine": None, "engineWhy": None, "slots": None, "calls": None, "toolsListed": None,
             }
             with self.lock:
                 write_json(self.state_path, state)
@@ -710,10 +713,11 @@ class Serving:
                 cur = read_json(self.state_path, {}) or {}
                 if stopping.is_set() or cur.get("state") not in LIVE:
                     return
-                calls = first.get("calls")
+                calls, listed = first.get("calls"), first.get("toolsListed")
                 cur.update(state="ready", phase="ready", readyAt=now_iso(), memoryGb=first.get("memoryGb"), context=first.get("context"), device=first.get("device"),
                            engine=str(first.get("engine") or served_by)[:80], engineWhy=engine_why, slots=slots,
-                           calls=calls if isinstance(calls, str) and calls in T.FORMS else None)
+                           calls=calls if isinstance(calls, str) and calls in T.FORMS else None,
+                           toolsListed=listed if isinstance(listed, bool) else None)
                 write_json(self.state_path, cur)
             self._log(f"{state['model']} is ready on {first.get('device')} ({cur['engine']}, {slots} chat{'s' if slots > 1 else ''} at once)")
             proc.wait()

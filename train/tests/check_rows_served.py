@@ -29,7 +29,15 @@ stopped, turned into text with the form's marks kept. Fourteen more
 families are held to their calls alone (tokenizer and template, no
 weights): GLM-4.7 Flash, GLM-5.3 Flash, GLM-5.3, Gemma 4 31B, gpt-oss,
 Llama 3.1, Llama 4, Ministral 3, Mistral Small 4, LFM2.5, MiniMax M2,
-MiniCPM5, Nemotron 3 Super and Granite 4.1.
+MiniCPM5, Nemotron 3 Super and Granite 4.1; and DeepSeek's seven templates
+(Train your AI session 25): they join a call's arguments as text, so the
+door gives them text, and write no list of a chat's tools.
+
+A chat that calls tools twice, and a turn of two calls, are run through each
+family's template too, and what each makes of them is printed: a loop of
+calls is how an agent uses its tools. A template that writes no calls
+(Phi 3.5's) leaves a call's answer out and says so; it trained it as an
+answer of nothing.
 
 Then, on the tiny Qwen3 with its random weights: TRL's SFT and DPO trainers
 take the examples as they are (each input id and label, each pair's ids)
@@ -118,10 +126,21 @@ def fetch(repo: str, revision: str, folder: Path, weights: bool = False) -> str:
                              allow_patterns=TOKENIZER + (["model.safetensors"] if weights else []))
 
 
+_RENDERS: dict = {}
+
+
+def served_render(tok):
+    """The serving process's own writer for a tokenizer (server/serve.py
+    and server/engine.py: toolcalls.template_render, made once a model)."""
+    if id(tok) not in _RENDERS:
+        _RENDERS[id(tok)] = (tok, T.template_render(tok))
+    return _RENDERS[id(tok)][1]
+
+
 def served(tok, messages, tools=None, thinking: bool = False) -> list[int]:
     """The tokens the serving process makes of a chat (server/serve.py),
     thinking off unless the chat asks it."""
-    text = tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=True, tokenize=False, enable_thinking=thinking)
+    text = served_render(tok)(messages, tools, True, thinking)
     return list(tok(text, add_special_tokens=False)["input_ids"])
 
 
@@ -172,18 +191,28 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
 
 
 # Families whose template refuses the check's chat with tools when it is
-# served too (their own rules: Gemma 3's takes no tool's message, DeepSeek
-# R1's distills' join a call's arguments as text where the door gives every
-# template an object, as Qwen3.6 and Qwen3.8 need). Gemma 4's refused a
-# tool's answer whose call had no id; calls take ids by their place since
-# Train your AI session 24. Any other refusal is a problem.
-REFUSE_TOOL_CHAT = {"gemma3", "gemma4", "r1-distill"}
+# served too (their own rule: Gemma 3's takes no tool's message). Gemma 4's
+# refused a tool's answer whose call had no id; calls take ids by their
+# place since Train your AI session 24. DeepSeek R1's distills' joins a
+# call's arguments as text and stopped on the object the door gave every
+# template; it is given text since session 25. Any other refusal is a
+# problem.
+REFUSE_TOOL_CHAT = {"gemma3", "gemma4"}
 # The form each family's template writes a call in, as the serving process
 # finds it when the model is loaded (toolcalls.reader_for): None where its
-# template writes no call (Phi 3.5, Gemma 3) or refuses the door's (R1's
-# distills).
+# template writes no call (Phi 3.5, Gemma 3).
 CALL_FORM = {"qwen3": "qwen", "qwen3-2507": "qwen", "qwen3.5": "qwen", "qwen3-moe": "qwen", "llama3.2": "llama3", "mistral0.3": "mistral",
-             "phi3.5": None, "gemma3": None, "gemma4": "gemma4", "glm4.5": "glm", "glm5": "glm", "qwq": "qwen", "r1-distill": None}
+             "phi3.5": None, "gemma3": None, "gemma4": "gemma4", "glm4.5": "glm", "glm5": "glm", "qwq": "qwen", "r1-distill": "deepseek"}
+# How each family's template takes an assistant's calls (toolcalls.call_shape:
+# their arguments as text, a turn of calls with no words with no content).
+# Every family not named here: an object, and empty text.
+CALL_SHAPE = {"r1-distill": (True, True), "deepseek-r1-distill-llama": (True, True), "deepseek-v3": (True, True),
+              "deepseek-v3.1": (True, False), "deepseek-v3.2-exp": (True, False), "deepseek-r1-0528-qwen3": (True, False),
+              "deepseek-v3-0324": (True, False), "deepseek-r1": (True, False)}
+# The families whose template writes no list of a chat's tools (DeepSeek's,
+# and the two that take no tools).
+NO_TOOLS_LISTED = {"phi3.5", "gemma3", "r1-distill", "deepseek-r1-distill-llama", "deepseek-v3", "deepseek-v3.1", "deepseek-v3.2-exp",
+                   "deepseek-r1-0528-qwen3", "deepseek-v3-0324", "deepseek-r1"}
 # More families, their calls alone (tokenizer and template, no weights): each
 # popular family's own template at its revision, read 2026-12-18.
 CALL_FAMILIES = {
@@ -201,8 +230,29 @@ CALL_FAMILIES = {
     "minicpm5": ("openbmb/MiniCPM5-2B", "42433e90dad95123ab87729fd7011e7110629556", "minicpm"),
     "nemotron3-super": ("nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "2dc98e2afe4face0e4ce40972a915c45368bd34a", "qwen"),
     "granite4.1": ("ibm-granite/granite-4.1-30b", "4fae6278f7132abf5e971f9de49ebbad09c54cce", "qwen"),
+    # DeepSeek's templates, read 2026-12-18 (seven texts across its models;
+    # R1's distills' is among the families above).
+    "deepseek-v3.1": ("deepseek-ai/DeepSeek-V3.1", "c0781d039fb7a1ba2abc4add0bdc293e92d2b8db", "deepseek"),
+    "deepseek-v3.2-exp": ("deepseek-ai/DeepSeek-V3.2-Exp", "194c67e12b1b0d6df0ef373ddcf215bc84027409", "deepseek"),
+    "deepseek-r1-0528-qwen3": ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "6e8885a6ff5c1dc5201574c8fd700323f23c25fa", "deepseek"),
+    "deepseek-v3-0324": ("deepseek-ai/DeepSeek-V3-0324", "e9b33add76883f293d6bf61f6bd89b497e80e335", "deepseek"),
+    "deepseek-r1": ("deepseek-ai/DeepSeek-R1", "56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad", "deepseek"),
+    "deepseek-v3": ("deepseek-ai/DeepSeek-V3", "e815299b0bcbac849fa540c768ef21845365c9eb", "deepseek"),
+    "deepseek-r1-distill-llama": ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "6a6f4aa4197940add57724a7707d069478df56b1", "deepseek"),
 }
 WANT_CALL = {"market": "BTC", "side": "short"}
+# A chat that calls its tool twice, each call after what the last one gave
+# back (how an agent uses its tools), and a chat with a turn of two calls.
+SECOND_CALL = {"market": "ETH", "side": "long"}
+LOOP_CHAT = {"messages": TOOL_CHAT["messages"][:4] + [
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "call00002", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(SECOND_CALL)}}]},
+    {"role": "tool", "tool_call_id": "call00002", "content": "opened"},
+    {"role": "assistant", "content": ANSWER}], "tools": TOOLS}
+PAIR_CHAT = {"messages": TOOL_CHAT["messages"][:2] + [
+    {"role": "assistant", "content": None, "tool_calls": [{"id": "call00001", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(WANT_CALL)}},
+                                                           {"id": "call00002", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(SECOND_CALL)}}]},
+    {"role": "tool", "tool_call_id": "call00001", "content": "opened"}, {"role": "tool", "tool_call_id": "call00002", "content": "opened"},
+    {"role": "assistant", "content": ANSWER}], "tools": TOOLS}
 
 
 def probe_texts(tok, render, ends: set[int]) -> dict:
@@ -232,6 +282,64 @@ def reads_the_call(read: dict) -> bool:
     calls = read["tool_calls"]
     return len(calls) == 1 and calls[0]["function"]["name"] == "open_position" and json.loads(calls[0]["function"]["arguments"]) == WANT_CALL \
         and not read["content"] and not read["unfinished"]
+
+
+def calls_of(read: dict) -> list:
+    return [json.loads(c["function"]["arguments"]) for c in read["tool_calls"]]
+
+
+def loops(tok, ends: set[int], reader, trainer, path: str) -> dict:
+    """What the trainer and the serving process make of a chat that calls
+    its tool twice and of a turn of two calls, with this family's template:
+    how many examples, how many answers its template does not write, and
+    what each example's answer reads back as when the model writes it."""
+    out = {}
+    for name, chat in (("twoTurnsOfCalls", LOOP_CHAT), ("twoCallsInATurn", PAIR_CHAT)):
+        try:
+            examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - said as it is
+            out[name] = f"stopped: {str(err)[:240]}"
+            continue
+        reads = [served_answer(reader, tok, ends, e) for e in examples]
+        out[name] = {"examples": len(examples), "leftOut": record["refused"],
+                     "readBack": [calls_of(r) or r["content"][:24] for r in reads]}
+    return out
+
+
+# What a family's own template does not write of those two chats, each read
+# in its template and seen in this check's print. Llama 3's templates take
+# one call a turn. DeepSeek V3's, R1's and R1's distills' write a chat's
+# second turn of calls without its opening marks, where their prompt ends
+# another way: that answer is left out and said, the chat's other answers
+# kept.
+LOOP_KNOWN = {
+    "llama3.2": {"twoCallsInATurn"}, "llama3.1": {"twoCallsInATurn"},
+    "r1-distill": {"twoTurnsOfCalls"}, "deepseek-r1-distill-llama": {"twoTurnsOfCalls"}, "deepseek-v3": {"twoTurnsOfCalls"}, "deepseek-r1": {"twoTurnsOfCalls"},
+}
+
+
+def loop_problems(name: str, got: dict) -> list[str]:
+    """What a chat that calls its tool twice must make: both calls, each
+    read back as written, then the words; and a turn of two calls both of
+    them, in one answer. A family LOOP_KNOWN names for one of the two must
+    not make it (the table says what is true), and must never stop the job
+    for the first: it leaves the answer out and trains the rest."""
+    loop, pair = got.get("twoTurnsOfCalls"), got.get("twoCallsInATurn")
+    holds = {
+        "twoTurnsOfCalls": isinstance(loop, dict) and not loop["leftOut"] and loop["readBack"][:2] == [[WANT_CALL], [SECOND_CALL]] and len(loop["readBack"]) == 3,
+        "twoCallsInATurn": isinstance(pair, dict) and not pair["leftOut"] and pair["readBack"][:1] == [[WANT_CALL, SECOND_CALL]] and len(pair["readBack"]) == 2,
+    }
+    words = {"twoTurnsOfCalls": "a chat that calls its tool twice", "twoCallsInATurn": "a turn of two calls"}
+    known = LOOP_KNOWN.get(name, set())
+    problems = []
+    for key, ok in holds.items():
+        if ok and key in known:
+            problems.append(f"{words[key]} holds for this family: take it off LOOP_KNOWN")
+        elif not ok and key not in known:
+            problems.append(f"{words[key]}: {json.dumps(got.get(key))}")
+    if "twoTurnsOfCalls" in known and not (isinstance(loop, dict) and loop["leftOut"] == 1 and loop["readBack"][:1] == [[WANT_CALL]] and len(loop["readBack"]) == 2):
+        problems.append(f"a chat that calls its tool twice, on a template that does not write its second turn of calls: its first call and its last words train, the second call left out and said: {json.dumps(loop)}")
+    return problems
 
 
 def tool_chat_round_trip(tok, ends: set[int], reader, trainer, path: str) -> str | None:
@@ -267,6 +375,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     out["calls"] = reader.form
     if reader.form != CALL_FORM.get(name):
         said(f"its calls are read in the form {reader.form}, not {CALL_FORM.get(name)}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
+    shape_and_tools(name, render, reader, out)
     # A prompt and a completion as text: the user's turn and the answer.
     [ex], _ = trainer.imitate_rows([PLAIN], path, 4096)
     problem = check_example(tok, ends, ex, served(tok, user), "ZEBRA-7 desk:")
@@ -325,15 +434,28 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             if problem:
                 said(f"a chat's answer {i + 1}: {problem}")
     # A chat with tools: both answers (the call and the words after it).
+    refused = False
     try:
         served(tok, TOOL_CHAT["messages"][:4], TOOLS)
-        takes = "open_position" in render(TOOL_CHAT["messages"][:2], TOOLS, True)
+        # It takes tools when it writes a call a form reads, or lists them.
+        takes = reader.form is not None or "open_position" in render(TOOL_CHAT["messages"][:2], TOOLS, True)
         out["toolChat"] = "its template writes no tools"
     except Exception as err:  # noqa: BLE001 - said below
-        takes = False
+        takes, refused = False, True
         out["toolChat"] = f"its template refuses this chat when it is served too: {str(err)[:120]}"
         if name not in REFUSE_TOOL_CHAT:
             said(f"a chat with tools is refused when it is served: {str(err)[:200]}")
+    if not takes and not refused:
+        # A template that writes no calls: the call's answer is left out and
+        # said (it trained as an answer of nothing), the words still train.
+        try:
+            examples, record = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
+            texts = [words_of(tok, e["input_ids"][:sum(1 for l in e["labels"] if l == -100)], e["input_ids"][sum(1 for l in e["labels"] if l == -100):]) for e in examples]
+            if record["refused"] != 1 or len(examples) != 1 or not texts[0].startswith("ZEBRA-7 desk:"):
+                said(f"a chat with tools on a template that writes no calls: {record}, answers {[t[:40] for t in texts]}")
+            out["toolChat"] = "its template writes no calls: the call's answer left out and said, the words trained"
+        except SystemExit as err:
+            said(f"a chat with tools on a template that writes no calls stopped the job: {err}")
     if takes:
         try:
             examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
@@ -351,6 +473,9 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             if problem:
                 said(f"a chat with tools: {problem}")
             out["toolChat"] = f"{len(examples)} examples, the call read back by the serving process in the {reader.form} form"
+        out["loops"] = loops(tok, ends, reader, trainer, path)
+        for problem in loop_problems(name, out["loops"]):
+            said(problem)
     # A pair: the user's turn and two answers.
     [pair], _ = trainer.preference_rows([PAIR], path, 4096)
     want = served(tok, user)
@@ -380,6 +505,7 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     ends = stops(tok, path)
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
+    shape_and_tools(name, render, reader, out)
     if reader.form != want:
         out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
         return out
@@ -388,7 +514,21 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
         out["problems"].append(problem)
     else:
         out["toolChat"] = f"the call it learns read back in the {want} form, its last answer as words"
+    out["loops"] = loops(tok, ends, reader, trainer, path)
+    out["problems"] += loop_problems(name, out["loops"])
     return out
+
+
+def shape_and_tools(name: str, render, reader, out: dict) -> None:
+    """How this family's template takes a call and whether it lists a
+    chat's tools, as the door finds both from the template."""
+    shape = (render.text_args, render.null_content)
+    out["callShape"] = {"argumentsAsText": shape[0], "noContentBesideCalls": shape[1]}
+    if shape != CALL_SHAPE.get(name, (False, False)):
+        out["problems"].append(f"its template is given a call in the shape {shape}, not {CALL_SHAPE.get(name, (False, False))}")
+    out["toolsListed"] = reader.tools_listed
+    if reader.tools_listed is not (name not in NO_TOOLS_LISTED):
+        out["problems"].append(f"its template lists a chat's tools: {reader.tools_listed}, not {name not in NO_TOOLS_LISTED}")
 
 
 def limits(work: Path, trainer) -> dict:

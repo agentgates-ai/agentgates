@@ -182,9 +182,12 @@ class Served:
         ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
         self.eos = {i for i in ids if isinstance(i, int)}
         self.pad = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else min(self.eos) if self.eos else 0
-        # How its answers are read: the call form its own chat template
-        # writes, its marks kept when its tokens are turned into text.
-        self.reader = T.reader_for(self.tokenizer, T.template_render(self.tokenizer), self.eos)
+        # How its chats are written (an assistant's calls in the shape its
+        # own chat template takes them) and how its answers are read: the
+        # call form that template writes, its marks kept when its tokens are
+        # turned into text.
+        self.render = T.template_render(self.tokenizer)
+        self.reader = T.reader_for(self.tokenizer, self.render, self.eos)
         say(self.reader.words)
         self.device = model.get_input_embeddings().weight.device
         self.thinking = bool(spec.get("thinking"))
@@ -208,8 +211,7 @@ class Served:
         tools = req.get("tools") or None
         thinking = self.thinking if req.get("thinking") is None else bool(req["thinking"])
         try:
-            prompt = self.tokenizer.apply_chat_template(T.template_messages(req["messages"]), tools=tools, add_generation_prompt=True,
-                                                        tokenize=False, enable_thinking=thinking)
+            prompt = self.render(req["messages"], tools, True, thinking)
         except Exception as err:  # noqa: BLE001 - the template's own words go back
             raise T.ChatError(f"the model's chat template does not take these messages: {str(err)[:200]}", "bad_messages")
         opened = self.reader.opened(prompt)
@@ -277,7 +279,7 @@ def main(spec_path: str) -> int:
     import transformers
 
     out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context,
-         "slots": 1, "engine": f"transformers {transformers.__version__}", "calls": served.reader.form})
+         "slots": 1, "engine": f"transformers {transformers.__version__}", "calls": served.reader.form, "toolsListed": served.reader.tools_listed})
     inbox = Inbox(sys.stdin)
     while True:
         req = inbox.chats.get()

@@ -146,11 +146,10 @@ def chat_writer(path: str):
     if not tok.chat_template:
         return tok, None
 
-    def render(messages, tools, add_generation_prompt: bool, thinking: bool = False) -> str:
-        return tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=add_generation_prompt,
-                                       tokenize=False, enable_thinking=thinking)
-
-    return tok, render
+    # The door's own writer (door/toolcalls.py), which the serving processes
+    # write a chat with too: an assistant's calls go to the template in the
+    # shape it takes them (most as an object, DeepSeek's as text).
+    return tok, T.template_render(tok)
 
 
 NO_TEMPLATE = "the base model has no chat template, so its chats cannot be written for it"
@@ -335,7 +334,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
                   "left_out": sum(held) + sum(filled), "cut": sum(cut), "longest_tokens": longest,
                   "written": "plain text" if plain else "the model's own chat template, as it is served",
-                  **({"calls": calls.form} if calls is not None else {})}
+                  **({"calls": calls.form, "tools_listed": calls.tools_listed} if calls is not None else {})}
 
 
 def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train on", where: list | None = None) -> tuple[list[dict], dict]:

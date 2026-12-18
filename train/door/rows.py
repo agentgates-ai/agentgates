@@ -56,6 +56,11 @@ class RowError(ValueError):
     pass
 
 
+class NoCalls(RowError):
+    """A chat template wrote an answer the same with its tool calls and
+    without them: it wrote none of them."""
+
+
 # Chats with tools train one example at a time, none cut short (the job's
 # defaults for them): other rows go in a job of their own.
 MIXED = 'in one file, chats with tools go beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a file of its own'
@@ -278,6 +283,8 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         after = [_reasoning_apart(m) if _writes_reasoning(render) else _reasoning_into_words(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
+    if _calls_unwritten(before, after, tools, write, n, example["completion"]):
+        raise NoCalls(f"row {n}: {NO_CALLS}")
     prompt, answer = example["prompt"], example["completion"]
     if prompt.rstrip().endswith(THINK_OPEN):
         if answer.lstrip().startswith(THINK_OPEN):
@@ -290,6 +297,24 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
             else:
                 answer = inner + THINK_CLOSE + answer
     return {"prompt": prompt, "completion": answer}
+
+
+NO_CALLS = "this model's chat template writes none of this answer's tool calls (it writes the answer the same without them), so the model cannot learn them from it"
+
+
+def _calls_unwritten(before: list, after: list, tools, write, n: int, completion: str) -> bool:
+    """An answer that calls tools, written by a template the same as the
+    answer without its calls: the template wrote none of them (one that
+    takes no tools, as Phi 3.5's and Gemma 3's; DeepSeek V3's and R1's
+    distills' beside an answer's words). Trained so, the model would learn
+    to answer with nothing where the row calls a tool."""
+    if not any(isinstance(m, dict) and m.get("tool_calls") for m in after):
+        return False
+    bare = [{k: v for k, v in m.items() if k != "tool_calls"} for m in after]
+    try:
+        return _written(before, bare, tools, write, n)["completion"] == completion
+    except Exception:  # noqa: BLE001 - it refuses the answer without its calls: it wrote them
+        return False
 
 
 def answer_of(before: list, after: list, tools, render) -> dict:

@@ -354,6 +354,28 @@ class ToolRowTests(unittest.TestCase):
         examples = rows.chat_examples([plain], render)
         self.assertEqual([e["completion"] for e in examples], ["yo<|im_end|>"])
 
+    def test_calls_a_template_does_not_write_are_left_out_and_said_never_learned_as_an_empty_answer(self):
+        def no_calls(messages, tools, add_generation_prompt):
+            """In the shape Phi 3.5's template has: each message's content,
+            nothing of its calls, and no tool's message."""
+            out = "".join(f"<|{m['role']}|>\n{m.get('content') or ''}<|end|>\n" for m in messages if m["role"] != "tool")
+            return out + ("<|assistant|>\n" if add_generation_prompt else "")
+
+        chat = {"messages": TURN["messages"][:4] + [{"role": "assistant", "content": "Then I wait."}], "tools": TURN_TOOLS}
+        # Before: the call's turn trained as an answer of nothing but the
+        # turn's end, so the model learned to say nothing where the row
+        # calls a tool.
+        with self.assertRaises(rows.NoCalls) as err:
+            rows.chat_examples([chat, TURN], no_calls)
+        self.assertIn("writes none of this answer's tool calls", str(err.exception))
+        left: list = []
+        examples = rows.chat_examples([chat, TURN], no_calls, left)
+        self.assertEqual([e["completion"] for e in examples], ["Then I wait.<|end|>"], "the words still train")
+        self.assertEqual([n for n, _ in left], [1, 2, 2], "each answer with calls is left out, its chat's number said")
+        self.assertTrue(all("writes none of this answer's tool calls" in words for _, words in left))
+        # A template that writes its calls is not touched by the check.
+        self.assertEqual(len(rows.chat_examples([chat, TURN], chat_template(False))), 4)
+
     def test_a_template_that_writes_a_chat_two_ways_is_refused_in_words(self):
         calls = {"n": 0}
 
