@@ -205,6 +205,19 @@ CALL_FAMILIES = {
 WANT_CALL = {"market": "BTC", "side": "short"}
 
 
+def probe_texts(tok, render, ends: set[int]) -> dict:
+    """What a family's template writes for the serving process's probe
+    call, and those tokens turned back into text with every special token
+    kept: said when its form is not the one expected."""
+    try:
+        ex = R.answer_of(T.PROBE[:1], T.PROBE[1:], T.PROBE_TOOLS, render)
+        ids = T.answer_ids(tok, ex["prompt"], ex["completion"], ends)
+        return {"written": ex["completion"][:400], "allKept": tok.decode(ids, skip_special_tokens=False)[:400],
+                "specialIn": [tok.convert_ids_to_tokens(i) for i in ids if i in T.special_ids(tok)][:20]}
+    except Exception as err:  # noqa: BLE001 - said as it is
+        return {"error": f"{type(err).__name__}: {str(err)[:200]}"}
+
+
 def served_answer(reader, tok, ends: set[int], ex: dict) -> dict:
     """An example's answer as the serving process reads it when the model
     writes it: its tokens up to where the model is stopped, turned into text
@@ -253,7 +266,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     if reader.form != CALL_FORM.get(name):
-        said(f"its calls are read in the form {reader.form}, not {CALL_FORM.get(name)}: {reader.words}")
+        said(f"its calls are read in the form {reader.form}, not {CALL_FORM.get(name)}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
     # A prompt and a completion as text: the user's turn and the answer.
     [ex], _ = trainer.imitate_rows([PLAIN], path, 4096)
     problem = check_example(tok, ends, ex, served(tok, user), "ZEBRA-7 desk:")
@@ -368,7 +381,7 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     if reader.form != want:
-        out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}")
+        out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
         return out
     problem = tool_chat_round_trip(tok, ends, reader, trainer, path)
     if problem:

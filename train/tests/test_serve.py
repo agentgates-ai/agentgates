@@ -597,7 +597,8 @@ class FormTok:
     drops Mistral's [TOOL_CALLS] or Gemma 4's <|tool_call>."""
 
     MARKS = ["<eos>", "<|user|>", "<|assistant|>", T.TOOL_CALLS, T.ARGS, T.CALL_ID, T.GEMMA_CALL_OPEN, T.GEMMA_CALL_CLOSE, T.GEMMA_QUOTE,
-             "<|channel>", "<channel|>", T.H_START, T.H_END, T.H_MESSAGE, T.H_CHANNEL, T.H_CONSTRAIN, "<|call|>", "<function", "[THINK]", "[/THINK]"]
+             "<|channel>", "<channel|>", T.H_START, T.H_END, T.H_MESSAGE, T.H_CHANNEL, T.H_CONSTRAIN, "<|call|>", "</function>", "<function",
+             "</param>", "<param", "[THINK]", "[/THINK]"]
 
     def __init__(self, form: str, refuse: bool = False):
         self.form, self.refuse = form, refuse

@@ -666,12 +666,12 @@ def read_minimax(text: str, tools: list) -> tuple[str, list[dict], bool]:
 
 # MiniCPM5: <function name="...">, each argument <param name="...">value
 # </param> (a string with <, & or a line in <![CDATA[...]]>; other values as
-# Python writes them), </function>. Its "<function" is a special token, and
-# its tokenizer drops the space after it when tokens become text
-# (<functionname="...">, read 2026-12-18 in the CPU check).
+# Python writes them), </function>. Its "<function", "</function>", "<param"
+# and "</param>" are special tokens; the space after a mark is read whether
+# or not the tokenizer gives it back.
 MINICPM_OPEN = "<function"
 _MINICPM_NAME = re.compile(r'\s*name="([^"]+)">')
-_PARAM = re.compile(r'<param name="([^"]+)">(.*?)</param>', re.S)
+_PARAM = re.compile(r'<param\s*name="([^"]+)">(.*?)</param>', re.S)
 _CDATA = ("<![CDATA[", "]]>")
 
 
@@ -837,7 +837,7 @@ FORMS = {f.name: f for f in (
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
     Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,)),
-    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE) + _THINK_MARKS, opens=(MINICPM_OPEN,)),
+    Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=(MINICPM_OPEN,)),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,)),
     Form("llama3", read_llama3, _THINK_MARKS),
 )}
