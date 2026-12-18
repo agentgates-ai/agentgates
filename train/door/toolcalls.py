@@ -91,6 +91,7 @@ import json
 import keyword
 import re
 import secrets
+import warnings
 from pathlib import Path
 
 from . import rows as R
@@ -504,14 +505,19 @@ def _close_after_a_bracket(text: str, at: int, close: str, form, tools: list) ->
     -1 when none does.
 
     Such an answer is most often no thinking at all, and its closes are its
-    own text or words after it: a call, a call the answer's length cut (its
-    bracket never closes), a call of a tool the chat did not offer, a value
-    a user asked for (JSON, a list as Python writes one). It holds a
-    thinking only where what it begins with is none of those (words that
-    happen to open with a bracket): its first close after that bracket
-    ends it, and the call after the close is read."""
+    own text or words after it: a call (a value, in both forms), a call
+    the answer's length cut (its bracket never closes), a call of a tool
+    the chat did not offer, a value a user asked for (JSON, a list as
+    Python writes one). It holds a thinking only where what it begins with
+    is none of those (words that happen to open with a bracket): its first
+    close after that bracket ends it, and the call after the close is
+    read. What it trades: a thinking nobody opened whose first bracket is
+    a value ([1], ["note"]), or holds an apostrophe, or never closes, is
+    not found, as before this rule; and an answer whose first bracket is
+    nearly a value (JSON's words mixed with Python's, a link) is cut at a
+    close in its later words."""
     lead = len(text) - len(text.lstrip())
-    if text[lead] not in "[{" or _calls_read(form, text, tools):
+    if text[lead] not in "[{":
         return -1
     end = _bracket_end(text, lead)
     if end < 0 or _a_value(text[lead:end], tools):
@@ -732,6 +738,17 @@ def _args_of(value):
     return {} if value is None else value
 
 
+# Python's own reader is given a model's text in two places (_literal and
+# _py_calls), to read it, never to run it. It warns about an escape it
+# does not know ('C:\dir'), and a warning goes to the process's error
+# output, which the door keeps as the serving process's log: a line for
+# each such text of an answer, with characters of the answer in it. A
+# model's text is parsed under a name of its own, and what Python says of
+# a text of that name is not printed.
+_ANSWER = "<a model's answer>"
+warnings.filterwarnings("ignore", category=SyntaxWarning, module=re.escape(_ANSWER))
+
+
 def _skip_quoted(source: str, i: int) -> int:
     """Where a quoted text that begins at source[i] ends (a quote, or three),
     a backslash escaping the character after it."""
@@ -795,7 +812,7 @@ def _literal(text: str):
     if not t or len(t) > 20_000 or _deeper_than(t, 100):
         return None, False
     try:
-        v = ast.literal_eval(t)
+        v = ast.literal_eval(ast.parse(t, filename=_ANSWER, mode="eval"))
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
         return None, False
     if (v is None or isinstance(v, (dict, list, bool))) and _jsonable(v):
@@ -1635,7 +1652,7 @@ def _py_calls(source: str, tools: list) -> list[dict] | None:
         return None
     source, back = _py_placeholders(source.strip(), tools)
     try:
-        node = ast.parse(source, mode="eval").body
+        node = ast.parse(source, filename=_ANSWER, mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     if not isinstance(node, ast.List) or not node.elts:
@@ -1743,9 +1760,10 @@ class Form:
         # (_thinking_close): `pair(text)`, the opening it looks for in this
         # text (a find) and the close that ends it, or None; `stretches`,
         # its own cutting (a form whose calls have no close); `starts`, what
-        # an answer that is itself a call begins with (a form with no
-        # opening mark); `lead`, marks it writes before its first call that
-        # are no words.
+        # an answer that is itself a call, or a value, begins with (a form
+        # with no opening mark: either bracket, whichever its calls use,
+        # _close_after_a_bracket); `lead`, marks it writes before its first
+        # call that are no words.
         self.starts, self.pair, self.stretches, self.lead = starts, pair, stretches, lead
 
 
@@ -1795,9 +1813,9 @@ FORMS = {f.name: f for f in (
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
          opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,)),
     Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches),
-    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[",),
+    Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[", "{"),
          pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None),
-    Form("llama3", read_llama3, _THINK_MARKS, starts=("{", PYTHON_TAG)),
+    Form("llama3", read_llama3, _THINK_MARKS, starts=("{", "[", PYTHON_TAG)),
 )}
 
 

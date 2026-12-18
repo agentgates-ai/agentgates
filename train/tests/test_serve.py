@@ -1503,6 +1503,27 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, text, []), (form, text[:80]))
         read = T.read_answer('[wait(reason="close with </think> here")]', [WAIT], form="pythonic")
         self.assertEqual((read["reasoning"], self.args(read), read["content"]), (None, want_close, ""))
+        # Each piece of that rule (the review's third pass: the suite
+        # passed with any one of them undone). A bracket inside a quoted
+        # text does not end the value; JSON that Python does not read
+        # (true, null) is a value; so are a list as Python writes one and
+        # a list of calls to a tool not offered, each with the close in
+        # the words after it; and either bracket in either form (a JSON
+        # list on Llama 3's way, an object on Llama 4's).
+        for form, text in (("llama3", '{"note": "a brace } in a text"} and the mark </think> after it.'), ("llama3", '{"done": true, "note": null} and the mark </think> after it.'),
+                           ("pythonic", "['a', 'b'] and the mark </think> after it."), ("pythonic", '[other(reason="x")] and the mark </think> after it.'),
+                           ("llama3", '["a </think> b"]'), ("pythonic", '{"note": "close with </think> here"}'), ("llama3", "[1, 2] and the mark </think> after it.")):
+            read = T.read_answer(text, [WAIT], form=form)
+            self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, text, []), (form, text))
+        # Words that open with a bracket: a close inside that bracket is
+        # passed over and the first one after it ends the thinking; space
+        # or lines before the bracket change nothing; either bracket.
+        llama_call = '{"name": "wait", "parameters": {"reason": "x"}}'
+        for form, thinking, call in (("pythonic", "[note: the tag </think> is odd] think first.", '[wait(reason="x")]'), ("llama3", "{braces} are odd.", llama_call),
+                                     ("llama3", "[note] think first.", llama_call), ("pythonic", "{braces} are odd.", '[wait(reason="x")]')):
+            for lead in ("", "\n", "  \n "):
+                read = T.read_answer(f"{lead}{thinking} </think> {call}", [WAIT], form=form)
+                self.assertEqual((read["reasoning"], self.args(read), read["content"]), (thinking, want, ""), (form, lead, thinking))
         # An answer that begins with a call holds no thinking: words after
         # the call that hold a close stay words, and the call is kept (it
         # was lost into a thinking, in every image before).
@@ -1588,6 +1609,21 @@ class CallFormTests(unittest.TestCase):
             # After words too: the call is no thinking's end.
             read = T.read_answer("I wait. " + text, [WAIT], form=form)
             self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want, None, "I wait."), (form, text))
+        # A stretch that reads as no call, where no thinking is open: its
+        # close ends a thinking, as it always did.
+        read = T.read_answer("I could write <tool_call> here.</think>The answer. It ends with </tool_call>.", [WAIT])
+        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), ("I could write <tool_call> here.", "The answer. It ends with </tool_call>.", []))
+        # What that trades, held so a change to it is seen: where no
+        # thinking is open, words that name an opening with a tool's name,
+        # close a thinking nobody opened, and name the closing mark after
+        # it are a call with no arguments, as every released image read
+        # them. These readers take an opening with a name and a close for
+        # a call whatever stands between, the same words with no close of
+        # a thinking in them too; the second model found no rule that
+        # reads both this and a real call with a close between its tags.
+        read = T.read_answer("I might write <function=wait> later.</think> It ends with </function>.", [WAIT])
+        self.assertEqual((self.args(read), read["reasoning"]), ([("wait", {})], None))
+        self.assertEqual(self.args(T.read_answer("I might write <function=wait> later. It ends with </function>.", [WAIT])), [("wait", {})])
         # The call such a thinking goes straight to, its arguments holding
         # a close, is still read whole in these readers.
         read = T.read_answer("Funding is crowded.<function=wait>\n<parameter=reason>\nclose with </think> here\n</parameter>\n</function>", [WAIT], opened=True)
@@ -1864,6 +1900,20 @@ class CallFormTests(unittest.TestCase):
         render = T.template_render(tok)
         self.assertTrue(render.text_args)
         self.assertEqual(T.reader_for(tok, render, {tok.eos_token_id}).form, "qwen")
+
+    def test_pythons_own_reader_prints_nothing_of_a_models_text(self):
+        # Python warns about an escape it does not know in a text it is
+        # given to read ('C:\dir'), on the process's error output, which
+        # the door keeps as the serving process's log: a line for each such
+        # text of an answer (the second model's review; Python 3.12 on).
+        code = ("import sys, json; sys.path.insert(0, sys.argv[1]); from door import toolcalls as T; tool = [json.loads(sys.argv[2])]; "
+                "r = T.read_answer(sys.argv[3], tool, form='pythonic'); T.read_answer(sys.argv[4], [], form='llama3'); "
+                "T.read_answer(sys.argv[5], tool, form='pythonic'); print(len(r['tool_calls']))")
+        import subprocess
+        texts = ["[wait(reason='C:\\dir </think>')]", "{'path': 'C:\\dir'} and </think> after", "<|tool_call_start|>[wait(reason='C:\\qir')]<|tool_call_end|>"]
+        self.assertTrue(all("\\d" in t or "\\q" in t for t in texts))
+        run = subprocess.run([sys.executable, "-I", "-c", code, str(HERE.parent), json.dumps(WAIT)] + texts, capture_output=True, text=True, timeout=120)
+        self.assertEqual((run.stdout.strip(), run.stderr), ("1", ""))
 
     def test_no_answer_keeps_a_reader_busy(self):
         # The second model's review: one GLM answer of 3,000 values left
