@@ -423,11 +423,41 @@ class ServeTests(ServeCase):
         time.sleep(4)  # past the stand-in's "ready"
         self.assertEqual(self.serving()["state"], "stopped")
         self.assertIsNone(self.door.serving.busy())
-        # The process is ended and let go; on a busy machine that took more
-        # than the 4 seconds above once (a run on GitHub, 2026-12-18).
+        # The process is ended and let go. (Twice on GitHub, 2026-12-18, it
+        # was not: the stop had come before the process was put on the
+        # door, which then kept it, ended, as its own. Not a slow machine,
+        # as first thought: test_a_stop_before_the_process_is_the_doors.)
         end = time.time() + 20
         while time.time() < end and self.door.serving.proc is not None:
             time.sleep(0.1)
+        self.assertIsNone(self.door.serving.proc)
+
+    def test_a_stop_before_the_process_is_the_doors(self):
+        # A stop that comes after the state turned to loading and before
+        # the serving process is started: the process is ended by the one
+        # that started it and never becomes the door's (it stayed there,
+        # ended, until the next model was served). The stop is set where
+        # the door starts the process, so the order is this one every time.
+        from door import serving as SV
+        os.environ["FAKE_SERVE"] = "slow_load"
+        launch, seen = SV.Serving._launch, {}
+
+        def stopped_first(serving, command, env, stopping, timeout):
+            status, body = self.call("DELETE", "/serve")
+            seen["stop"] = (status, body["serving"]["state"])
+            return launch(serving, command, env, stopping, timeout)
+
+        SV.Serving._launch = stopped_first
+        try:
+            self.post("/serve", {"model": "toy-1b"})
+            end = time.time() + 20
+            while time.time() < end and "stop" not in seen:
+                time.sleep(0.05)
+            time.sleep(1)
+        finally:
+            SV.Serving._launch = launch
+        self.assertEqual(seen.get("stop"), (200, "stopped"))
+        self.assertEqual(self.serving()["state"], "stopped")
         self.assertIsNone(self.door.serving.proc)
 
     def test_a_hung_answer_ends_the_process_and_says_so_not_another_reason(self):

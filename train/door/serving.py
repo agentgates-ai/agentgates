@@ -628,10 +628,15 @@ class Serving:
                 mine.put(None)
 
         threading.Thread(target=pump, name="serve-out", daemon=True).start()
-        # A stop sees the process here and ends it, or this sees the stop.
+        # A stop sees the process here and ends it, or this sees the stop
+        # and ends it itself, never having put it here: a stop that came
+        # between the state turning to loading and this line found no
+        # process to end, and the one put here after it stayed, ended, as
+        # the door's own until the next model was served.
         with self.lock:
-            self.proc, self.lines, self.waiters, self.ended = proc, lines, waiters, ended
             stopped = stopping.is_set()
+            if not stopped:
+                self.proc, self.lines, self.waiters, self.ended = proc, lines, waiters, ended
         if stopped:
             self._kill(proc)
             return proc, None
