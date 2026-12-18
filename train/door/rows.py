@@ -35,6 +35,7 @@ writes a chat unless it is asked to think.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
@@ -206,6 +207,30 @@ def carries_thinking(messages) -> bool:
     return any(_thinking_of(m) is not None for m in messages)
 
 
+_REASONING_PROBE = "AGENTGATESREASONINGPROBE"
+
+
+@functools.lru_cache(maxsize=16)
+def _writes_reasoning(render) -> bool:
+    """Whether a template writes an answer's "reasoning_content" (Qwen3's,
+    Qwen3.5's and on, GLM's); some of them read thinking from there alone."""
+    try:
+        text = render([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y", "reasoning_content": _REASONING_PROBE}], None, False, True)
+    except Exception:  # noqa: BLE001 - a template that takes no thinking switch writes none
+        return False
+    return _REASONING_PROBE in text
+
+
+def _reasoning_apart(m: dict) -> dict:
+    """An answer whose words hold its thinking, the thinking moved to
+    "reasoning_content" (the words after </think> its content)."""
+    content = m.get("content")
+    if m.get("role") != "assistant" or isinstance(m.get("reasoning_content"), str) or not isinstance(content, str) or THINK_CLOSE not in content:
+        return m
+    return {**m, "reasoning_content": content.split(THINK_CLOSE)[0].split(THINK_OPEN)[-1].strip("\n"),
+            "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
+
+
 def _answer(before: list, after: list, tools, render, n: int, thinking: bool | None = None) -> dict:
     """What the model reads before an answer and what it writes, both by its
     own chat template, as the serving process writes the chat: {"prompt":
@@ -220,6 +245,10 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     model would otherwise learn to answer inside its thinking."""
     if thinking is None:
         thinking = carries_thinking(after)
+    if thinking and _writes_reasoning(render):
+        # Its thinking where the template reads it (Qwen3.5 and on read none
+        # from an answer's words).
+        after = [_reasoning_apart(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
     prompt, answer = example["prompt"], example["completion"]

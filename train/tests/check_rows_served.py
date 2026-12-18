@@ -161,6 +161,10 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
 # text where the door gives every template an object, as Qwen3.6 and Qwen3.8
 # need). Any other refusal is a problem.
 REFUSE_TOOL_CHAT = {"gemma3", "gemma4", "r1-distill"}
+# Families whose call form the door reads back (Qwen's JSON in <tool_call>,
+# Qwen3.6's and Qwen3.8's <function=...>): only those served models' calls
+# reach the caller as calls today. Others train as written and are said.
+READS_CALLS = {"qwen3", "qwen3-2507", "qwen3.5", "qwen3-moe", "qwq"}
 
 
 def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
@@ -236,12 +240,13 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             opened = tok.decode(first["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN)
             read = T.read_answer(tok.decode(first["input_ids"][k:], skip_special_tokens=True), TOOLS, opened)
             calls = read["tool_calls"]
-            if len(calls) != 1 or calls[0]["function"]["name"] != "open_position" or json.loads(calls[0]["function"]["arguments"]) != {"market": "BTC", "side": "short"}:
+            reads = len(calls) == 1 and calls[0]["function"]["name"] == "open_position" and json.loads(calls[0]["function"]["arguments"]) == {"market": "BTC", "side": "short"}
+            if name in READS_CALLS and not reads:
                 said(f"a chat with tools: the call the model learns reads back as {calls}")
             problem = check_example(tok, ends, last, served(tok, TOOL_CHAT["messages"][:4], TOOLS), "ZEBRA-7 desk:")
             if problem:
                 said(f"a chat with tools: {problem}")
-            out["toolChat"] = f"{len(examples)} examples, the call read back"
+            out["toolChat"] = f"{len(examples)} examples" + (", the call read back by the door" if reads else ", its call form one the door does not read")
     # A pair: the user's turn and two answers.
     [pair], _ = trainer.preference_rows([PAIR], path, 4096)
     want = served(tok, user)

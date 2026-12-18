@@ -174,8 +174,17 @@ def served_example(tok, prompt: str, completion: str) -> tuple[list[int], int, b
     its prompt's tokens are exactly the served prompt's: a tokenizer may join
     the answer's first word to the prompt's last.)"""
     prompt_ids = tok(prompt, add_special_tokens=False)["input_ids"]
-    ids = tok(prompt + end_with_eos(tok, completion), add_special_tokens=False)["input_ids"]
+    answer = end_with_eos(tok, completion)
+    ids = tok(prompt + answer, add_special_tokens=False)["input_ids"]
     k = shared_start(prompt_ids, ids)
+    if k < len(prompt_ids):
+        # The tokenizer joins the answer's first characters to the prompt's
+        # last (a newline after QwQ's "<think>\n"): the served prompt's own
+        # tokens, then the answer's, where they write the same text.
+        alone = tok(answer, add_special_tokens=False)["input_ids"]
+        same = lambda t: tok.decode(t, skip_special_tokens=False, clean_up_tokenization_spaces=False)  # noqa: E731
+        if same(prompt_ids + alone) == same(ids):
+            return prompt_ids + alone, len(prompt_ids), True
     return ids, k, k == len(prompt_ids)
 
 
