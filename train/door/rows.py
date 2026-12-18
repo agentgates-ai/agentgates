@@ -308,8 +308,9 @@ def _calls_unwritten(before: list, after: list, tools, write, n: int, completion
     """What a template leaves out of an answer's tool calls, in words, or
     None when it writes them. NO_CALLS: it writes the answer the same
     without its calls (a template that takes no tools, as Phi 3.5's and
-    Gemma 3's; DeepSeek V3's and R1's distills'): trained so, the model
-    would learn to answer with nothing where the row calls a tool.
+    Gemma 3's; DeepSeek V3's and R1's distills', which write calls only
+    beside a content that is null, a field transformers drops): trained so,
+    the model would learn to answer with nothing where the row calls a tool.
     NOT_EVERY_CALL: it writes a turn of several calls the same without the
     last (gpt-oss's writes a turn's first call alone): the model would
     learn to make fewer calls than the row."""

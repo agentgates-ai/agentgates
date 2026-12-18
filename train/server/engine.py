@@ -266,9 +266,9 @@ class Served:
         eos = gen.eos_token_id
         ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
         self.eos = sorted(i for i in ids if isinstance(i, int))
-        # How its chats are written (an assistant's calls in the shape its
-        # own chat template takes them) and how its answers are read: the
-        # call form that template writes, its marks kept when its tokens are
+        # How its chats are written (a call's arguments the way its own
+        # chat template takes them) and how its answers are read: the call
+        # form that template writes, its marks kept when its tokens are
         # turned into text.
         self.render = T.template_render(self.tokenizer)
         self.reader = T.reader_for(self.tokenizer, self.render, self.eos)

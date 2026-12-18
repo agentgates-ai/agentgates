@@ -35,7 +35,7 @@ family's template read at its revision, 2026-12-13 and 2026-12-18):
   minicpm   MiniCPM5: <function name="open_position"><param name="market">BTC</param></function>
   deepseek  DeepSeek V3.1, V3.2 Exp: <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>open_position
               <｜tool▁sep｜>{"market": "BTC"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>
-            DeepSeek V3, V3 0324, R1, R1 0528 and R1's distills: between the same marks,
+            DeepSeek V3 0324, R1 and R1 0528: between the same marks,
               function<｜tool▁sep｜>open_position, a line, then the arguments inside
               ```json and ```
 
@@ -47,11 +47,14 @@ with special tokens (Mistral's [TOOL_CALLS], Gemma 4's <|tool_call>,
 gpt-oss's channels), which turning tokens into text drops unless they are
 kept: the form names the ones it keeps.
 
-How a template takes an assistant's calls is found from it the same way
-(call_shape): most read a call's arguments as an object; DeepSeek's join
-them as text, and an object stops them, so they get the object's JSON text;
-DeepSeek V3's and R1's distills' write a turn's calls only when the turn has
-no content at all, so a turn of calls with no words goes to them with none.
+How a template takes a call's arguments is found from it the same way
+(call_shape): most read them as an object; DeepSeek's join them as text, and
+an object stops them, so they get the object's JSON text. DeepSeek V3's and
+R1's distills' templates write a turn's calls only when the turn's content
+is there and null, and transformers hands a template no field whose value is
+null (it drops it before the template reads the chat: 5.25 and 5.26, read
+2026-12-18), so they write no call: a model on one of them is trained and
+served without tool calls, and both logs say so.
 
 A value written as text (the XML forms, GLM's, Llama 4's) is read back by
 the type the tool's own parameters name (a number, a whole number, true or
@@ -237,7 +240,7 @@ def _args_text(args: dict) -> str:
         return json.dumps({"arguments": str(args)}, ensure_ascii=False)
 
 
-def template_messages(messages: list[dict], text_args: bool = False, null_content: bool = False) -> list[dict]:
+def template_messages(messages: list[dict], text_args: bool = False) -> list[dict]:
     """The messages as the models' chat templates read them: an assistant's
     call arguments as an object (Qwen3.6 and Qwen3.8 walk them as one), each
     call's id and each tool answer's as nine letters and digits, the same id
@@ -250,12 +253,11 @@ def template_messages(messages: list[dict], text_args: bool = False, null_conten
     one, and Gemma 4's names a tool's answer by its call's id. An id that is
     a whole number is read as its digits (id_text).
 
-    Two things a template may need another way, each found from the
-    template itself (call_shape). `text_args`: a call's arguments as that
-    object's JSON text, for a template that joins them as text (DeepSeek's:
-    an object stops them). `null_content`: a turn of calls with no words
-    goes with no content (None), for a template that writes a turn's calls
-    only so (DeepSeek V3's, R1's distills')."""
+    `text_args`: a call's arguments as that object's JSON text, for a
+    template that joins them as text (DeepSeek's: an object stops them);
+    found from the template itself (call_shape). No message goes with a
+    field whose value is null: transformers drops such a field before the
+    template reads the chat."""
     out = []
     given: list[str] = []
     for n, m in enumerate(messages):
@@ -279,8 +281,6 @@ def template_messages(messages: list[dict], text_args: bool = False, null_conten
                 call["id"] = call_id9(cid) if cid else f"c{n % 10000:04d}{k % 10000:04d}"
                 calls.append(call)
             item["tool_calls"] = calls
-            if null_content and not item["content"].strip():
-                item["content"] = None
             # The ids the tool answers after this message name are theirs;
             # the rest go, in order, to the answers that name none.
             named = set()
@@ -1025,13 +1025,13 @@ def read_minicpm(text: str, tools: list, ended: bool = True) -> tuple[str, list[
 
 # DeepSeek: <｜tool▁calls▁begin｜>, each call between <｜tool▁call▁begin｜> and
 # <｜tool▁call▁end｜>, then <｜tool▁calls▁end｜>. Inside a call, V3.1 and V3.2
-# Exp write the name, <｜tool▁sep｜> and the arguments as JSON; V3, V3 0324,
-# R1, R1 0528 and R1's distills write the call's type (function),
-# <｜tool▁sep｜>, the name, a line, and the arguments as JSON inside ```json
-# and ```. The bars are U+FF5C and the joints U+2581, as these tokenizers
-# hold them. V3's, R1's and the distills' templates leave the group's
-# opening or its close out in some chats, so a call is read by its own two
-# marks, and the group's marks beside calls that were read are no words.
+# Exp write the name, <｜tool▁sep｜> and the arguments as JSON; V3 0324, R1
+# and R1 0528 write the call's type (function), <｜tool▁sep｜>, the name, a
+# line, and the arguments as JSON inside ```json and ```. The bars are
+# U+FF5C and the joints U+2581, as these tokenizers hold them. R1's template
+# leaves the group's opening out of a chat's later turns of calls, so a call
+# is read by its own two marks, and the group's marks beside calls that were
+# read are no words.
 DS_CALLS_OPEN, DS_CALLS_CLOSE = "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"
 DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP = "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>", "<｜tool▁sep｜>"
 _FENCE = "```"
@@ -1312,44 +1312,39 @@ PROBE = [{"role": "user", "content": "BTC moved 2% in the hour. Decide with your
                                                                 "function": {"name": "open_position", "arguments": json.dumps(PROBE_ARGS)}}]}]
 
 
-# How a chat template may take an assistant's calls: (their arguments as
-# JSON text, a turn of calls with no words with no content). Tried in this
-# order; the first is how every template was given a call before.
-SHAPES = ((False, False), (True, False), (False, True), (True, True))
-
-
-def call_shape(tokenizer) -> tuple[bool, bool]:
-    """How this tokenizer's chat template takes an assistant's calls
-    (template_messages' text_args and null_content), found from the template
-    itself: the first of SHAPES under which it writes the probe call into
-    the chat, the arguments not as Python prints an object (a template that
-    prints them as they come was written for text). A template that writes
-    the call under none of them, or refuses each, keeps the first: an
-    object, and empty text. Never raises."""
-    for text_args, null_content in SHAPES:
+def call_shape(tokenizer) -> bool:
+    """Whether this tokenizer's chat template is given a call's arguments
+    as JSON text (template_messages' text_args), found from the template
+    itself. An object, as every template was given a call before, when it
+    writes the probe call into the chat so, the arguments not as Python
+    prints an object (a template that prints them as they come was written
+    for text); else text, when it writes the call so. A template that
+    writes the call neither way, or refuses both, keeps the object. Never
+    raises."""
+    for text_args in (False, True):
         try:
-            text = tokenizer.apply_chat_template(template_messages(PROBE, text_args, null_content), tools=PROBE_TOOLS, add_generation_prompt=False,
+            text = tokenizer.apply_chat_template(template_messages(PROBE, text_args), tools=PROBE_TOOLS, add_generation_prompt=False,
                                                  tokenize=False, enable_thinking=False)
         except Exception:  # noqa: BLE001 - not how this template takes a call
             continue
         if isinstance(text, str) and PROBE_ARGS["note"] in text and "'margin_usd': 20.5" not in text:
-            return text_args, null_content
-    return SHAPES[0]
+            return text_args
+    return False
 
 
 def template_render(tokenizer):
     """The chat as the serving process and the trainer write it with a
     tokenizer's own chat template (rows' render): its messages as this
-    template reads them (template_messages, an assistant's calls in the
-    shape call_shape finds, once, here), thinking off unless asked. The
-    shape is kept on the function (text_args, null_content)."""
-    text_args, null_content = call_shape(tokenizer)
+    template reads them (template_messages, a call's arguments the way
+    call_shape finds, once, here), thinking off unless asked. What it found
+    is kept on the function (text_args)."""
+    text_args = call_shape(tokenizer)
 
     def render(messages, tools, add_generation_prompt: bool, thinking: bool = False) -> str:
-        return tokenizer.apply_chat_template(template_messages(messages, text_args, null_content), tools=tools, add_generation_prompt=add_generation_prompt,
+        return tokenizer.apply_chat_template(template_messages(messages, text_args), tools=tools, add_generation_prompt=add_generation_prompt,
                                              tokenize=False, enable_thinking=thinking)
 
-    render.text_args, render.null_content = text_args, null_content
+    render.text_args = text_args
     return render
 
 
@@ -1410,7 +1405,7 @@ class Reader:
     def __init__(self, tokenizer, form: str | None, keep: set[int], special: set[int], words: str, tools_listed: bool | None = None):
         self.tokenizer, self.form, self.keep, self.special, self.words = tokenizer, form, keep, special, words
         # Whether its chat template writes a chat's tools into the prompt
-        # (None: not found). DeepSeek's write none: the model knows its
+        # (None: not found). DeepSeek's write none: such a model knows its
         # tools from its training and its system message alone.
         self.tools_listed = tools_listed
         if tools_listed is False:

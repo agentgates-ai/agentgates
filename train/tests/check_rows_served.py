@@ -30,14 +30,17 @@ families are held to their calls alone (tokenizer and template, no
 weights): GLM-4.7 Flash, GLM-5.3 Flash, GLM-5.3, Gemma 4 31B, gpt-oss,
 Llama 3.1, Llama 4, Ministral 3, Mistral Small 4, LFM2.5, MiniMax M2,
 MiniCPM5, Nemotron 3 Super and Granite 4.1; and DeepSeek's seven templates
-(Train your AI session 25): they join a call's arguments as text, so the
-door gives them text, and write no list of a chat's tools.
+(Train your AI session 25). They join a call's arguments as text, so the
+door gives them text, and write no list of a chat's tools. Five write a
+call the door reads back (V3.1, V3.2 Exp, V3 0324, R1, R1 0528); V3's and
+R1's distills' write one only beside a content that is null, a field
+transformers drops before a template reads the chat, so they write none.
 
-A chat that calls tools twice, and a turn of two calls, are run through each
-family's template too, and what each makes of them is printed: a loop of
-calls is how an agent uses its tools. A template that writes no calls
-(Phi 3.5's) leaves a call's answer out and says so; it trained it as an
-answer of nothing.
+A chat that calls its tool twice, and a turn of two calls, are run through
+each family's template too, and what each makes of them is printed and
+held: a loop of calls is how an agent uses its tools. A template that
+writes no calls (Phi 3.5's, DeepSeek V3's, R1's distills') leaves a call's
+answer out and says so; it trained it as an answer of nothing.
 
 Then, on the tiny Qwen3 with its random weights: TRL's SFT and DPO trainers
 take the examples as they are (each input id and label, each pair's ids)
@@ -193,22 +196,18 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
 # Families whose template refuses the check's chat with tools when it is
 # served too (their own rule: Gemma 3's takes no tool's message). Gemma 4's
 # refused a tool's answer whose call had no id; calls take ids by their
-# place since Train your AI session 24. DeepSeek R1's distills' joins a
-# call's arguments as text and stopped on the object the door gave every
-# template; it is given text since session 25. Any other refusal is a
-# problem.
+# place since Train your AI session 24. Any other refusal is a problem.
 REFUSE_TOOL_CHAT = {"gemma3", "gemma4"}
 # The form each family's template writes a call in, as the serving process
 # finds it when the model is loaded (toolcalls.reader_for): None where its
-# template writes no call (Phi 3.5, Gemma 3).
+# template writes no call (Phi 3.5, Gemma 3; DeepSeek R1's distills', which
+# writes one only beside a content that is null, a field transformers drops).
 CALL_FORM = {"qwen3": "qwen", "qwen3-2507": "qwen", "qwen3.5": "qwen", "qwen3-moe": "qwen", "llama3.2": "llama3", "mistral0.3": "mistral",
-             "phi3.5": None, "gemma3": None, "gemma4": "gemma4", "glm4.5": "glm", "glm5": "glm", "qwq": "qwen", "r1-distill": "deepseek"}
-# How each family's template takes an assistant's calls (toolcalls.call_shape:
-# their arguments as text, a turn of calls with no words with no content).
-# Every family not named here: an object, and empty text.
-CALL_SHAPE = {"r1-distill": (True, True), "deepseek-r1-distill-llama": (True, True), "deepseek-v3": (True, True),
-              "deepseek-v3.1": (True, False), "deepseek-v3.2-exp": (True, False), "deepseek-r1-0528-qwen3": (True, False),
-              "deepseek-v3-0324": (True, False), "deepseek-r1": (True, False)}
+             "phi3.5": None, "gemma3": None, "gemma4": "gemma4", "glm4.5": "glm", "glm5": "glm", "qwq": "qwen", "r1-distill": None}
+# The families whose template is given a call's arguments as text
+# (toolcalls.call_shape): DeepSeek's that write a call. Every other family's
+# is given an object.
+TEXT_ARGS = {"deepseek-v3.1", "deepseek-v3.2-exp", "deepseek-r1-0528-qwen3", "deepseek-v3-0324", "deepseek-r1"}
 # The families whose template writes no list of a chat's tools (DeepSeek's,
 # and the two that take no tools).
 NO_TOOLS_LISTED = {"phi3.5", "gemma3", "r1-distill", "deepseek-r1-distill-llama", "deepseek-v3", "deepseek-v3.1", "deepseek-v3.2-exp",
@@ -237,8 +236,10 @@ CALL_FAMILIES = {
     "deepseek-r1-0528-qwen3": ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "6e8885a6ff5c1dc5201574c8fd700323f23c25fa", "deepseek"),
     "deepseek-v3-0324": ("deepseek-ai/DeepSeek-V3-0324", "e9b33add76883f293d6bf61f6bd89b497e80e335", "deepseek"),
     "deepseek-r1": ("deepseek-ai/DeepSeek-R1", "56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad", "deepseek"),
-    "deepseek-v3": ("deepseek-ai/DeepSeek-V3", "e815299b0bcbac849fa540c768ef21845365c9eb", "deepseek"),
-    "deepseek-r1-distill-llama": ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "6a6f4aa4197940add57724a7707d069478df56b1", "deepseek"),
+    # These two write no call (as R1's distill on Qwen above): held to
+    # leaving a call's answer out and saying so.
+    "deepseek-v3": ("deepseek-ai/DeepSeek-V3", "e815299b0bcbac849fa540c768ef21845365c9eb", None),
+    "deepseek-r1-distill-llama": ("deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "6a6f4aa4197940add57724a7707d069478df56b1", None),
 }
 WANT_CALL = {"market": "BTC", "side": "short"}
 # A chat that calls its tool twice, each call after what the last one gave
@@ -270,17 +271,17 @@ def probe_texts(tok, render, ends: set[int]) -> dict:
 
 def shape_texts(tok) -> dict:
     """What a family's template makes of the probe call given each way the
-    door can give it one (toolcalls.SHAPES): its text after the user's turn,
-    or its refusal. Said when its shape is not the one expected."""
+    door can give it its arguments (an object, text): its text after the
+    user's turn, or its refusal. Said when it is not given them the way
+    expected."""
     out = {}
-    for text_args, null_content in T.SHAPES:
-        key = f"argumentsAsText={text_args},noContentBesideCalls={null_content}"
+    for text_args in (False, True):
         try:
-            text = tok.apply_chat_template(T.template_messages(T.PROBE, text_args, null_content), tools=T.PROBE_TOOLS, add_generation_prompt=False,
+            text = tok.apply_chat_template(T.template_messages(T.PROBE, text_args), tools=T.PROBE_TOOLS, add_generation_prompt=False,
                                            tokenize=False, enable_thinking=False)
-            out[key] = text.split("Decide with your tools.")[-1][:300]
+            out["text" if text_args else "object"] = text.split("Decide with your tools.")[-1][:300]
         except Exception as err:  # noqa: BLE001 - said as it is
-            out[key] = f"{type(err).__name__}: {str(err)[:200]}"
+            out["text" if text_args else "object"] = f"{type(err).__name__}: {str(err)[:200]}"
     return out
 
 
@@ -325,13 +326,13 @@ def loops(tok, ends: set[int], reader, trainer, path: str) -> dict:
 # What a family's own template does not write of those two chats, each read
 # in its template and seen in this check's print. Llama 3's templates take
 # one call a turn, and say so. gpt-oss's writes a turn's first call alone
-# and says nothing: the turn is left out and said. DeepSeek V3's, R1's and
-# R1's distills' write a chat's second turn of calls without its opening
-# marks, where their prompt ends another way: that answer is left out and
-# said, the chat's other answers kept.
+# and says nothing: the turn is left out and said. DeepSeek R1's writes a
+# chat's second turn of calls without its opening marks, where its prompt
+# ends another way: that answer is left out and said, the chat's other
+# answers kept.
 LOOP_KNOWN = {
     "llama3.2": {"twoCallsInATurn"}, "llama3.1": {"twoCallsInATurn"}, "gpt-oss": {"twoCallsInATurn"},
-    "r1-distill": {"twoTurnsOfCalls"}, "deepseek-r1-distill-llama": {"twoTurnsOfCalls"}, "deepseek-v3": {"twoTurnsOfCalls"}, "deepseek-r1": {"twoTurnsOfCalls"},
+    "deepseek-r1": {"twoTurnsOfCalls"},
 }
 
 
@@ -359,6 +360,23 @@ def loop_problems(name: str, got: dict) -> list[str]:
     if name == "gpt-oss" and not (isinstance(pair, dict) and pair["leftOut"] == 1 and len(pair["readBack"]) == 1 and isinstance(pair["readBack"][0], str)):
         problems.append(f"a turn of two calls on a template that writes the first alone: the turn is left out and said, never trained as one call: {json.dumps(pair)}")
     return problems
+
+
+def no_calls_trip(tok, trainer, path: str) -> str | None:
+    """A chat with tools on a template that writes no calls: the call's
+    answer is left out and said (it trained as an answer of nothing), and
+    the words after the tool's answer still train. None when it holds."""
+    try:
+        examples, record = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
+    except SystemExit as err:
+        return f"a chat with tools on a template that writes no calls stopped the job: {err}"
+    texts = []
+    for e in examples:
+        k = sum(1 for l in e["labels"] if l == -100)
+        texts.append(words_of(tok, e["input_ids"][:k], e["input_ids"][k:]))
+    if record["refused"] != 1 or len(examples) != 1 or not texts[0].startswith("ZEBRA-7 desk:"):
+        return f"a chat with tools on a template that writes no calls: {record}, answers {[t[:40] for t in texts]}"
+    return None
 
 
 def tool_chat_round_trip(tok, ends: set[int], reader, trainer, path: str) -> str | None:
@@ -465,16 +483,11 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
         if name not in REFUSE_TOOL_CHAT:
             said(f"a chat with tools is refused when it is served: {str(err)[:200]}")
     if not takes and not refused:
-        # A template that writes no calls: the call's answer is left out and
-        # said (it trained as an answer of nothing), the words still train.
-        try:
-            examples, record = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
-            texts = [words_of(tok, e["input_ids"][:sum(1 for l in e["labels"] if l == -100)], e["input_ids"][sum(1 for l in e["labels"] if l == -100):]) for e in examples]
-            if record["refused"] != 1 or len(examples) != 1 or not texts[0].startswith("ZEBRA-7 desk:"):
-                said(f"a chat with tools on a template that writes no calls: {record}, answers {[t[:40] for t in texts]}")
+        problem = no_calls_trip(tok, trainer, path)
+        if problem:
+            said(problem)
+        else:
             out["toolChat"] = "its template writes no calls: the call's answer left out and said, the words trained"
-        except SystemExit as err:
-            said(f"a chat with tools on a template that writes no calls stopped the job: {err}")
     if takes:
         try:
             examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
@@ -528,6 +541,13 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     if reader.form != want:
         out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
         return out
+    if want is None:
+        problem = no_calls_trip(tok, trainer, path)
+        if problem:
+            out["problems"].append(problem)
+        else:
+            out["toolChat"] = "its template writes no calls: the call's answer left out and said, the words trained"
+        return out
     problem = tool_chat_round_trip(tok, ends, reader, trainer, path)
     if problem:
         out["problems"].append(problem)
@@ -539,12 +559,11 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
 
 
 def shape_and_tools(name: str, render, reader, out: dict) -> None:
-    """How this family's template takes a call and whether it lists a
-    chat's tools, as the door finds both from the template."""
-    shape = (render.text_args, render.null_content)
-    out["callShape"] = {"argumentsAsText": shape[0], "noContentBesideCalls": shape[1]}
-    if shape != CALL_SHAPE.get(name, (False, False)):
-        out["problems"].append(f"its template is given a call in the shape {shape}, not {CALL_SHAPE.get(name, (False, False))}: {json.dumps(shape_texts(reader.tokenizer))}")
+    """How this family's template is given a call's arguments and whether
+    it lists a chat's tools, as the door finds both from the template."""
+    out["argumentsAsText"] = render.text_args
+    if render.text_args is not (name in TEXT_ARGS):
+        out["problems"].append(f"its template is given a call's arguments as text: {render.text_args}, not {name in TEXT_ARGS}: {json.dumps(shape_texts(reader.tokenizer))}")
     out["toolsListed"] = reader.tools_listed
     if reader.tools_listed is not (name not in NO_TOOLS_LISTED):
         out["problems"].append(f"its template lists a chat's tools: {reader.tools_listed}, not {name not in NO_TOOLS_LISTED}")

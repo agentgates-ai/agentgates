@@ -578,29 +578,29 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(T.template_messages(served)[1]["tool_calls"][0]["id"], out[1]["tool_calls"][0]["id"])
         self.assertEqual(T.template_messages(served)[2]["tool_call_id"], out[2]["tool_call_id"])
 
-    def test_a_template_that_joins_arguments_as_text_gets_text_and_one_that_wants_no_content_gets_none(self):
+    def test_a_template_that_joins_arguments_as_text_gets_text_and_no_message_goes_with_a_null_field(self):
         chat = [{"role": "user", "content": "go"},
                 {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "wait", "arguments": "{\"reason\":\"x\",  \"minutes\": 5}"}},
                                                                        {"id": "c2", "type": "function", "function": {"name": "wait", "arguments": {"reason": "caf\u00e9"}}},
                                                                        {"id": "c3", "type": "function", "function": {"name": "wait", "arguments": "not json"}}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "ok"},
                 {"role": "assistant", "content": "Waiting.", "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "wait", "arguments": {}}}]},
-                {"role": "assistant", "content": " \n", "tool_calls": [{"id": "c5", "type": "function", "function": {"name": "wait", "arguments": {}}}]},
                 {"role": "assistant", "content": None}]
         # As text: the object's JSON, written one way whatever the row's own
         # spacing, letters outside ASCII as they are.
         out = T.template_messages(chat, text_args=True)
         self.assertEqual([c["function"]["arguments"] for c in out[1]["tool_calls"]],
                          ['{"reason": "x", "minutes": 5}', '{"reason": "caf\u00e9"}', '{"arguments": "not json"}'])
-        self.assertEqual(out[1]["content"], "", "its content is still text")
         self.assertEqual(out[3]["tool_calls"][0]["function"]["arguments"], "{}")
-        # No content: only for a turn of calls with no words.
-        out = T.template_messages(chat, null_content=True)
-        self.assertEqual([m["content"] for m in out], ["go", None, "ok", "Waiting.", None, ""])
-        self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"reason": "x", "minutes": 5})
-        # Neither asked: as every template was given a chat before.
-        self.assertEqual(T.template_messages(chat), T.template_messages(chat, False, False))
-        self.assertEqual(T.template_messages(chat)[1]["content"], "")
+        # Not asked: an object, as every template was given a call before.
+        self.assertEqual(T.template_messages(chat), T.template_messages(chat, False))
+        self.assertEqual(T.template_messages(chat)[1]["tool_calls"][0]["function"]["arguments"], {"reason": "x", "minutes": 5})
+        # No field goes to a template with a null value, either way:
+        # transformers drops such a field before the template reads the chat.
+        for text_args in (False, True):
+            for m in T.template_messages(chat, text_args):
+                self.assertTrue(all(v is not None for v in m.values()), m)
+            self.assertEqual([m["content"] for m in T.template_messages(chat, text_args)], ["go", "", "ok", "Waiting.", ""])
 
     def test_a_base_is_asked_by_name_only_under_an_adapter(self):
         msgs = {"messages": [{"role": "user", "content": "hi"}]}
@@ -724,18 +724,58 @@ class DeepSeekTok(FormTok):
     "v3.1" (DeepSeek V3.1, V3.2 Exp): the name, the mark, the arguments; a
     prompt that closes the thinking; no new turn begun after a tool's answer.
 
-    "r1-distill" (DeepSeek V3, R1's distills): a turn's calls written only
-    when its content is None; the call's type, the mark, the name, and the
-    arguments inside ```json; a turn of one call left without the group's
-    close and without the end; a chat's later turn of calls without its
-    opening marks; a prompt that opens the thinking."""
+    "r1" (DeepSeek R1): the call's type, the mark, the name, and the
+    arguments inside ```json; a prompt that opens the thinking; a chat's
+    later turn of calls without its opening marks.
+
+    "r1-distill" (DeepSeek V3, R1's distills): R1's way of writing a call,
+    but a turn's calls written only when its content is there and None.
+
+    As transformers does before a template reads a chat (5.25 and 5.26,
+    read 2026-12-18), a field whose value is None is dropped: a template
+    that then reads it stops, as Jinja stops on a field that is not there."""
 
     def __init__(self, kind: str):
         super().__init__("deepseek")
         self.kind = kind
 
     def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
-        return self.v31(messages, add_generation_prompt) if self.kind == "v3.1" else self.r1_distill(messages, add_generation_prompt)
+        messages = [{k: v for k, v in m.items() if v is not None} for m in messages]
+        return {"v3.1": self.v31, "r1": self.r1, "r1-distill": self.r1_distill}[self.kind](messages, add_generation_prompt)
+
+    def r1(self, messages, generation_prompt):
+        out = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        is_first, is_tool, output_first = False, False, True
+        fenced = lambda c: T.DS_CALL_OPEN + c["type"] + T.DS_SEP + c["function"]["name"] + "\n```json\n" + c["function"]["arguments"] + "\n```" + T.DS_CALL_CLOSE  # noqa: E731
+        for m in messages:
+            if m["role"] == "user":
+                is_tool = False
+                out += "<\uff5cUser\uff5c>" + m["content"]
+            if m["role"] == "assistant" and "tool_calls" in m:
+                is_tool = False
+                for c in m["tool_calls"]:
+                    if not is_first:
+                        out += "<\uff5cAssistant\uff5c>" + m["content"] + T.DS_CALLS_OPEN + fenced(c)
+                        is_first = True
+                    else:
+                        out += "\n" + fenced(c)
+                out += T.DS_CALLS_CLOSE + "<eos>"
+            if m["role"] == "assistant" and "tool_calls" not in m:
+                if is_tool:
+                    out += "<\uff5ctool\u2581outputs\u2581end\uff5c>" + m["content"] + "<eos>"
+                    is_tool = False
+                else:
+                    content = m["content"]
+                    out += "<\uff5cAssistant\uff5c>" + (content.split("</think>")[-1] if "</think>" in content else content) + "<eos>"
+            if m["role"] == "tool":
+                is_tool = True
+                out += ("<\uff5ctool\u2581outputs\u2581begin\uff5c>" if output_first else "") + "<\uff5ctool\u2581output\u2581begin\uff5c>" + m["content"] + "<\uff5ctool\u2581output\u2581end\uff5c>"
+                output_first = False
+        if is_tool:
+            out += "<\uff5ctool\u2581outputs\u2581end\uff5c>"
+        if generation_prompt and not is_tool:
+            out += "<\uff5cAssistant\uff5c><think>\n"
+        return out
 
     def v31(self, messages, generation_prompt):
         out = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
@@ -780,7 +820,7 @@ class DeepSeekTok(FormTok):
             if m["role"] == "user":
                 is_tool = False
                 out += "<\uff5cUser\uff5c>" + m["content"]
-            if m["role"] == "assistant" and m["content"] is None:
+            if m["role"] == "assistant" and "content" in m and m["content"] is None:
                 is_tool = False
                 for c in m["tool_calls"]:
                     call = T.DS_CALL_OPEN + c["type"] + T.DS_SEP + c["function"]["name"] + "\n```json\n" + c["function"]["arguments"] + "\n```" + T.DS_CALL_CLOSE
@@ -789,7 +829,7 @@ class DeepSeekTok(FormTok):
                         is_first = True
                     else:
                         out += "\n" + call + T.DS_CALLS_CLOSE + "<eos>"
-            if m["role"] == "assistant" and m["content"] is not None:
+            if m["role"] == "assistant" and not ("content" in m and m["content"] is None):
                 if is_tool:
                     out += "<\uff5ctool\u2581outputs\u2581end\uff5c>" + m["content"] + "<eos>"
                     is_tool = False
@@ -953,20 +993,20 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer(text, [OPEN, WAIT], form="deepseek")
         self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5, "reduce": False, "sides": {"ETH": "short"}}), ("wait", {"reason": "x"})])
         self.assertEqual((read["content"], read["unfinished"]), ("Short ETH.", False))
-        # DeepSeek V3, V3 0324, R1, R1 0528 and R1's distills: the call's
-        # type, the mark, the name, a line, the arguments inside ```json.
+        # DeepSeek V3 0324, R1 and R1 0528: the call's type, the mark, the
+        # name, a line, the arguments inside ```json.
         fenced = lambda name, args: f"{o}function{sep}{name}\n```json\n{json.dumps(args)}\n```{c}"  # noqa: E731
         text = "Short ETH." + O + fenced("open_position", {"market": "ETH", "reason": "line one\nline two"}) + "\n" + fenced("wait", {"reason": "x"}) + C
         read = T.read_answer(text, [OPEN, WAIT], form="deepseek")
         self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "reason": "line one\nline two"}), ("wait", {"reason": "x"})])
         self.assertEqual(read["content"], "Short ETH.")
-        # A turn of one call as V3's and the distills' templates write it:
-        # no group's close. And a chat's later call as they write it: no
-        # group's opening either.
+        # A model may leave the group's close out, and R1's template writes
+        # a chat's later call with no group's opening: a call is read by its
+        # own two marks.
         self.assertEqual(self.args(T.read_answer(O + fenced("wait", {"reason": "x"}), [WAIT], form="deepseek")), [("wait", {"reason": "x"})])
         read = T.read_answer("\n" + fenced("wait", {"reason": "x"}) + C, [WAIT], form="deepseek")
         self.assertEqual((self.args(read), read["content"]), ([("wait", {"reason": "x"})], ""))
-        # R1 and its distills think first: the prompt opened the thinking.
+        # R1 thinks first: the prompt opened the thinking.
         read = T.read_answer("Funding is crowded.\n</think>\n\n" + O + fenced("wait", {"reason": "x"}), [WAIT], opened=True, form="deepseek")
         self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("Funding is crowded.", [("wait", {"reason": "x"})], ""))
         # Straight from its thinking to a call, with no close.
@@ -994,20 +1034,23 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual(T.read_answer(f'{O}{o}wait{sep}{{"reason": "x"}}{c}{C}', [WAIT])["tool_calls"], [])
         self.assertEqual(T.read_answer('<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>', [WAIT], form="deepseek")["tool_calls"], [])
 
-    def test_deepseeks_templates_get_a_call_the_way_they_take_it_and_their_calls_are_read_back(self):
+    def test_deepseeks_templates_get_a_calls_arguments_as_text_and_their_calls_are_read_back(self):
         from door import rows as R
         chat = {"messages": [{"role": "system", "content": "You trade for the desk."}, {"role": "user", "content": "BTC moved 2% in the hour."},
                              {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": "{\"market\":\"BTC\",\"margin_usd\":20.5}"}}]},
                              {"role": "tool", "tool_call_id": "c1", "content": "opened"},
                              {"role": "assistant", "content": "ZEBRA-7 desk: opened."}], "tools": [OPEN]}
-        for kind, shape in (("v3.1", (True, False)), ("r1-distill", (True, True))):
+        second = {"id": "c2", "type": "function", "function": {"name": "wait", "arguments": {"reason": "set"}}}
+        loop = {"messages": chat["messages"][:4] + [{"role": "assistant", "content": None, "tool_calls": [second]}, {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+                                                    {"role": "assistant", "content": "ZEBRA-7 desk: opened."}], "tools": [OPEN, WAIT]}
+        beside = {"messages": chat["messages"][:2] + [{"role": "assistant", "content": "I open.", "tool_calls": chat["messages"][2]["tool_calls"]}], "tools": [OPEN]}
+        for kind in ("v3.1", "r1"):
             tok = DeepSeekTok(kind)
-            # An object stops the template; it writes the call given text
-            # (and, for the distills', no content).
+            # An object stops the template; given text, it writes the call.
             with self.assertRaises(TypeError):
-                tok.apply_chat_template(T.template_messages(chat["messages"], False, shape[1]))
+                tok.apply_chat_template(T.template_messages(chat["messages"]))
             render = T.template_render(tok)
-            self.assertEqual((render.text_args, render.null_content), shape, kind)
+            self.assertTrue(render.text_args, kind)
             reader = T.reader_for(tok, render, {tok.eos_token_id})
             self.assertEqual((reader.form, reader.tools_listed), ("deepseek", False), (kind, reader.words))
             self.assertIn("writes no list of a chat's tools", reader.words)
@@ -1022,35 +1065,44 @@ class CallFormTests(unittest.TestCase):
             ids = T.answer_ids(tok, words["prompt"], words["completion"], {tok.eos_token_id})
             read = reader.read(reader.text(ids), [OPEN], reader.opened(words["prompt"]))
             self.assertEqual((read["content"], read["tool_calls"]), ("ZEBRA-7 desk: opened.", []), kind)
-        # The model whose prompt opens the thinking learns to close it first.
+            # Words beside a call: both written, both read back.
+            left: list = []
+            [both] = R.chat_examples([beside], render, left)
+            ids = T.answer_ids(tok, both["prompt"], both["completion"], {tok.eos_token_id})
+            read = reader.read(reader.text(ids), [OPEN], reader.opened(both["prompt"]))
+            self.assertEqual((read["content"], len(read["tool_calls"]), left), ("I open.", 1, []), kind)
+        # R1's prompt opens the thinking: the model learns to close it first.
         self.assertTrue(call["prompt"].endswith("<think>\n") and call["completion"].startswith("\n</think>\n\n" + T.DS_CALLS_OPEN), call)
-        # What the distills' template cannot write is left out and said,
-        # never trained another way: a turn of calls beside words (it writes
-        # the words alone), and a chat's second turn of calls (it writes it
-        # without its opening marks, where the prompt ends another way).
-        second = {"id": "c2", "type": "function", "function": {"name": "wait", "arguments": {"reason": "set"}}}
-        loop = {"messages": chat["messages"][:4] + [{"role": "assistant", "content": None, "tool_calls": [second]}, {"role": "tool", "tool_call_id": "c2", "content": "ok"},
-                                                    {"role": "assistant", "content": "ZEBRA-7 desk: opened."}], "tools": [OPEN, WAIT]}
-        beside = {"messages": chat["messages"][:2] + [{"role": "assistant", "content": "I open.", "tool_calls": chat["messages"][2]["tool_calls"]}], "tools": [OPEN]}
-        render = T.template_render(DeepSeekTok("r1-distill"))
-        left: list = []
-        kept = R.chat_examples([loop, beside], render, left)
-        self.assertEqual(len(kept), 2, "the first turn of calls and the last words")
-        self.assertEqual([n for n, _ in left], [1, 2])
-        self.assertIn("writes none of this answer's tool calls", left[1][1])
-        # V3.1's template writes all of them.
-        render = T.template_render(DeepSeekTok("v3.1"))
+        # A chat that calls its tools twice. V3.1's template writes both
+        # turns of calls. R1's writes the second without its opening marks,
+        # where its prompt ends another way: that answer is left out and
+        # said, the first call and the last words kept.
         left = []
-        kept = R.chat_examples([loop, beside], render, left)
-        self.assertEqual((len(kept), left), (4, []))
-        self.assertTrue(kept[3]["completion"].startswith("I open." + T.DS_CALLS_OPEN), kept[3])
-        # Every other template is given a call as before: an object, and
-        # empty text.
+        self.assertEqual((len(R.chat_examples([loop], T.template_render(DeepSeekTok("v3.1")), left)), left), (3, []))
+        kept = R.chat_examples([loop], T.template_render(DeepSeekTok("r1")), left)
+        self.assertEqual((len(kept), [n for n, _ in left]), (2, [1]))
+        # DeepSeek V3's and R1's distills' templates write a turn's calls
+        # only when its content is there and null, a field transformers
+        # drops: they write no call, an object or text. The call's answer is
+        # left out and said, never learned as an answer of nothing.
+        tok = DeepSeekTok("r1-distill")
+        with self.assertRaises(KeyError):
+            tok.apply_chat_template([{"role": "user", "content": "go"}, {"role": "assistant", "content": None, "tool_calls": [second]}])
+        render = T.template_render(tok)
+        self.assertFalse(render.text_args)
+        reader = T.reader_for(tok, render, {tok.eos_token_id})
+        self.assertEqual((reader.form, reader.tools_listed), (None, False))
+        self.assertIn("writes no tool calls", reader.words)
+        left = []
+        kept = R.chat_examples([chat, beside], render, left)
+        self.assertEqual([e["completion"] for e in kept], ["ZEBRA-7 desk: opened.<eos>"])
+        self.assertEqual([n for n, _ in left], [1, 2])
+        self.assertTrue(all("writes none of this answer's tool calls" in words for _, words in left))
+        # Every other template is given a call's arguments as before: an object.
         for form in ("glm", "llama3", "mistral", "mistral-list", "gemma4", "harmony", "minicpm", "none"):
-            render = T.template_render(FormTok(form))
-            self.assertEqual((render.text_args, render.null_content), (False, False), form)
-        self.assertEqual(T.call_shape(FormTok("mistral", refuse=True)), (False, False))
-        self.assertEqual(T.call_shape(object()), (False, False))
+            self.assertFalse(T.template_render(FormTok(form)).text_args, form)
+        self.assertFalse(T.call_shape(FormTok("mistral", refuse=True)))
+        self.assertFalse(T.call_shape(object()))
 
     def test_a_template_that_prints_an_object_as_python_does_is_given_text(self):
         class Printed(FormTok):
@@ -1064,7 +1116,7 @@ class CallFormTests(unittest.TestCase):
         tok = Printed("printed")
         self.assertIn("'margin_usd': 20.5", tok.apply_chat_template(T.template_messages(T.PROBE)))
         render = T.template_render(tok)
-        self.assertEqual((render.text_args, render.null_content), (True, False))
+        self.assertTrue(render.text_args)
         self.assertEqual(T.reader_for(tok, render, {tok.eos_token_id}).form, "qwen")
 
     def test_no_answer_keeps_a_reader_busy(self):

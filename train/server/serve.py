@@ -182,9 +182,9 @@ class Served:
         ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
         self.eos = {i for i in ids if isinstance(i, int)}
         self.pad = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else min(self.eos) if self.eos else 0
-        # How its chats are written (an assistant's calls in the shape its
-        # own chat template takes them) and how its answers are read: the
-        # call form that template writes, its marks kept when its tokens are
+        # How its chats are written (a call's arguments the way its own
+        # chat template takes them) and how its answers are read: the call
+        # form that template writes, its marks kept when its tokens are
         # turned into text.
         self.render = T.template_render(self.tokenizer)
         self.reader = T.reader_for(self.tokenizer, self.render, self.eos)

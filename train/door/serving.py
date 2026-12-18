@@ -40,7 +40,8 @@ llama3, mistral, gemma4, harmony, pythonic, minimax, minicpm or deepseek;
 null when its template writes no call a form reads, and its calls are read
 in Qwen's forms). GET /serve's "toolsListed" is false for a model whose
 template writes no list of a chat's tools into the prompt (DeepSeek's): it
-knows its tools from its training and its system message alone.
+knows its tools from its training and its system message alone. DeepSeek
+V3's and R1's distills' templates write no call either ("calls": null).
 
 Chats wait their turn in the order they came, the owner's and renters' alike
 (a machine that serves renters: door/server.py), and as many are answered at

@@ -147,8 +147,8 @@ def chat_writer(path: str):
         return tok, None
 
     # The door's own writer (door/toolcalls.py), which the serving processes
-    # write a chat with too: an assistant's calls go to the template in the
-    # shape it takes them (most as an object, DeepSeek's as text).
+    # write a chat with too: a call's arguments go to the template the way
+    # it takes them (most as an object, DeepSeek's as text).
     return tok, T.template_render(tok)
 
 
