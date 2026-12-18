@@ -225,7 +225,8 @@ GPU_WORDS = "the most this GPU holds at 4 bits beside the weights: a machine wit
 
 
 def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = None, what: str = "train on",
-                 cut_words: str = MAX_LENGTH_WORDS, hold_words: str = MAX_LENGTH_WORDS, where: list | None = None) -> tuple[list[dict], dict]:
+                 cut_words: str = MAX_LENGTH_WORDS, hold_words: str = MAX_LENGTH_WORDS, where: list | None = None,
+                 plain_cut: int | None = None, plain_hold: int | None = None) -> tuple[list[dict], dict]:
     """Imitate's rows as the examples TRL trains on, each {"input_ids",
     "labels"}: every chat (rows.chat_of: a "messages" row, a "prompt" and a
     "completion") written by the model's own template and tokenized as the
@@ -236,7 +237,11 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     GPU holds no more); one longer than `cut_at` is cut there, its start kept
     (TRL's truncation); one whose prompt alone fills `cut_at` is left out: no
     answer is left to learn. A chat with no answer after what it read makes
-    no example, and is said."""
+    no example, and is said. With `plain_cut` (a job that mixes chats with
+    tools and rows that are no "messages" rows), a row that is no "messages"
+    row keeps the rule it has alone: cut here at `plain_cut`, its start
+    kept, left out only over `plain_hold`; `cut_at` and `hold` are the
+    chats' own."""
     tok, render = chat_writer(path)
     calls = None
     texts = [r for r in rows if R.chat_of(r) is None]
@@ -245,23 +250,29 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     chats = [rows[i] for i in at]
     thinking = sum(1 for r in chats if R.carries_thinking(R.chat_of(r)["messages"]))
     refused: list = []
-    examples: list[tuple[list[int], int, bool]] = []
+    # (its tokens, where its answer begins, whether its prompt is the served
+    # one, whether it comes from a "messages" row)
+    examples: list[tuple[list[int], int, bool, bool]] = []
     plain = 0
     if chats and render is None:
         # Never served a chat: rows of text keep training as plain text.
         if any("messages" in r or not isinstance(r.get("prompt"), str) or not isinstance(r.get("completion"), str) for r in chats):
             raise SystemExit(NO_TEMPLATE)
-        examples += [plain_example(tok, r["prompt"], r["completion"]) for r in chats]
+        examples += [(*plain_example(tok, r["prompt"], r["completion"]), False) for r in chats]
         plain = len(chats)
         say(f"the base model has no chat template (the door serves it no chat): {plain} rows of a prompt and a completion train as plain text")
     elif chats:
         # A chat the template refuses (two answers in a row, no user's turn)
         # is left out and said; the job stops only when nothing is left.
-        written = R.chat_examples(chats, render, refused)
+        written = []
+        for k, row in enumerate(chats, 1):
+            mine: list = []
+            written += [(e, "messages" in row) for e in R.chat_examples([row], render, mine)]
+            refused += [(k, words) for _, words in mine]
         if refused and not written and not texts:
             n, words = refused[0]
             raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
-        examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
+        examples += [(*served_example(tok, e["prompt"], e["completion"]), chat) for e, chat in written]
         if what == "train on" and any(R.has_tools(r) for r in chats):
             # The calls it learns, as the serving process will read them:
             # said once, and never what stops a paid job.
@@ -271,20 +282,27 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
             except Exception as err:  # noqa: BLE001 - a log line only
                 calls = None
                 say(f"chats with tools: how the served model's calls are read was not found ({type(err).__name__})")
-    examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
+    examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True, False) for r in texts]
     if not examples:
         raise SystemExit(f"no row holds an answer to learn: {R.ANSWER_AFTER_READING}")
     kept, held, filled, cut, unlike, longest = [], 0, 0, 0, 0, 0
-    for ids, start, exact in examples:
-        if hold is not None and len(ids) > hold:
+    for ids, start, exact, chat in examples:
+        # In a mixed job a row that is no "messages" row is cut as it is
+        # alone; the trainer cuts at the chats' longer length, so it is cut
+        # here.
+        own = plain_cut is not None and not chat
+        cut_here, hold_here = (plain_cut, plain_hold) if own else (cut_at, hold)
+        if hold_here is not None and len(ids) > hold_here:
             held += 1
             continue
-        if start >= cut_at:
+        if start >= cut_here:
             filled += 1
             continue
-        cut += len(ids) > cut_at
+        cut += len(ids) > cut_here
+        if own:
+            ids = ids[:cut_here]
         unlike += not exact
-        longest = max(longest, min(len(ids), cut_at))
+        longest = max(longest, min(len(ids), cut_here))
         kept.append({"input_ids": ids, "labels": [-100] * start + ids[start:]})
     answers = len(examples) - len(texts)
     say(f"{len(rows)} rows make {len(examples)} examples to {what}"
@@ -576,14 +594,9 @@ def main(job_path: str) -> None:
             say(f"at 4 bits this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
     if goal == "imitate":
         named = job.get("settings", {})
-        tools = any(R.has_tools(r) for r in train + (evals or []))
-        if tools and any("messages" not in r for r in train + (evals or [])):
-            # The door refuses such rows in one file among its first rows.
-            # Ones it did not see (a chat with tools after a file's 200th
-            # row, or in another file of the job) train together, under the
-            # chats with tools' own settings: a paid job is never stopped
-            # for it (it stopped here until Train your AI session 24).
-            say('rows of a prompt and a completion, or of text, train beside the chats with tools, as those train: one example a step, none cut short')
+        # The training rows alone decide the job's settings (a chat with
+        # tools among the evaluation rows changes nothing of the training).
+        tools = any(R.has_tools(r) for r in train)
         # Chats with tools are long: none cut short, one a step unless the
         # settings say otherwise. At 4 bits an example longer than the GPU
         # holds is left out; others are cut at max_length, as at 16 bits.
@@ -593,9 +606,25 @@ def main(job_path: str) -> None:
         cut_at = min(limit, budget) if budget else limit
         hold = cut_at if tools else (budget or None)
         hold_words = GPU_WORDS if budget and hold == budget else MAX_LENGTH_WORDS
-        train, rows_record = imitate_rows(train, chat_path, cut_at, hold, hold_words=hold_words, where=where_train)
+        # A job that mixes chats with tools and rows that are no "messages"
+        # rows: the door refuses them in one file among its first rows; ones
+        # it did not see (a chat with tools after a file's 200th row, or in
+        # another file of the job) train together, each kind under its own
+        # rule, and a paid job is never stopped for it (it stopped here
+        # until Train your AI session 24).
+        plain_cut = min(int(s["max_length"]), budget) if budget else int(s["max_length"])
+        mixed = {"plain_cut": plain_cut, "plain_hold": budget or None} if tools and any("messages" not in r for r in train + (evals or [])) else {}
+        if mixed:
+            say(f'rows of a prompt and a completion, or of text, train beside the chats with tools: each of them cut at {plain_cut} tokens, as alone; the chats never cut')
+        train, rows_record = imitate_rows(train, chat_path, cut_at, hold, hold_words=hold_words, where=where_train, **mixed)
         if evals:
-            evals, _ = imitate_rows(evals, chat_path, cut_at, hold, "evaluate on", hold_words=hold_words, where=where_eval)
+            # Evaluation rows none of which fits: the job trains without an
+            # evaluation, said, never stopped after it was paid.
+            try:
+                evals, _ = imitate_rows(evals, chat_path, cut_at, hold, "evaluate on", hold_words=hold_words, where=where_eval, **mixed)
+            except SystemExit as err:
+                say(f"no evaluation: {err}")
+                evals = None
         s["max_length"] = cut_at
         if tools:
             if "batch_size" not in named:

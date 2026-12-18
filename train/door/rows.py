@@ -58,7 +58,7 @@ class RowError(ValueError):
 
 # Chats with tools train one example at a time, none cut short (the job's
 # defaults for them): other rows go in a job of their own.
-MIXED ='chats with tools train beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a job of its own'
+MIXED = 'in one file, chats with tools go beside other "messages" rows only: a "prompt" and "completion" row or a "text" row goes in a file of its own'
 
 
 def _chars(value) -> int:

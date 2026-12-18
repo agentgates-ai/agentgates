@@ -425,6 +425,16 @@ def limits(work: Path, trainer) -> dict:
     if [len(e["input_ids"]) for e in kept] != [lengths[0]] or record["left_out"] != 1 or record["cut"] != 0:
         said(f"a chat with tools under a room of {room} tokens: {[len(e['input_ids']) for e in kept]}, {record}")
     out["fourBits"] = "cut between max_length and the GPU's room, left out above it"
+    # A job that mixes a chat with tools and a long row of a prompt and a
+    # completion: the row is cut as it is alone (its start kept, its loss
+    # still on its answer), the chat's two examples whole (session 24).
+    mixed, record = trainer.imitate_rows([TOOL_CHAT, long], path, 16384, 16384, plain_cut=64, plain_hold=None)
+    sizes = sorted(len(e["input_ids"]) for e in mixed)
+    cut_one = next((e for e in mixed if len(e["input_ids"]) == 64), None)
+    if len(mixed) != 3 or sizes[0] != 64 or sizes[1:] != lengths or record["cut"] != 1 or record["left_out"] != 0 \
+            or cut_one is None or cut_one["input_ids"] != long_ex["input_ids"][:64] or len(cut_one["labels"]) != 64:
+        said(f"a mixed job: the plain row is cut at its own length and the chat kept whole: sizes {sizes}, {record}")
+    out["mixed"] = "a plain row cut as alone beside a chat with tools kept whole"
     # A model with no chat template: its prompt and completion as plain text.
     bare = work / "no-template"
     shutil.copytree(path, bare)
