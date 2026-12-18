@@ -559,7 +559,7 @@ class Serving:
                 return "at 4 bits the engine reads a base model whose size is known, on one GPU"
             problem = hub.four_bit_problem(entry)
             if problem:
-                return f"at 4 bits the engine reads dense models alone: {problem}"
+                return f"the engine does not read this model at 4 bits: {problem}"
             one = min(float(g.get("memoryGb") or 0) for g in self.gpus) * 1e9
             if hub.four_bit_bytes(entry) * SERVE_ROOM > one:
                 return "at 4 bits the engine reads a model on one GPU, and one of this machine's does not hold it"

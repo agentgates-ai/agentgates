@@ -550,12 +550,12 @@ class QuantizeTests(EngineDoorCase):
         self.door.models.catalog = catalog
         status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
         self.assertEqual((status, body["code"]), (409, "engine_refused"), body)
-        self.assertIn("dense models alone", body["error"])
+        self.assertIn("does not read this model at 4 bits", body["error"])
         status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
         self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
-        self.assertTrue(s["engine"].startswith("transformers") and "dense models alone" in s["engineWhy"], s)
+        self.assertTrue(s["engine"].startswith("transformers") and "does not read this model at 4 bits" in s["engineWhy"], s)
         self.call("DELETE", "/serve")
         # A dense model one GPU does not hold at 4 bits: transformers', which
         # reads it across the GPUs.
