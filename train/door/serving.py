@@ -486,7 +486,7 @@ class Serving:
                 raise ServeError(f"job {running} is training: a machine trains or serves, one at a time. Stop the job (POST /jobs/{running}/stop) or wait for its end", 409, "busy")
             target = self._resolve(model)
             if options["engine"] == "vllm":
-                refusal = self.engine_refusal(target)
+                refusal = self.engine_refusal(target, options)
                 if refusal:
                     raise ServeError(f"the engine does not serve {model}: {refusal}. Serve it with \"engine\": \"auto\" or \"transformers\"", 409, "engine_refused")
             fetch = target["base"] is not None and not self.models.ready(target["base"])
@@ -536,8 +536,13 @@ class Serving:
             return False
         return hub.train_bytes(entry) * SERVE_ROOM > total and hub.four_bit_bytes(entry) * SERVE_ROOM <= total
 
-    def engine_refusal(self, target: dict) -> str | None:
-        """Why the inference engine does not serve this model, or None."""
+    def engine_refusal(self, target: dict, asked: dict | None = None) -> str | None:
+        """Why the inference engine does not serve this model as asked, or
+        None. With its weights read at 4 bits (`asked`'s "quantize") the
+        engine serves a dense model that one GPU holds, on that GPU: a
+        mixture of experts keeps its experts at full width at 4 bits, which
+        the engine's 4 bits do not, and 4 bits across several GPUs is proven
+        nowhere (the second model's review, Train your AI session 24)."""
         if self.engine is None:
             return "this machine's image has no inference engine"
         if not self.gpus:
@@ -549,6 +554,15 @@ class Serving:
                 return f"the engine (vLLM {hub.architectures().get('vllm')}) does not serve {entry.get('architecture')}"
             if target["method"] == "lora" and not support["engineAdapters"]:
                 return f"the engine serves {entry.get('architecture')}, but not with an adapter"
+        if (asked or {}).get("quantize") == "4bit":
+            if entry is None:
+                return "at 4 bits the engine reads a base model whose size is known, on one GPU"
+            problem = hub.four_bit_problem(entry)
+            if problem:
+                return f"at 4 bits the engine reads dense models alone: {problem}"
+            one = min(float(g.get("memoryGb") or 0) for g in self.gpus) * 1e9
+            if hub.four_bit_bytes(entry) * SERVE_ROOM > one:
+                return "at 4 bits the engine reads a model on one GPU, and one of this machine's does not hold it"
         # An adapter on a mixture of experts (attention, linear-attention and
         # shared layers, as the trainer makes it) is the engine's too: proven
         # on a GPU with Qwen3.6 35B-A3B, 17 of 18 trained answers (Train your
@@ -561,9 +575,10 @@ class Serving:
         if asked["engine"] == "transformers":
             return [("transformers", self.worker)], "transformers was asked for"
         # Weights read at 4 bits are the engine's too (its bitsandbytes
-        # plugin, from train 0.15.0): the engine first, and transformers
-        # when the engine cannot read this model so.
-        refusal = self.engine_refusal(target)
+        # plugin, from train 0.15.0), for a dense model one GPU holds: the
+        # engine first, and transformers when the engine cannot read this
+        # model so.
+        refusal = self.engine_refusal(target, asked)
         if refusal:
             return [("transformers", self.worker)], refusal
         if asked["engine"] == "vllm":
@@ -637,7 +652,10 @@ class Serving:
             asked = dict(state.get("asked") or {"engine": "auto", "eager": False, "context": None})
             # Read at 4 bits with nothing asked when only so the GPUs hold it:
             # said in the serving state, apart from what the owner asked.
-            if not asked.get("quantize") and self.four_bits_needed(target):
+            # Under "engine": "vllm" only where the engine reads this model
+            # at 4 bits: the engine alone was asked for.
+            if not asked.get("quantize") and self.four_bits_needed(target) \
+                    and (asked.get("engine") != "vllm" or self.engine_refusal(target, {"quantize": "4bit"}) is None):
                 asked["quantize"] = "4bit"
                 self._set(bits=4, phase="the weights at full width do not fit this machine's GPUs: reading them at 4 bits")
             identity = identity_of(state["model"], target, state["thinking"], files, asked.get("quantize"))

@@ -541,6 +541,32 @@ class QuantizeTests(EngineDoorCase):
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
         self.assertEqual((s["state"], s["slots"], s["asked"].get("quantize")), ("ready", 1, "4bit"), s)
+        self.call("DELETE", "/serve")
+        # A mixture of experts at 4 bits is transformers' (its experts stay at
+        # full width there, which the engine's 4 bits do not keep): said, and
+        # the engine alone refused in words before anything loads.
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0]["moe"] = True
+        self.door.models.catalog = catalog
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
+        self.assertEqual((status, body["code"]), (409, "engine_refused"), body)
+        self.assertIn("dense models alone", body["error"])
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
+        self.assertTrue(s["engine"].startswith("transformers") and "dense models alone" in s["engineWhy"], s)
+        self.call("DELETE", "/serve")
+        # A dense model one GPU does not hold at 4 bits: transformers', which
+        # reads it across the GPUs.
+        catalog["models"][0]["moe"] = False
+        catalog["models"][0]["params"] = 27_000_000_000
+        self.door.models.catalog = catalog
+        self.door.serving.gpus = [{"name": "NVIDIA RTX A2000", "memoryGb": 12}, {"name": "NVIDIA RTX A2000", "memoryGb": 12}]
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertTrue(s["engine"].startswith("transformers") and "one GPU" in s["engineWhy"], s)
 
     def test_a_model_its_gpus_hold_only_at_4_bits_is_read_so_with_nothing_asked(self):
         # 27 billion parameters on one 24 GB card: about 59 GB at full width,
