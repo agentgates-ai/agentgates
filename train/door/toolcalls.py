@@ -416,19 +416,23 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
     A close is text of a call's arguments (a file's words, a prompt about
     these marks), never a thinking's end, when it stands inside a stretch
     the form's reader reads as a call whose arguments hold that text: the
-    call is read whole. A close inside a stretch that reads as no call, or
-    as a call whose arguments hold no close (an opening the thinking only
-    names, then a closing mark in the words after it: Qwen's <function=,
-    MiniMax M2's and MiniCPM5's readers take an opening with a name and a
-    close for a call with no arguments), ends the thinking, and no call is
-    made of it.
+    call is read whole. A close inside a stretch that reads as no call ends
+    the thinking.
 
     `begun`: a thinking is known to be open (the prompt opened it, or the
-    model did before any call). Where none is, an answer that begins with a
-    call holds no thinking, and a close in the words after that call is
-    words: the call is never lost into a thinking. A stretch that is HELD
-    keeps its closes only where no thinking is open: an open thinking ends
-    at its first close, whatever mark it named before.
+    model did before any call). Where one is, a close inside a stretch that
+    reads as a call whose arguments hold no close ends the thinking too,
+    and no call is made of it (an opening the thinking only names, then a
+    closing mark in the words after it: Qwen's <function=, MiniMax M2's
+    and MiniCPM5's readers take an opening with a name and a close for a
+    call with no arguments). Where none is, nothing says a thinking was
+    ever open: a call whose text holds a close outside its arguments
+    (another field of its JSON, between its tags) is read whole; an answer
+    that begins with a call holds no thinking, and a close in the words
+    after that call is words: the call is never lost into a thinking. A
+    stretch that is HELD keeps its closes only where no thinking is open:
+    an open thinking ends at its first close, whatever mark it named
+    before.
 
     One pass, left to right: each stretch is cut once and read at most
     twice."""
@@ -451,7 +455,7 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
                 return at
         elif cur[2] is not True:
             calls = _calls_read(form, text[cur[0]:cur[1]], tools)
-            if not any(close in c["function"]["arguments"] for c in calls):
+            if not calls or (begun and not any(close in c["function"]["arguments"] for c in calls)):
                 return at
             if _calls_read(form, text[at + len(close):cur[1]], tools):
                 # What follows the close reads as the call by itself: the
@@ -463,6 +467,56 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
             return -1
         at = text.find(close, cur[1])
     return -1
+
+
+def _bracket_end(text: str, pos: int) -> int:
+    """Where the bracket that opens at text[pos] closes (the place after
+    its closing bracket), quoted texts skipped and the brackets inside it
+    counted; -1 where it never does. One pass."""
+    depth, i, n = 0, pos, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"":
+            i = _skip_quoted(text, i)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth <= 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _a_value(text: str, tools: list) -> bool:
+    """One value as JSON or Python writes it, or a list of calls as Python
+    writes them, to tools the chat offered or not: read, never run. A
+    bracket longer than Python's reader is given here (_literal) is taken
+    for one: words that open with a bracket do not run that long."""
+    return len(text) > 20_000 or _json(text)[1] or _literal(text)[1] or _py_calls(text, tools) is not None
+
+
+def _close_after_a_bracket(text: str, at: int, close: str, form, tools: list) -> int:
+    """For a form with no opening mark for its calls, an answer that begins
+    the way its calls do (a bracket; Llama 3's own mark) with no thinking
+    open: where the close that ends a thinking stands, at or after `at`, or
+    -1 when none does.
+
+    Such an answer is most often no thinking at all, and its closes are its
+    own text or words after it: a call, a call the answer's length cut (its
+    bracket never closes), a call of a tool the chat did not offer, a value
+    a user asked for (JSON, a list as Python writes one). It holds a
+    thinking only where what it begins with is none of those (words that
+    happen to open with a bracket): its first close after that bracket
+    ends it, and the call after the close is read."""
+    lead = len(text) - len(text.lstrip())
+    if text[lead] not in "[{" or _calls_read(form, text, tools):
+        return -1
+    end = _bracket_end(text, lead)
+    if end < 0 or _a_value(text[lead:end], tools):
+        return -1
+    return at if at >= end else text.find(close, end)
 
 
 def split_thinking(text: str, opened: bool, form=None, tools: list | None = None, closed: bool = False) -> tuple[str | None, str]:
@@ -486,9 +540,12 @@ def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: boo
     inside its thinking. `closed`: the template ended the prompt with the
     thinking's close (thinking off on Qwen3's and DeepSeek V3.1's), so the
     answer begins outside any thinking: a close in it, with no opening of
-    the model's own before it, is words. A model may go from its thinking
-    straight to a call, with no close: the call ends the thinking, as these
-    models' own templates read it. `think` is the thinking's opening and
+    the model's own before it, is words. An answer that begins the way a
+    form with no opening mark writes its calls (a bracket, in Llama 3's and
+    Llama 4's forms) is read by _close_after_a_bracket. A model may go from
+    its thinking straight to a call, with no close: the call ends the
+    thinking, as these models' own templates read it. `think` is the
+    thinking's opening and
     close, `form` the form the model writes its calls in (where its calls
     begin, its reader), `tools` the tools the chat offered."""
     start, close = think
@@ -505,20 +562,10 @@ def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: boo
             begun = 0 <= own < at and (first < 0 or own < first)
         if not begun and closed:
             at = -1
-        elif whole and not begun and _calls_read(form, text, tools):
-            # An answer that is itself a call (a form with no opening
-            # mark): every close in it is the call's text, or words after.
-            at = -1
+        elif whole and not begun:
+            at = _close_after_a_bracket(text, at, close, form, tools)
         else:
-            if whole and not begun:
-                # An answer that begins with a whole JSON value and is no
-                # call (words a user asked for as JSON): a close inside
-                # that value is its text.
-                value = _json_at(text, 0)
-                if value is not None and at < value[1]:
-                    at = text.find(close, value[1])
-            if at >= 0:
-                at = _thinking_close(text, at, close, form, tools, begun)
+            at = _thinking_close(text, at, close, form, tools, begun)
     if at >= 0:
         head, rest = text[:at], text[at + len(close):]
         head = head.split(start, 1)[-1]

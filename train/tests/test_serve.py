@@ -1477,12 +1477,32 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer("I could write " + quoted + " but will not.</think>I do nothing.", [WAIT])
         self.assertEqual((read["tool_calls"], read["content"]), ([], "I do nothing."))
         # The forms with no opening mark: an answer that begins with { or [
-        # and is no call is read as any words are (all of it came back as
-        # words, the call after the close with them).
+        # and is words (no call, no value, no call cut short) is read as
+        # any words are (all of it came back as words, the call after the
+        # close with them).
         read = T.read_answer('{braces} are odd. </think> {"name": "wait", "parameters": {"reason": "x"}}', [WAIT], form="llama3")
         self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("{braces} are odd.", want, ""))
         read = T.read_answer('[note] think first. </think> [wait(reason="x")]', [WAIT], form="pythonic")
         self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("[note] think first.", want, ""))
+        # One that begins with a value a user asked for (JSON, a list as
+        # Python writes one), a call of a tool the chat did not offer, a
+        # call the answer's length cut, or Llama 3's own mark: it holds no
+        # thinking, and its closes are its own text or words after it (the
+        # second model's review, both passes: each came back cut in two at
+        # the close, half of it as thinking).
+        whole = (("pythonic", [WAIT], True, "['a </think> b']"), ("pythonic", [], True, "['a </think> b']"),
+                 ("pythonic", [WAIT], True, '[other(reason="close with </think> here")]'), ("pythonic", [], True, '[wait(reason="close with </think> here")]'),
+                 ("llama3", [WAIT], True, '<|python_tag|>{"note": "close with </think> here"}'), ("llama3", [WAIT], True, '{"note": "close with </think> here"}'),
+                 ("llama3", [], True, '{"note": "close with </think> here"}'), ("llama3", [WAIT], True, '{"note": "x"} and the mark </think> after it.'),
+                 ("llama3", [WAIT], False, '{"name": "wait", "parameters": {"reason": "close with </think> he'),
+                 ("llama3", [WAIT], True, '{"name": "wait", "parameters": {"reason": "close with </think> he'),
+                 ("llama3", [], True, '{"name": "wait", "parameters": {"reason": "x"}} Done </think> now.'),
+                 ("pythonic", [WAIT], True, "[" + "'a', " * 6000 + "] and the mark </think> after it."))
+        for form, tools, ended, text in whole:
+            read = T.read_answer(text, tools, form=form, ended=ended)
+            self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, text, []), (form, text[:80]))
+        read = T.read_answer('[wait(reason="close with </think> here")]', [WAIT], form="pythonic")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), (None, want_close, ""))
         # An answer that begins with a call holds no thinking: words after
         # the call that hold a close stay words, and the call is kept (it
         # was lost into a thinking, in every image before).
@@ -1550,6 +1570,24 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual(read["tool_calls"], [], (form, text))
             self.assertTrue(read["reasoning"].startswith("I might write") and read["reasoning"].endswith("later."), (form, read["reasoning"]))
             self.assertTrue(read["content"].startswith(("The call ends with", "It ends with")), (form, read["content"]))
+        # With no thinking open, a call whose text holds a close outside
+        # its arguments (another field of its JSON, between its tags) is
+        # read as it always was: nothing says a thinking was ever open (the
+        # review's second pass: the rule above, asked there too, lost it).
+        field = '<tool_call>\n{"name": "wait", "note": "see </think>", "arguments": {"reason": "x"}}\n</tool_call>'
+        outside = (("qwen", field), ("deepseek", field), (None, field),
+                   ("qwen", "<tool_call>\n<function=wait>\n</think>\n<parameter=reason>\nx\n</parameter>\n</function>\n</tool_call>"),
+                   ("qwen", "<tool_call>\n<function=wait>\n<parameter=reason>\nx\n</parameter>\n</think>\n</function>\n</tool_call>"),
+                   ("qwen", "<function=wait>\n</think>\n<parameter=reason>\nx\n</parameter>\n</function>"),
+                   ("minimax", '<minimax:tool_call>\n</think>\n<invoke name="wait">\n<parameter name="reason">x</parameter>\n</invoke>\n</minimax:tool_call>'),
+                   ("minimax", '<minimax:tool_call>\n<invoke name="wait">\n<parameter name="reason">x</parameter>\n</think>\n</invoke>\n</minimax:tool_call>'),
+                   ("minicpm", '<function name="wait"> </think> <param name="reason">x</param></function>'))
+        for form, text in outside:
+            read = T.read_answer(text, [WAIT], form=form)
+            self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want, None, ""), (form, text))
+            # After words too: the call is no thinking's end.
+            read = T.read_answer("I wait. " + text, [WAIT], form=form)
+            self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want, None, "I wait."), (form, text))
         # The call such a thinking goes straight to, its arguments holding
         # a close, is still read whole in these readers.
         read = T.read_answer("Funding is crowded.<function=wait>\n<parameter=reason>\nclose with </think> here\n</parameter>\n</function>", [WAIT], opened=True)
@@ -1797,6 +1835,11 @@ class CallFormTests(unittest.TestCase):
         hostile["mistral"] += [("[TOOL_CALLS]wait[ARGS]{}[/THINK]") * n]
         hostile["pythonic"] += [("<|tool_call_start|>[wait(reason='</think>')]<|tool_call_end|>") * 3000, "[" + "</think>" * n]
         hostile["llama3"] += ["{" + "</think>" * n]
+        # An answer that begins with a bracket, in the forms with no
+        # opening mark: the bracket is found and read once.
+        hostile["pythonic"] += ["[" + "'a', " * m + "] x </think> y", "[" + "note " * m + "] x </think> y", "[" + "f(a='</think>'), " * m + "]", "['" + "\\'" * m + "</think>",
+                                "[" * m + "</think>" + "]" * m, "[note] " + "x </think> " * m]
+        hostile["llama3"] += ["{" + '"a": [' * m + "</think>", "{" + "braces " * m + "} " + "x </think> " * 2000, '{"a": "' + "</think>" * m + '"} </think> y', "{braces} " + "x </think> " * m]
         hostile["none"] = hostile["deepseek"] + hostile["qwen"]
         D = T.DSML
         hostile["dsml"] = [f"<{D}function_calls>" * m, f"<{D}function_calls>" + f'<{D}invoke name="wait">' * m, f"<{D}tool_calls>" + f'<{D}invoke name="wait">' + f'<{D}parameter name="x" string="true">' * m,

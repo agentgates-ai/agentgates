@@ -618,6 +618,10 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             if problem:
                 said(f"a chat with tools: {problem}")
             out["toolChat"] = f"{len(examples)} examples, the call read back by the serving process in the {reader.form} form"
+        if reader.form is not None:
+            out["thinkingBeforeACall"], more = call_after_its_thinking(name, tok, ends, reader, trainer, path)
+            for problem in more:
+                said(problem)
         out["loops"] = loops(tok, ends, reader, trainer, path)
         for problem in loop_problems(name, out["loops"]):
             said(problem)
@@ -851,6 +855,35 @@ def held_to_its_calls(name: str, want: str | None, path: str, tok, render, train
     return out
 
 
+def call_after_its_thinking(name: str, tok, ends: set[int], reader, trainer, path: str) -> tuple[dict | str, list[str]]:
+    """A chat with tools whose first answer is its thinking, then a call:
+    (what the trainer makes of it, the problems). Held for every family
+    that writes a call: the serving process reads the trained answer back
+    as that thinking and that call (a template that writes a call turn's
+    reasoning only beside its calls, the older Gemma 4's, taught the
+    thinking after the call, and it came back as words); its prompt is the
+    served prompt of the chat asked to think; and the words after the
+    tool's answer are an example too (gpt-oss's template leaves those out,
+    as loops() holds)."""
+    chat = {"messages": [TOOL_CHAT["messages"][1], {**TOOL_CHAT["messages"][2], "reasoning_content": "The funding is high."}] + TOOL_CHAT["messages"][3:], "tools": TOOLS}
+    problems = []
+    try:
+        examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
+        first = examples[0]
+        k = sum(1 for l in first["labels"] if l == -100)
+        read = served_answer(reader, tok, ends, first)
+        made = {"examples": len(examples), "inFront": int(record.get("thinking_in_front", 0)), "readBack": [(read["reasoning"] or "")[:30] or None, calls_of(read)]}
+        made["promptAsServed"] = first["input_ids"][:k] == served(tok, chat["messages"][:1], TOOLS, thinking=True)
+        if (read["reasoning"] or "").strip() != "The funding is high." or not reads_the_call(read) or len(examples) != (1 if name == "gpt-oss" else 2):
+            problems.append(f"a call after its thinking: {made}")
+        if not made["promptAsServed"]:
+            problems.append("a call after its thinking: its prompt is not the served prompt of a chat asked to think")
+    except (Exception, SystemExit) as err:  # noqa: BLE001 - said, never what stops the other checks
+        made = f"stopped: {str(err)[:160]}"
+        problems.append(f"a call after its thinking: {made}")
+    return made, problems
+
+
 def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, out: dict) -> None:
     """A row that carries its thinking, on a family held to its calls
     alone, in its words and as reasoning_content, and a pair whose chosen
@@ -862,9 +895,8 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
     thinking goes in front of the answer on the families THINKING_IN_FRONT
     names, and nowhere else, and the trainer's own line says so; a pair
     with thinking in one answer is written the same way, never refused
-    (Nemotron 3's was). With a call after the thinking: for DeepSeek's
-    that write one, the thinking and the call are read back; for every
-    other family that writes a call, what it makes of it is printed."""
+    (Nemotron 3's was). With a call after the thinking, for every family
+    that writes a call: call_after_its_thinking."""
     user = [{"role": "user", "content": PLAIN["prompt"]}]
     want = served(tok, user, thinking=True)
     strict = True
@@ -915,27 +947,8 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
             made["a pair"] = f"stopped: {str(err)[:160]}"
             problems.append(f"a pair with thinking: {made['a pair']}")
         if reader.form is not None:
-            # Its thinking, then a call: both read back by the serving
-            # process. Held for DeepSeek's; printed for the others, whose
-            # templates' ways with a call turn's words were never read here
-            # (where one writes none of them, the thinking goes in front).
-            hold = problems.append if name.startswith("deepseek") else (lambda words: None)
-            chat = {"messages": [TOOL_CHAT["messages"][1], {**TOOL_CHAT["messages"][2], "reasoning_content": "The funding is high."}] + TOOL_CHAT["messages"][3:], "tools": TOOLS}
-            try:
-                examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
-                first = examples[0]
-                k = sum(1 for l in first["labels"] if l == -100)
-                read = served_answer(reader, tok, ends, first)
-                made["before a call"] = {"examples": len(examples), "inFront": int(record.get("thinking_in_front", 0)),
-                                         "readBack": [(read["reasoning"] or "")[:30] or None, calls_of(read)]}
-                made["before a call"]["promptAsServed"] = first["input_ids"][:k] == served(tok, chat["messages"][:1], TOOLS, thinking=True)
-                if (read["reasoning"] or "").strip() != "The funding is high." or not reads_the_call(read) or len(examples) != 2:
-                    hold(f"a call after its thinking: {made['before a call']}")
-                if not made["before a call"]["promptAsServed"]:
-                    hold("a call after its thinking: its prompt is not the served prompt of a chat asked to think")
-            except (Exception, SystemExit) as err:  # noqa: BLE001 - said
-                made["before a call"] = f"stopped: {str(err)[:160]}"
-                hold(f"a call after its thinking: {made['before a call']}")
+            made["before a call"], more = call_after_its_thinking(name, tok, ends, reader, trainer, path)
+            problems += more
     finally:
         trainer.say = quiet
     out["thinkingRow"] = made
