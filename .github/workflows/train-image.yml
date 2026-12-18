@@ -192,6 +192,19 @@ jobs:
         run: docker build --build-arg BASE="$BASE" --build-arg VERSION="${{ steps.v.outputs.version }}" -t train:check train
       - name: The door's tests and its seal's, inside the image
         run: docker run --rm -e AGENTGATES_DOOR_QUIET=1 -v "$PWD/train/tests:/opt/train/tests:ro" train:check sh -c 'python3 -I /opt/train/tests/test_door.py && python3 -I /opt/train/tests/test_serve.py && python3 -I /opt/train/tests/test_engine.py && python3 -I /opt/train/tests/test_hub.py && python3 -I /opt/train/tests/test_seal.py'
+      # A model with no chat template of its own is written by the door's
+      # (door/templates). It is trained by the image's main Python and served
+      # by either of its two: both must write the same chats alike. (The CPU
+      # check holds these chats, with each model's real tokenizer, to the
+      # maker's own encoding script, and prints the same digests.)
+      - name: Both Pythons of the image write the door's own chat templates alike
+        run: |
+          a=$(docker run --rm -v "$PWD/train/tests:/opt/train/tests:ro" train:check python3 -I /opt/train/tests/check_carried_templates.py)
+          b=$(docker run --rm -v "$PWD/train/tests:/opt/train/tests:ro" train:check /opt/engine/bin/python3 -I /opt/train/tests/check_carried_templates.py)
+          echo "trainer: $a"
+          echo "engine:  $b"
+          pick='import json, sys; d = json.load(sys.stdin); print(d["deepseek_v32"], d["deepseek_v4"], d["texts"])'
+          test -n "$a" && test "$(echo "$a" | python3 -c "$pick")" = "$(echo "$b" | python3 -c "$pick")"
       - name: What the image says it trains and serves is what its libraries hold (architectures.json)
         run: docker run --rm -v "$PWD/train/tests:/opt/train/tests:ro" train:check sh -c 'python3 -I /opt/train/tests/check_architectures.py trainer && /opt/engine/bin/python3 -I /opt/train/tests/check_architectures.py engine'
       - name: The inference engine's own Python, inside the image (no GPU, nothing loaded)

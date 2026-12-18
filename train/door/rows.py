@@ -285,6 +285,21 @@ def _reasoning_apart(m: dict) -> dict:
             "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
 
 
+def _as_given_back(m):
+    """An earlier answer as the door itself gives one back, and as its
+    caller sends it on in the next chat: its words in "content", its
+    thinking apart in "reasoning_content". A row may hold an answer's
+    thinking in its words; a template that writes an earlier answer's words
+    as they are (the door's own for DeepSeek V3.2 and V4, Llama 3's,
+    Mistral's) then wrote that thinking into every later answer's prompt,
+    where the serving process is given none. (A template that cuts an
+    earlier answer's thinking out of its words itself, as Qwen's and
+    DeepSeek R1's do, writes the same chat either way.)"""
+    if not isinstance(m, dict) or m.get("role") != "assistant" or _thinking_of(m) is None:
+        return m
+    return _reasoning_apart(m)
+
+
 _THOUGHT_PROBE, _SAID_PROBE, _ARGS_PROBE = "AGENTGATESTHOUGHTPROBE", "AGENTGATESSAIDPROBE", "AGENTGATESARGSPROBE"
 
 
@@ -356,7 +371,12 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     template that writes none of that turn's words): the row's thinking
     goes back in front of the answer between <think> and </think>; the
     example is marked ("thinking_in_front"), so the trainer says so.
-    Before, such a row trained without its thinking."""
+    Before, such a row trained without its thinking.
+
+    The chat before the answer is read as its caller sends it when the
+    model is served: each earlier answer's thinking apart from its words
+    (_as_given_back)."""
+    before = [_as_given_back(m) for m in before]
     after = [_without_empty_thinking(m) for m in after]
     if thinking is None:
         thinking = carries_thinking(after)

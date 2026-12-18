@@ -39,8 +39,8 @@ in the call form its template writes (GET /serve's "calls": qwen, glm,
 llama3, mistral, gemma4, harmony, pythonic, minimax, minicpm, deepseek or
 dsml; null when its template writes no call a form reads, and its calls are
 read in Qwen's forms). GET /serve's "toolsListed" is false for a model whose
-template writes no list of a chat's tools into the prompt (DeepSeek's): it
-knows its tools from its training and its system message alone. DeepSeek
+template writes no list of a chat's tools into the prompt (DeepSeek's before
+V3.2): it knows its tools from its training and its system message alone. DeepSeek
 V3's and R1's distills' templates write no call either ("calls": null). GET
 /serve's "template" names the model's type when its chats are written by
 the door's own chat template (a model whose repository ships none, and

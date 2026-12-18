@@ -157,8 +157,11 @@ def chat_writer(path: str):
 
         try:
             tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
-        except Exception:  # noqa: BLE001 - a model with no processor to ask
-            pass
+        except Exception:
+            # A processor that does not load: its own error, as before,
+            # unless the door carries a template for this model's type.
+            if T.carried_template(path) is None:
+                raise
     ours = T.own_or_carried(tok, path)
     if not tok.chat_template:
         return tok, None
@@ -182,6 +185,11 @@ def say_carried(render, what: str = "train on") -> None:
     ours = getattr(render, "ours", None)
     if ours and what == "train on":
         say(f"the base model: {T.carried_words(ours)}")
+
+
+def whose_template(render) -> str:
+    """Whose chat template writes a model's chats, in a line of the log."""
+    return "Agentgates' own chat template for it" if getattr(render, "ours", None) else "the model's own template"
 
 
 NO_TEMPLATE = "the base model has no chat template, so its chats cannot be written for it"
@@ -372,7 +380,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         why[words] = why.get(words, 0) + 1
     reasons = "; ".join(f"{n} because {words}" for words, n in sorted(why.items(), key=lambda kv: -kv[1])[:3])
     say(f"{len(rows)} rows make {len(examples)} examples to {what}"
-        + (f": {answers} answers, each read after its chat written by the model's own template as it is served, the loss on the answer alone" if answers and not plain else "")
+        + (f": {answers} answers, each read after its chat written by {whose_template(render)} as it is served, the loss on the answer alone" if answers and not plain else "")
         + (f" ({thinking} rows carry their thinking, trained as the model writes it when asked to think: \"thinking\": true when it is served, or every time for a model with no thinking switch)" if thinking and not plain else "")
         + (f"; {in_front} answers carry their thinking on a chat template that cuts it out of an answer and whose prompt opens none: each is learned with its thinking in front of it, between <think> and </think>" if in_front else "")
         + (f"; {unthought} answers train without their thinking: this model's chat template writes a thinking of its own in its place" if unthought else "")
@@ -458,7 +466,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
             continue
         unlike += not (exact_a and exact_b)
         out.append({"prompt_ids": a[:start], "chosen_ids": a[start:], "rejected_ids": b[start:]})
-    say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served" if render else "")
+    say(f"{len(rows)} pairs to {what}" + (f", each read after its prompt written by {whose_template(render)} as it is served" if render else "")
         + (f"; {in_front} pairs hold an answer with its thinking on a chat template that cuts it out and whose prompt opens none: it is learned in front of that answer, between <think> and </think>" if in_front else "")
         + (f"; {unthought} pairs train without an answer's thinking: this model's chat template writes a thinking of its own in its place" if unthought else "")
         + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write: its own refusal, or tool calls of an answer it leaves out; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
@@ -536,13 +544,38 @@ def reward_as_chat(path: str) -> bool:
     return reward_writer(path)[0]
 
 
+def table_message(m: dict) -> dict:
+    """A reward prompt's message as a table of rows holds it: each call's
+    arguments as JSON text and its id as text, alike in every row. A table
+    gives every row every key some row has, so arguments kept as objects
+    would come back with the other rows' keys, each null; the trainer turns
+    the text into what the model's template takes when it writes the
+    prompt (served_grpo_trainer)."""
+    calls = m.get("tool_calls")
+    if not isinstance(calls, list) or not calls:
+        return m
+    out = dict(m)
+    out["tool_calls"] = []
+    for c in calls:
+        f = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else {}
+        args = f.get("arguments")
+        try:
+            text = args if isinstance(args, str) else json.dumps({} if args is None else args, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            text = "{}"
+        out["tool_calls"].append({"id": T.id_text(c.get("id") if isinstance(c, dict) else None) or "", "type": "function",
+                                  "function": {"name": str(f.get("name") or ""), "arguments": text}})
+    return out
+
+
 def reward_rows(rows: list[dict], as_chat: bool = True) -> list[dict]:
     """The prompt as the chat the model answers when served (its text the
     user's turn, written by the model's own template: TRL would otherwise ask
     the model the bare text), the answer's format said once, and the outcomes
     as JSON text (a column of objects with different labels does not fit one
     table). `as_chat` false: a model with no chat template is asked the text
-    as it is."""
+    as it is. A prompt given as messages keeps its messages, each call's
+    arguments as JSON text (table_message)."""
     out = []
     for row in rows:
         outcomes = R.outcomes_of(row["outcomes"])
@@ -552,7 +585,7 @@ def reward_rows(rows: list[dict], as_chat: bool = True) -> list[dict]:
             if "ANSWER:" not in prompt:
                 prompt = prompt.rstrip() + "\n\n" + line
         else:
-            prompt = R.reward_prompt(prompt)
+            prompt = [table_message(m) for m in R.reward_prompt(prompt)]
             if not any("ANSWER:" in m["content"] for m in prompt):
                 last_user = max((i for i, m in enumerate(prompt) if m["role"] == "user"), default=None)
                 if last_user is None:
@@ -561,6 +594,24 @@ def reward_rows(rows: list[dict], as_chat: bool = True) -> list[dict]:
                     prompt[last_user]["content"] = prompt[last_user]["content"].rstrip() + "\n\n" + line
         out.append({"prompt": prompt, "outcomes": json.dumps(outcomes)})
     return out
+
+
+def served_grpo_trainer(text_args: bool = False):
+    """TRL's GRPO trainer, a prompt given as messages written as the door
+    writes a chat when the model is served (toolcalls.template_messages: a
+    call's arguments the way the model's template takes them, `text_args`
+    as toolcalls.call_shape finds it; ids of nine characters; no field
+    whose value is null). TRL hands a template the row's messages as the
+    table holds them: a call's arguments reached it as text whatever it
+    takes, and a template that reads them as an object wrote a call with
+    none."""
+    from trl import GRPOTrainer
+
+    class ServedGRPOTrainer(GRPOTrainer):
+        def _tokenize_prompts(self, prompts: list):
+            return super()._tokenize_prompts([T.template_messages(p, text_args) if isinstance(p, list) else p for p in prompts])
+
+    return ServedGRPOTrainer
 
 
 def completion_text(completion) -> str:
@@ -674,15 +725,19 @@ def main(job_path: str) -> None:
     # served: a model trained in full goes on with its own, if it kept them.
     chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
         Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
-    reward_tok = None
+    reward_tok, reward_ours, reward_text_args = None, None, False
     if goal == "reward":
-        as_chat, reward_tok, ours = reward_writer(chat_path)
+        as_chat, reward_tok, reward_ours = reward_writer(chat_path)
         train = reward_rows(train, as_chat)
         evals = reward_rows(evals, as_chat) if evals else None
-        if ours:
-            say(f"the base model: {T.carried_words(ours)}")
+        if reward_ours:
+            say(f"the base model: {T.carried_words(reward_ours)}")
         if as_chat:
-            say("each prompt is asked as the user's turn, written by the model's own template as it is served (thinking off)")
+            # How its template takes a call's arguments (an object, or its
+            # JSON text): a prompt given as messages is written so.
+            reward_text_args = bool(T.call_shape(reward_tok if reward_tok is not None else chat_writer(chat_path)[0]))
+            whose = "Agentgates' own chat template for it" if reward_ours else "the model's own template"
+            say(f"each prompt is asked as the user's turn, written by {whose} as it is served (thinking off)")
     rows_record = None
     # At 4 bits the GPU holds the weights and a row of about this many tokens
     # (the door's estimate, hub.py token_bytes): a longer row is left out,
@@ -842,8 +897,9 @@ def main(job_path: str) -> None:
         trainer = served_dpo_trainer()(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
                              **({"quantization_config": quantization} if quantization is not None else {}))
     else:
-        from trl import GRPOConfig, GRPOTrainer
+        from trl import GRPOConfig
 
+        GRPOTrainer = served_grpo_trainer(reward_text_args)
         generations = int(s["generations"])
         batch = int(s["batch_size"])
         if batch % generations:
@@ -893,6 +949,11 @@ def main(job_path: str) -> None:
     if trainer.accelerator.is_main_process:
         processing = getattr(trainer, "processing_class", None)
         if processing is not None:
+            if reward_ours:
+                # The door's own chat template is not kept beside the model:
+                # it is found again by the model's type each time it is
+                # trained on or served, whatever image does it.
+                processing.chat_template = None
             processing.save_pretrained(job["output"])
         record = {
             "trained_by": "Agentgates training machine",

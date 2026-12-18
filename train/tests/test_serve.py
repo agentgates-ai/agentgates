@@ -1667,6 +1667,27 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual((read["reasoning"], self.args(read)), (f"I could write <{D}function_calls> here.", [("open_position", {"market": "ETH"})]))
         read = T.read_answer(one(param("market", "ETH", "true")) + " Done </think> now.", [OPEN], form="dsml")
         self.assertEqual((self.args(read), read["reasoning"], read["content"]), ([("open_position", {"market": "ETH"})], None, "Done </think> now."))
+        # The second model's review of the reader (its first pass). A group
+        # is read tag by tag, as its maker's own reader reads one: a value
+        # that holds the text of a call's or a group's close is still a
+        # value (the call was lost, the group cut at that text).
+        for value in (f"A group ends with </{D}function_calls>.", f"A call ends with </{D}invoke>.", f"<{D}invoke name=\"wait\">"):
+            read = T.read_answer(one(param("market", value, "true")), [OPEN], form="dsml")
+            self.assertEqual((self.args(read), read["content"]), ([("open_position", {"market": value})], ""), value)
+        # An argument's name that holds a quote, as the maker's reader takes it.
+        read = T.read_answer(one(param('a"b', "x", "true")), [OPEN], form="dsml")
+        self.assertEqual(self.args(read), [("open_position", {'a"b': "x"})])
+        # Words that name a group's opening, of any of the three kinds,
+        # before a real group: the words stay words and the call is read.
+        for named in (f"<{D}function_calls>", f"<{D}tool_calls>", f"<{D} calls>"):
+            read = T.read_answer(f"I write a {named} block now. " + one(param("market", "ETH", "true"), "tool_calls"), [OPEN], form="dsml")
+            self.assertEqual((self.args(read), read["content"]), ([("open_position", {"market": "ETH"})], f"I write a {named} block now."), named)
+        # Two groups in one answer, and words between and after them.
+        read = T.read_answer(one(param("market", "ETH", "true")) + " then " + one(param("market", "BTC", "true")) + " done.", [OPEN], form="dsml")
+        self.assertEqual((self.args(read), read["content"]), ([("open_position", {"market": "ETH"}), ("open_position", {"market": "BTC"})], "then  done."))
+        # A group whose tags are written one way and closed another is no group.
+        mixed = f'<{D}tool_calls>\n<{D}invoke name="wait">\n</{D}invoke>\n</{D} calls>'
+        self.assertEqual(T.read_answer(mixed, [WAIT], form="dsml")["tool_calls"], [])
         # Another form's reader makes no call of it, and it makes none of theirs.
         for form in ("qwen", "glm", "deepseek", "minimax", None):
             self.assertEqual(T.read_answer(v32, [weather], form=form)["tool_calls"], [], form)
@@ -1702,9 +1723,10 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual(T.own_or_carried(tok, folders["deepseek_v4"]), "deepseek_v4")
             self.assertEqual(tok.chat_template, T.carried_template(folders["deepseek_v4"])[1])
             self.assertIn("Agentgates' own template for DeepSeek V4", T.carried_words("deepseek_v4"))
-            # A model trained here that kept the door's template beside its
-            # weights is known by its text, whatever folder it is read from.
-            self.assertEqual(T.own_or_carried(tok, folders[None]), "deepseek_v4")
+            # A tokenizer that has a template keeps it and is said to be its
+            # own: the door's is never kept beside a trained model, it is
+            # found again by the model's type each time.
+            self.assertIsNone(T.own_or_carried(tok, folders["deepseek_v4"]))
             # A model with a template of its own keeps its own, whatever its type.
             own = Tok()
             own.chat_template = "{{ messages }}"
@@ -1714,18 +1736,16 @@ class CallFormTests(unittest.TestCase):
             bare = Tok()
             self.assertIsNone(T.own_or_carried(bare, folders[None]))
             self.assertIsNone(bare.chat_template)
-        # Each carried template is a file of the image. Outside its
-        # comments, every line of it begins and ends inside a mark that
-        # takes the space around it: a line of its own between two marks
-        # would be written into every chat.
+        # Each carried template is a file of the image. Nothing of it
+        # stands outside a mark that takes the space around it: a word or a
+        # line between two marks would be written into every chat.
         import re
         for kind, (label, name) in T.CARRIED.items():
             text = (HERE.parent / "door" / "templates" / name).read_text("utf-8")
-            self.assertEqual(T.carried_kind(text), kind)
-            for line in re.sub(r"\{#-.*?-#\}", "", text, flags=re.S).splitlines():
-                stripped = line.strip()
-                if stripped:
-                    self.assertTrue(stripped.startswith(("{%-", "{{-")) and stripped.endswith(("-%}", "-}}")), f"{name}: {line[:80]!r}")
+            self.assertGreater(len(text), 3000, name)
+            rest = re.sub(r"\{#-.*?-#\}", "", text, flags=re.S)
+            rest = re.sub(r"\{%-.*?-%\}|\{\{-.*?-\}\}", "", rest, flags=re.S)
+            self.assertEqual(rest.strip(), "", f"{name}: {rest.strip()[:80]!r}")
 
     def test_a_template_that_prints_an_object_as_python_does_is_given_text(self):
         class Printed(FormTok):
@@ -1783,6 +1803,13 @@ class CallFormTests(unittest.TestCase):
                            (f'<{D}function_calls>\n<{D}invoke name="wait">\n<{D}parameter name="reason" string="true"></think></{D}parameter>\n</{D}invoke>\n</{D}function_calls>') * (m // 12),
                            (f"<{D}function_calls></think>") * (m // 2), f"<{D} calls>" + f"</{D} invoke>" * m, f"<{D}function_calls>" + f'<{D}invoke name="wait">\n</{D}invoke>' * (m // 4) + "x",
                            D * m, f"<{D}" * m]
+        # One closed group of as many calls, and one call of as many
+        # arguments, as 16,384 marks make (the second model's review: the
+        # reader looked for both spellings of every tag to the text's end).
+        invoke = f'<{D}invoke name="wait">\n<{D}parameter name="reason" string="true">x</think></{D}parameter>\n</{D}invoke>\n'
+        hostile["dsml"] += [f"<{D}function_calls>\n" + invoke * m + f"</{D}function_calls>", (f"<{D}function_calls>\n" + invoke + f"</{D}function_calls>") * m,
+                            f'<{D}tool_calls>\n<{D}invoke name="wait">\n' + f'<{D}parameter name="k" string="false">1</{D}parameter>\n' * m + f"</{D}invoke>\n</{D}tool_calls>",
+                            f"<{D} calls>\n" + invoke.replace(D, D + " ") * m + f"</{D} calls>", f"<{D}function_calls> x " * m + f"<{D}function_calls>\n" + invoke + f"</{D}function_calls>"]
         for form, texts in hostile.items():
             for text in texts:
                 for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):

@@ -4,8 +4,11 @@
     expected text and to that script on the chats the door serves. Roles: system, user, assistant, tool. The tools
     are written on the first system message (on an empty one when the chat has none). A run of user messages and
     tools' results is one user turn, its parts two lines apart, each result inside <tool_result>, the results in
-    the order of the calls they answer. thinking (or enable_thinking) true: a user turn ends with <think>, the last
-    one alone when the chat has no tools; false, the default: with </think>. A call's arguments are an object. -#}
+    the order of the calls they answer (a result whose id no call of that turn has, first, as the maker's script
+    orders it; where two calls have one id, at the later one's place). thinking (or enable_thinking) true: a user
+    turn ends with <think>, the last one alone when the chat has no tools; false, the default: with </think>. A
+    call's arguments are an object. Where a row's results name no call, the door gives them the ids of the calls no
+    later result names (toolcalls.template_messages), and they are written at those calls' places. -#}
 {%- set DSML = "｜DSML｜" -%}
 {%- if thinking is not defined or thinking is none -%}
     {%- set thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else false -%}
@@ -40,7 +43,11 @@
         {%- set text = m.content if (m.content is defined and m.content is string) else "" -%}
         {%- if m.role == "tool" -%}
             {%- set id = m.tool_call_id if m.tool_call_id is defined else "" -%}
-            {%- set ns.blocks = ns.blocks + [{"result": true, "k": (ns.order.index(id) if (id and id in ns.order) else 0), "c": text}] -%}
+            {%- set place = namespace(k=0) -%}
+            {%- for call_id in ns.order -%}
+                {%- if id and call_id == id -%}{%- set place.k = loop.index0 -%}{%- endif -%}
+            {%- endfor -%}
+            {%- set ns.blocks = ns.blocks + [{"result": true, "k": place.k, "c": text}] -%}
         {%- else -%}
             {%- set ns.blocks = ns.blocks + [{"result": false, "k": 0, "c": text}] -%}
         {%- endif -%}

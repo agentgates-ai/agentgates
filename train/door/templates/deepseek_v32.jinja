@@ -3,7 +3,9 @@
     build holds it to the maker's test input and expected text and to that script on the chats the door serves.
     Roles: system, user, assistant, tool. The tools are written on the first system message (on an empty one when
     the chat has none). thinking (or enable_thinking) true: the last user's turn, and each tool's results after it,
-    end with <think>; false, the default: with </think>. A call's arguments are an object. -#}
+    end with <think>; false, the default: with </think>. A call's arguments are an object. A run of tools' results
+    is closed where the run ends, whatever number of calls the turn before it made: the maker's script closes it
+    after as many results as that turn had calls, leaves it open with fewer and refuses more. -#}
 {%- set DSML = "｜DSML｜" -%}
 {%- if thinking is not defined or thinking is none -%}
     {%- set thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else false -%}

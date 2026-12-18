@@ -757,6 +757,39 @@ class ServedRowTests(unittest.TestCase):
         with self.assertRaises(rows.RowError):
             rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], other)
 
+    def test_an_earlier_answers_thinking_is_out_of_what_a_later_answer_reads(self):
+        # The second model's review of session 26: a chat of several turns
+        # that holds each answer's thinking in its words. A template that
+        # writes an earlier answer's words as they are (the door's own for
+        # DeepSeek V3.2 and V4, Llama 3's) wrote that thinking into every
+        # later answer's prompt, which no caller sends when the model is
+        # served: the door gives an answer back with its thinking apart.
+        seen = []
+
+        def whole(messages, tools, add_generation_prompt, thinking=False):
+            seen.append([dict(m) for m in messages])
+            out = ""
+            for m in messages:
+                out += f"<|{m['role']}|>" + (m.get("content") or "") + ("<|end|>" if m["role"] == "assistant" else "")
+            return out + ("<|assistant|>" if add_generation_prompt else "")
+
+        chat = {"messages": [{"role": "user", "content": "BTC moved 2%."}, {"role": "assistant", "content": "<think>\nThe funding is high.\n</think>\n\nI wait."},
+                             {"role": "user", "content": "And now?"}, {"role": "assistant", "content": "<think>\nNothing changed.\n</think>\n\nStill waiting."}]}
+        first, second = rows.chat_examples([chat], whole)
+        self.assertEqual(second["prompt"], "<|user|>BTC moved 2%.<|assistant|>I wait.<|end|><|user|>And now?<|assistant|>")
+        self.assertEqual(second["completion"], "<think>\nNothing changed.\n</think>\n\nStill waiting.<|end|>")
+        # The template is handed the earlier answer's thinking apart, as a
+        # caller hands it on: one that keeps every turn's thinking (DeepSeek
+        # V4's with tools) writes it from there.
+        earlier = [m for chat_seen in seen for m in chat_seen[:-1] if m["role"] == "assistant" and len(chat_seen) > 2]
+        self.assertTrue(earlier and all(m["content"] == "I wait." and m.get("reasoning_content") == "The funding is high." for m in earlier), earlier[:2])
+        # An earlier answer that carries none, or gives it apart already, is as it was.
+        plain = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
+        self.assertEqual(rows.chat_examples([plain], whole)[1]["prompt"], "<|user|>a<|assistant|>b<|end|><|user|>c<|assistant|>")
+        # Words before an empty thinking are an answer's own words, kept.
+        kept = {"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "Sure.\n<think>\n\n</think>\n\nb"}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}]}
+        self.assertIn("Sure.\n<think>\n\n</think>\n\nb", rows.chat_examples([kept], whole)[1]["prompt"])
+
     def test_a_template_that_writes_reasoning_only_beside_calls(self):
         # The older Gemma 4 template's shape (the second model's review of
         # session 26): a message's reasoning is written only beside its

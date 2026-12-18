@@ -715,6 +715,99 @@ def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: 
                 else:
                     same += 1
         out["promptsAsTheMakerEncodes"] = same
+        # Chats that carry their thinking (the second model's review): each
+        # answer's prompt, and its prompt with its answer, against the
+        # maker's own encoding of a chat asked to think. The row holds each
+        # thinking in the answer's words; the maker's script is handed the
+        # chat as the door gives it back, the thinking apart. V4 keeps
+        # every turn's thinking with tools, V3.2 the last turn's.
+        thought = lambda words, why: {"role": "assistant", "content": f"<think>\n{why}\n</think>\n\n{words}"}  # noqa: E731
+        apart = lambda words, why: {"role": "assistant", "content": words, "reasoning_content": why}  # noqa: E731
+        rich = {"market": "BTC", "stops": [101250.5, 9.9e4], "meta": {"desk": "ZEBRA-7", "tags": ["a", "b"]}, "reduce_only": False, "limit": None, "empty": "",
+                "note": 'two\nlines, "quoted" and </think>'}
+        call = {"id": "call00009", "type": "function", "function": {"name": "open_position", "arguments": json.dumps(rich, ensure_ascii=False)}}
+        both = 0
+        for label, make, tools in (
+                ("thinking, two turns", lambda a: [{"role": "user", "content": "BTC moved 2%."}, a("I wait.", "The funding is high."), {"role": "user", "content": "And now?"},
+                                                 a("Still waiting.", "Nothing changed.")], None),
+                ("thinking, two turns, tools", lambda a: [TOOL_CHAT["messages"][0], {"role": "user", "content": "Open."}, {**a("", "The funding is high."), "tool_calls": [call]},
+                                                        {"role": "tool", "tool_call_id": "call00009", "content": "opened"}, a("Opened.", "It filled."),
+                                                        {"role": "user", "content": "Close?"}, a("Not yet.", "No reason to.")], TWO_TOOLS)):
+            row, measure = {"messages": make(thought), **({"tools": tools} if tools else {})}, make(apart)
+            try:
+                examples, record = trainer.imitate_rows([row], path, 16384, 16384)
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+                said(f"{label}: the trainer stops: {str(err)[:240]}")
+                continue
+            answers = [i for i, m in enumerate(measure) if m["role"] == "assistant"]
+            if record["refused"] or len(examples) != len(answers):
+                said(f"{label}: {len(examples)} examples for {len(answers)} answers, {record['refused']} left out")
+                continue
+            for ex, at in zip(examples, answers):
+                k = sum(1 for l in ex["labels"] if l == -100)
+                want = served(tok, measure[:at], tools, thinking=True)
+                whole = list(tok(maker.encode_messages(for_maker(measure[:at + 1], tools), thinking_mode="thinking"), add_special_tokens=False)["input_ids"])
+                if ex["input_ids"][:k] != want:
+                    apart_at = next((i for i, (a, b) in enumerate(zip(ex["input_ids"], want)) if a != b), min(k, len(want)))
+                    said(f"{label}, the answer at {at}: its prompt is not the maker's encoding of a chat asked to think ({k} tokens against {len(want)}: "
+                         f"ours {tok.decode(ex['input_ids'][max(0, apart_at - 12):apart_at + 12])!r}, the maker's {tok.decode(want[max(0, apart_at - 12):apart_at + 12])!r})")
+                elif ex["input_ids"] != whole:
+                    apart_at = next((i for i, (a, b) in enumerate(zip(ex["input_ids"], whole)) if a != b), min(len(ex["input_ids"]), len(whole)))
+                    said(f"{label}, the answer at {at}: its prompt with its answer is not the maker's encoding ({len(ex['input_ids'])} tokens against {len(whole)}: "
+                         f"ours {tok.decode(ex['input_ids'][max(0, apart_at - 12):apart_at + 12])!r}, the maker's {tok.decode(whole[max(0, apart_at - 12):apart_at + 12])!r})")
+                else:
+                    both += 1
+        out["thinkingChatsAsTheMakerEncodes"] = both
+        # A turn of two calls answered in the other order, then the user's
+        # words in the same run, and a call whose arguments hold every kind
+        # of value: thinking off, each prompt and each prompt with its
+        # answer against the maker's.
+        other = {"messages": [TOOL_CHAT["messages"][0], {"role": "user", "content": "Open and alert."},
+                              {"role": "assistant", "content": "On it.", "tool_calls": [call, {"id": "call00010", "type": "function", "function": {"name": "set_alert", "arguments": json.dumps(SECOND_CALL)}}]},
+                              {"role": "tool", "tool_call_id": "call00010", "content": "set"}, {"role": "tool", "tool_call_id": "call00009", "content": "opened"},
+                              {"role": "user", "content": "And now?"}, {"role": "assistant", "content": ANSWER}], "tools": TWO_TOOLS}
+        whole_same = 0
+        try:
+            examples, record = trainer.imitate_rows([other], path, 16384, 16384)
+            answers = [i for i, m in enumerate(other["messages"]) if m["role"] == "assistant"]
+            if record["refused"] or len(examples) != len(answers):
+                said(f"two calls answered in the other order: {len(examples)} examples for {len(answers)} answers, {record['refused']} left out")
+            for ex, at in zip(examples, answers):
+                whole = list(tok(maker.encode_messages(for_maker(other["messages"][:at + 1], TWO_TOOLS), thinking_mode="chat"), add_special_tokens=False)["input_ids"])
+                if ex["input_ids"] != whole:
+                    apart_at = next((i for i, (a, b) in enumerate(zip(ex["input_ids"], whole)) if a != b), min(len(ex["input_ids"]), len(whole)))
+                    said(f"two calls answered in the other order, the answer at {at}: not the maker's encoding ({len(ex['input_ids'])} tokens against {len(whole)}: "
+                         f"ours {tok.decode(ex['input_ids'][max(0, apart_at - 12):apart_at + 12])!r}, the maker's {tok.decode(whole[max(0, apart_at - 12):apart_at + 12])!r})")
+                else:
+                    whole_same += 1
+            # The call with every kind of value, read back by the serving process.
+            reader = T.reader_for(tok, render, stops(tok, path))
+            read = served_answer(reader, tok, stops(tok, path), examples[0], TWO_TOOLS)
+            if calls_of(read) != [["open_position", rich], ["set_alert", SECOND_CALL]] or read["content"] != "On it.":
+                said(f"a call whose arguments hold every kind of value reads back as {calls_of(read)}, words {read['content'][:40]!r}")
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+            said(f"two calls answered in the other order: {type(err).__name__}: {str(err)[:240]}")
+        out["wholeChatsAsTheMakerEncodes"] = whole_same
+        # The chats the image's build writes with both of its Pythons
+        # (tests/check_carried_templates.py), every prefix, thinking off
+        # and on: each as the maker's script writes it. Their digest is
+        # printed: the build's two digests for this type are this one.
+        import check_carried_templates as C
+
+        alike = refused = 0
+        for label, messages, tools, thinking in C.prefixes():
+            got = render(messages, tools, True, thinking)
+            try:
+                theirs = maker.encode_messages(for_maker(messages, tools), thinking_mode="thinking" if thinking else "chat")
+            except AssertionError:
+                refused += 1  # (the maker's own rule: an answer of words with no thinking, asked to think)
+                continue
+            if got != theirs:
+                at = next((i for i, (a, b) in enumerate(zip(got, theirs)) if a != b), min(len(got), len(theirs)))
+                said(f"{label}, {len(messages)} messages, thinking {thinking}: not as the maker's script writes it, apart at {at}: ours {got[max(0, at - 60):at + 60]!r}, the maker's {theirs[max(0, at - 60):at + 60]!r}")
+            else:
+                alike += 1
+        out["buildChatsAsTheMakerWrites"], out["makerRefuses"], out["buildDigest"] = alike, refused, C.digest_of(render)[0]
         if "its repository ships no chat template" not in " ".join(lines) or "Agentgates' own template" not in " ".join(lines):
             said(f"the trainer does not say its chats are written by the door's own template: {' '.join(lines)[:300]}")
         # A reward prompt: asked as a chat, written by the tokenizer GRPO is
@@ -1006,32 +1099,66 @@ def trl_takes_them(work: Path, trainer) -> dict:
     if not math.isfinite(loss):
         out["problems"].append(f"DPO's step gave a loss of {loss}")
     rewards = trainer.reward_rows([REWARD, REWARD], trainer.reward_as_chat(path))
-    grpo = GRPOTrainer(model=path, reward_funcs=[trainer.outcome_reward],
-                       args=GRPOConfig(output_dir=str(work / "grpo"), num_generations=2, max_completion_length=8, steps_per_generation=1,
-                                       chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
-                       train_dataset=Dataset.from_list(rewards), peft_config=adapter.lora_config(4, 8))
+    # The trainer's own GRPO trainer: a prompt given as messages is written
+    # as the door writes a chat when the model is served.
+    grpo = trainer.served_grpo_trainer(False)(
+        model=path, reward_funcs=[trainer.outcome_reward],
+        args=GRPOConfig(output_dir=str(work / "grpo"), num_generations=2, max_completion_length=8, steps_per_generation=1,
+                        chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
+        train_dataset=Dataset.from_list(rewards), peft_config=adapter.lora_config(4, 8))
     written = grpo._tokenize_prompts([rewards[0]["prompt"]])[0][0]
     if list(written) != served(tok, rewards[0]["prompt"]):
         out["problems"].append("GRPO does not write the reward prompt in the served tokens")
+    # A reward prompt given as messages, a call in it, read back from a
+    # table that also holds a row of words (a table gives every row every
+    # key some row has): written as the door writes that chat, the call's
+    # arguments an object for this template. TRL handed the template the
+    # row's own text, which this template writes as text inside its JSON.
+    with_call = {"prompt": [{"role": "user", "content": "Open."},
+                            {"role": "assistant", "content": "", "tool_calls": [{"id": "call00001", "type": "function",
+                                                                                 "function": {"name": "open_position", "arguments": "{\"market\": \"BTC\", \"margin_usd\": 20.5}"}}]},
+                            {"role": "tool", "tool_call_id": "call00001", "content": "opened"}, {"role": "user", "content": "Close it now?"}],
+                 "outcomes": {"close": 1.0, "hold": -1.0}}
+    called = trainer.reward_rows([with_call, REWARD], True)
+    back = Dataset.from_list(called)[0]["prompt"]
+    try:
+        written = list(grpo._tokenize_prompts([back])[0][0])
+        text = tok.decode(written)
+        out["rewardPromptWithACall"] = f"{len(written)} tokens"
+        if written != served(tok, called[0]["prompt"]) or '"margin_usd": 20.5' not in text or "\\\"market" in text:
+            out["problems"].append(f"a reward prompt given as messages with a call in it is not written as the served chat: {text[-300:]!r}")
+    except Exception as err:  # noqa: BLE001 - said
+        out["problems"].append(f"a reward prompt given as messages with a call in it: {type(err).__name__}: {str(err)[:300]}")
     # A model whose repository ships no chat template (DeepSeek V4 Flash's
     # tokenizer, the tiny Qwen3's weights standing in for its own): GRPO,
     # given the tokenizer the trainer hands it, writes the reward prompt
     # with the door's own template, as that tokenizer itself writes it
-    # (held to the maker's encoding where the family is checked).
+    # (held to the maker's encoding where the family is checked), and a
+    # call in a prompt given as messages with its arguments.
     v4 = _FETCHED.get("deepseek-v4-flash")
     if v4:
         as_chat, reward_tok, ours = trainer.reward_writer(v4)
-        carried_rows = trainer.reward_rows([REWARD, REWARD], as_chat)
+        carried_rows = trainer.reward_rows([REWARD, with_call], as_chat)
         try:
-            given = GRPOTrainer(model=path, reward_funcs=[trainer.outcome_reward], processing_class=reward_tok,
-                                args=GRPOConfig(output_dir=str(work / "grpo-carried"), num_generations=2, max_completion_length=8, steps_per_generation=1,
-                                                chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
-                                train_dataset=Dataset.from_list(carried_rows), peft_config=adapter.lora_config(4, 8))
+            given = trainer.served_grpo_trainer(False)(
+                model=path, reward_funcs=[trainer.outcome_reward], processing_class=reward_tok,
+                args=GRPOConfig(output_dir=str(work / "grpo-carried"), num_generations=2, max_completion_length=8, steps_per_generation=1,
+                                chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
+                train_dataset=Dataset.from_list(carried_rows), peft_config=adapter.lora_config(4, 8))
             written = list(given._tokenize_prompts([carried_rows[0]["prompt"]])[0][0])
             want = list(reward_tok.apply_chat_template([carried_rows[0]["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0])
             out["grpoWithTheDoorsTemplate"] = f"{ours}: {len(written)} tokens"
             if written != want or not as_chat or ours != "deepseek_v4":
                 out["problems"].append(f"GRPO, given the tokenizer that holds the door's template, does not write the reward prompt with it ({len(written)} tokens against {len(want)})")
+            back = Dataset.from_list(carried_rows)[1]["prompt"]
+            text = reward_tok.decode(list(given._tokenize_prompts([back])[0][0]))
+            if 'name="margin_usd" string="false">20.5<' not in text or 'name="market" string="true">BTC<' not in text or "<tool_result>opened</tool_result>" not in text:
+                out["problems"].append(f"a reward prompt with a call in it, on the door's template: the call's arguments are not written: {text[-400:]!r}")
+            # The door's template is not kept beside a trained model.
+            reward_tok.chat_template = None
+            reward_tok.save_pretrained(str(work / "kept"))
+            if (work / "kept" / "chat_template.jinja").exists() or "chat_template" in json.loads((work / "kept" / "tokenizer_config.json").read_text()):
+                out["problems"].append("a tokenizer saved with no template kept one")
         except Exception as err:  # noqa: BLE001 - said
             out["problems"].append(f"GRPO does not take the tokenizer that holds the door's template: {type(err).__name__}: {str(err)[:300]}")
     # The router of a mixture written the Qwen2-MoE way: left alone.
