@@ -292,6 +292,14 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     return {"prompt": prompt, "completion": answer}
 
 
+def answer_of(before: list, after: list, tools, render) -> dict:
+    """What a model trained here reads before the messages `after` and
+    learns to write for them ({"prompt", "completion"}, as _answer writes
+    every example): the serving process reads a model's calls in the form
+    this text has (toolcalls.reader_for)."""
+    return _answer(before, after, tools, render, 0)
+
+
 def _written(before: list, after: list, tools, render, n: int) -> dict:
     """_answer's text as the template writes it. A template that writes the
     system message into the last user turn alone (Mistral 7B v0.3's) writes

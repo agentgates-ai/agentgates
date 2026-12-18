@@ -536,7 +536,24 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(out[2], {"role": "tool", "content": "ok", "tool_call_id": ids[0]})
         self.assertEqual(T.call_id9("call00001"), "call00001", "an id of that shape stays")
         self.assertEqual(T.call_id9("call_" + "ab" * 12), T.call_id9("call_" + "ab" * 12))
-        self.assertNotIn("id", T.template_messages([{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": {}}}]}])[0]["tool_calls"][0])
+        # A call that names no id gets one by its place, nine letters and
+        # digits, and the tool answers after it that name none take their
+        # calls' ids in order (Mistral's templates refuse a call without one).
+        out = T.template_messages([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": {}}}, {"id": "c9", "function": {"name": "wait", "arguments": {}}},
+                                                                   {"function": {"name": "open_position", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": "b"},
+            {"role": "tool", "content": "a"},
+            {"role": "tool", "content": "c"},
+            {"role": "tool", "content": "one too many"},
+            {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": {}}}]},
+        ])
+        ids = [c["id"] for c in out[1]["tool_calls"]]
+        self.assertTrue(all(len(i) == 9 and i.isalnum() for i in ids) and len(set(ids)) == 3, ids)
+        self.assertEqual(ids[1], T.call_id9("c9"))
+        self.assertEqual([m.get("tool_call_id") for m in out[2:6]], [ids[1], ids[0], ids[2], None])
+        self.assertNotEqual(out[6]["tool_calls"][0]["id"], ids[0], "a later call's id is its own")
 
     def test_a_base_is_asked_by_name_only_under_an_adapter(self):
         msgs = {"messages": [{"role": "user", "content": "hi"}]}
@@ -553,6 +570,241 @@ class ToolCallTests(unittest.TestCase):
 # Agentgates' AI door, as a machine that serves renters names it.
 DOOR_KEY = int("44" * 32, 16)
 DOOR = agauth.evm_address_of(DOOR_KEY)
+
+
+def _gemma(v) -> str:
+    """A value as Gemma 4's template writes a call's argument."""
+    if isinstance(v, str):
+        return T.GEMMA_QUOTE + v + T.GEMMA_QUOTE
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, dict):
+        return "{" + ",".join(f"{k}:{_gemma(v[k])}" for k in sorted(v)) + "}"
+    if isinstance(v, list):
+        return "[" + ",".join(_gemma(x) for x in v) + "]"
+    return "null" if v is None else str(v)
+
+
+class Added:
+    def __init__(self, content: str):
+        self.content, self.special = content, True
+
+
+class FormTok:
+    """A stand-in tokenizer whose chat template writes a call in one form,
+    with that form's marks as special tokens: one token a mark, one a
+    character. skip_special_tokens drops every mark, as a real tokenizer
+    drops Mistral's [TOOL_CALLS] or Gemma 4's <|tool_call>."""
+
+    MARKS = ["<eos>", "<|user|>", "<|assistant|>", T.TOOL_CALLS, T.ARGS, T.CALL_ID, T.GEMMA_CALL_OPEN, T.GEMMA_CALL_CLOSE, T.GEMMA_QUOTE,
+             "<|channel>", "<channel|>", T.H_START, T.H_END, T.H_MESSAGE, T.H_CHANNEL, T.H_CONSTRAIN, "<|call|>", "<function", "[THINK]", "[/THINK]"]
+
+    def __init__(self, form: str, refuse: bool = False):
+        self.form, self.refuse = form, refuse
+        self.ids = {m: i + 1 for i, m in enumerate(self.MARKS)}
+        self.back = {i: m for m, i in self.ids.items()}
+        self.eos_token, self.eos_token_id, self.unk_token_id = "<eos>", self.ids["<eos>"], 0
+        self.all_special_ids = [self.eos_token_id]
+        self.added_tokens_decoder = {i: Added(m) for i, m in self.back.items()}
+        self.chat_template = "stand-in"
+
+    def calls(self, calls: list) -> str:
+        f = self.form
+        if f == "mistral":
+            return "".join(f"{T.TOOL_CALLS}{c['function']['name']}{T.ARGS}{json.dumps(c['function']['arguments'])}" for c in calls)
+        if f == "mistral-list":
+            return T.TOOL_CALLS + " " + json.dumps([{**c["function"], "id": c["id"]} for c in calls])
+        if f == "gemma4":
+            return "".join(f"{T.GEMMA_CALL_OPEN}call:{c['function']['name']}{_gemma(c['function']['arguments'])}{T.GEMMA_CALL_CLOSE}" for c in calls)
+        if f == "glm":
+            return "".join("<tool_call>" + c["function"]["name"] + "".join(
+                f"<arg_key>{k}</arg_key><arg_value>{v if isinstance(v, str) else json.dumps(v)}</arg_value>" for k, v in c["function"]["arguments"].items())
+                + "</tool_call>" for c in calls)
+        if f == "llama3":
+            return json.dumps({"name": calls[0]["function"]["name"], "parameters": calls[0]["function"]["arguments"]})
+        if f == "minicpm":
+            return "".join(f'<function name="{c["function"]["name"]}">' + "".join(f'<param name="{k}">{v}</param>' for k, v in c["function"]["arguments"].items())
+                           + "</function>" for c in calls)
+        if f == "harmony":
+            c = calls[0]["function"]
+            return f" to=functions.{c['name']}{T.H_CHANNEL}commentary json{T.H_MESSAGE}{json.dumps(c['arguments'])}<|call|>"
+        return ""  # a template that writes no call
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
+        if self.refuse and any(m.get("tool_calls") for m in messages):
+            raise ValueError("this template takes no tool calls")
+        out = []
+        for m in messages:
+            if m["role"] == "assistant":
+                head = T.H_START + "assistant" if self.form == "harmony" else "<|assistant|>"
+                body = self.calls(m["tool_calls"]) if m.get("tool_calls") else m.get("content") or ""
+                out.append(head + body + ("" if self.form == "harmony" and m.get("tool_calls") else "<eos>"))
+            else:
+                out.append("<|user|>" + (m.get("content") or ""))
+        if add_generation_prompt:
+            out.append(T.H_START + "assistant" if self.form == "harmony" else "<|assistant|>")
+        return "".join(out)
+
+    def __call__(self, text, add_special_tokens=False):
+        ids, i = [], 0
+        while i < len(text):
+            mark = next((m for m in self.MARKS if text.startswith(m, i)), None)
+            if mark:
+                ids.append(self.ids[mark])
+                i += len(mark)
+            else:
+                ids.append(1000 + ord(text[i]))
+                i += 1
+        return {"input_ids": ids}
+
+    def convert_tokens_to_ids(self, token):
+        return self.ids.get(token, 0)
+
+    def convert_ids_to_tokens(self, i):
+        return self.back.get(i) if i in self.back else chr(i - 1000) if i >= 1000 else "<unk>"
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(chr(i - 1000) if i >= 1000 else "" if skip_special_tokens else self.back.get(i, "") for i in ids)
+
+
+class CallFormTests(unittest.TestCase):
+    """Each family's call form, written as its own chat template writes it
+    (read at their revisions, 2026-12-18), read back as the same call."""
+
+    def args(self, read) -> list:
+        return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in read["tool_calls"]]
+
+    def test_glm_writes_a_name_then_each_key_and_value(self):
+        # GLM-4.5: a line between each; a string as it is, any other value as JSON.
+        text = ("\n<tool_call>open_position\n<arg_key>market</arg_key>\n<arg_value>ETH</arg_value>\n<arg_key>margin_usd</arg_key>\n<arg_value>20.5</arg_value>\n"
+                "<arg_key>reduce</arg_key>\n<arg_value>false</arg_value>\n<arg_key>sides</arg_key>\n<arg_value>{\"ETH\": \"short\"}</arg_value>\n"
+                "<arg_key>reason</arg_key>\n<arg_value>Funding is crowded.\nThe figure came hot.</arg_value>\n</tool_call>")
+        read = T.read_answer(text, [OPEN], form="glm")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5, "reduce": False, "sides": {"ETH": "short"},
+                                                              "reason": "Funding is crowded.\nThe figure came hot."})])
+        # GLM-4.7 and GLM-5 on: no lines, the prompt opens the thinking.
+        read = T.read_answer("</think>Short ETH.<tool_call>open_position<arg_key>market</arg_key><arg_value>ETH</arg_value><arg_key>leverage</arg_key>"
+                             "<arg_value>3</arg_value></tool_call><tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [OPEN, WAIT], opened=True, form="glm")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "leverage": 3}), ("wait", {"reason": "x"})])
+        self.assertEqual((read["content"], read["reasoning"]), ("Short ETH.", None))
+        # A call with no arguments, and one cut off.
+        self.assertEqual(self.args(T.read_answer("<tool_call>wait</tool_call>", [WAIT], form="glm")), [("wait", {})])
+        read = T.read_answer("I wait.<tool_call>wait<arg_key>rea", [WAIT], form="glm")
+        self.assertEqual((read["content"], read["tool_calls"], read["unfinished"]), ("I wait.", [], True))
+        # Qwen's readers never read GLM's form: that was the gap.
+        self.assertEqual(T.read_answer("<tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [WAIT])["tool_calls"], [])
+
+    def test_llama3_writes_the_whole_answer_as_one_call(self):
+        read = T.read_answer('{"name": "open_position", "parameters": {"market": "ETH", "margin_usd": 20.5}}', [OPEN], form="llama3")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5})])
+        self.assertEqual(read["content"], "")
+        read = T.read_answer('{"name": "wait", "parameters": {"reason": "a"}}; {"name": "wait", "parameters": {"reason": "b"}}', [WAIT], form="llama3")
+        self.assertEqual(self.args(read), [("wait", {"reason": "a"}), ("wait", {"reason": "b"})])
+        # JSON that calls no tool the chat offered stays words; a call cut
+        # off where the answer stopped is no call.
+        for text in ('{"name": "Bob", "parameters": {}}', '{"price": 97250}', 'I wait. {"name": "wait", "parameters": {}}'):
+            self.assertEqual(T.read_answer(text, [WAIT], form="llama3")["tool_calls"], [], text)
+            self.assertEqual(T.read_answer(text, [WAIT], form="llama3")["content"], text)
+        read = T.read_answer('{"name": "wait", "parameters": {"rea', [WAIT], form="llama3")
+        self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+
+    def test_mistral_writes_a_list_or_each_call_after_its_mark(self):
+        # Mistral 7B v0.3: one mark, a JSON list of calls with their ids.
+        read = T.read_answer('[TOOL_CALLS] [{"name": "open_position", "arguments": {"market": "ETH"}, "id": "abc123def"}, '
+                             '{"name": "wait", "arguments": {"reason": "x"}, "id": "abc123deg"}]', [OPEN, WAIT], form="mistral")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH"}), ("wait", {"reason": "x"})])
+        # Ministral 3, Mistral Small 4 and Large 4: each call after its own
+        # mark, words before them; an id after [CALL_ID] where one is written.
+        read = T.read_answer('Opening.[TOOL_CALLS]open_position[ARGS]{"market": "ETH"}[TOOL_CALLS]wait[CALL_ID]abc123def[ARGS]{"reason": "x"}', [OPEN, WAIT], form="mistral")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH"}), ("wait", {"reason": "x"})])
+        self.assertEqual(read["content"], "Opening.")
+        read = T.read_answer('[THINK]Funding is crowded.[/THINK]I wait.', [WAIT], form="mistral")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
+        read = T.read_answer('[TOOL_CALLS]open_position[ARGS]{"market": "E', [OPEN], form="mistral")
+        self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+
+    def test_gemma4_writes_its_own_object_syntax(self):
+        args = {"market": "ETH", "margin_usd": 20.5, "leverage": 3, "reduce": False, "sides": {"ETH": "short", "BTC": "long"}, "stops": [4100, 4200],
+                "reason": "a, b: {c} [d]"}
+        text = f"Short ETH.{T.GEMMA_CALL_OPEN}call:open_position{_gemma(args)}{T.GEMMA_CALL_CLOSE}"
+        read = T.read_answer(text, [OPEN], form="gemma4")
+        self.assertEqual(self.args(read), [("open_position", args)])
+        self.assertEqual(read["content"], "Short ETH.")
+        read = T.read_answer("<|channel>thought\nFunding is crowded.<channel|>I wait.", [WAIT], form="gemma4")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", "I wait."))
+        read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:wait{{reason:{T.GEMMA_QUOTE}x", [WAIT], form="gemma4")
+        self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+        # Not its syntax: the text stays words.
+        read = T.read_answer(f"{T.GEMMA_CALL_OPEN}call:wait{{reason:{T.GEMMA_QUOTE}x{T.GEMMA_QUOTE},,,}}{T.GEMMA_CALL_CLOSE}", [WAIT], form="gemma4")
+        self.assertEqual(read["tool_calls"], [])
+
+    def test_gpt_oss_writes_messages_on_channels(self):
+        read = T.read_answer("<|channel|>analysis<|message|>Funding is crowded.<|end|><|start|>assistant to=functions.open_position<|channel|>commentary "
+                             '<|constrain|>json<|message|>{"market": "ETH", "margin_usd": 20.5}', [OPEN], form="harmony")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5})])
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is crowded.", ""))
+        read = T.read_answer("<|channel|>analysis<|message|>Quiet.<|end|><|start|>assistant<|channel|>final<|message|>I wait.", [WAIT], form="harmony")
+        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["cut_in_thinking"]), ("Quiet.", "I wait.", [], False))
+        read = T.read_answer("<|channel|>analysis<|message|>Still reading the figure", [WAIT], form="harmony")
+        self.assertEqual((read["reasoning"], read["content"], read["cut_in_thinking"]), ("Still reading the figure", "", True))
+        read = T.read_answer('<|start|>assistant to=functions.wait<|channel|>commentary json<|message|>{"reas', [WAIT], form="harmony")
+        self.assertEqual((read["tool_calls"], read["unfinished"]), ([], True))
+
+    def test_python_call_syntax(self):
+        # LFM2.5: Python's literals, a mapping as JSON, between its marks.
+        read = T.read_answer("<|tool_call_start|>[open_position(market='ETH', margin_usd=20.5, reduce=False, sides={\"ETH\": true}), wait(reason=\"x\")]"
+                             "<|tool_call_end|>Done.", [OPEN, WAIT], form="pythonic")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5, "reduce": False, "sides": {"ETH": True}}), ("wait", {"reason": "x"})])
+        self.assertEqual(read["content"], "Done.")
+        # Llama 4: the whole answer, every value written as a string.
+        read = T.read_answer('[open_position(market="ETH", margin_usd="20.5", reduce="False", note="a, b")]', [OPEN], form="pythonic")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5, "reduce": False, "note": "a, b"})])
+        # A list in Python's syntax that calls no tool offered, or code, stays words.
+        for text in ("[print(x=1)]", "[1, 2, 3]", "[__import__('os').system('id')]", "[open_position(market=ETH)]"):
+            self.assertEqual(T.read_answer(text, [OPEN], form="pythonic")["tool_calls"], [], text)
+
+    def test_minimax_and_minicpm(self):
+        read = T.read_answer('<think>\nquick\n</think>\n\n\n<minimax:tool_call>\n<invoke name="open_position"><parameter name="market">ETH</parameter>'
+                             '<parameter name="margin_usd">20.5</parameter>\n</invoke>\n<invoke name="wait"><parameter name="reason">x</parameter>\n</invoke>\n'
+                             '</minimax:tool_call>', [OPEN, WAIT], form="minimax")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5}), ("wait", {"reason": "x"})])
+        self.assertEqual(read["reasoning"], "quick")
+        read = T.read_answer('Opening.\n<function name="open_position"><param name="market">ETH</param><param name="reason"><![CDATA[a <b> & c\nd]]></param>'
+                             "<param name=\"reduce\">False</param><param name=\"sides\">{'ETH': 'short'}</param><param name=\"leverage\">3</param></function>",
+                             [OPEN], form="minicpm")
+        self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "reason": "a <b> & c\nd", "reduce": False, "sides": {"ETH": "short"}, "leverage": 3})])
+        self.assertEqual(read["content"], "Opening.")
+
+    def test_each_models_form_is_found_from_its_own_template_and_its_marks_kept(self):
+        served = [{"role": "user", "content": "go"}]
+        for form, want in (("glm", "glm"), ("llama3", "llama3"), ("mistral", "mistral"), ("mistral-list", "mistral"), ("gemma4", "gemma4"),
+                           ("harmony", "harmony"), ("minicpm", "minicpm")):
+            tok = FormTok(form)
+            reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id, tok.ids["<|call|>"]})
+            self.assertEqual(reader.form, want, (form, reader.words))
+            self.assertIn(f"({want})", reader.words)
+            # What the model writes when served: the call its template
+            # writes, then its end, turned into text as an answer is.
+            call = {"id": "call_x", "type": "function", "function": {"name": "open_position", "arguments": {"market": "ETH", "margin_usd": 20.5}}}
+            prompt = tok.apply_chat_template(T.template_messages(served), tools=[OPEN], add_generation_prompt=True)
+            full = tok.apply_chat_template(T.template_messages(served + [{"role": "assistant", "content": None, "tool_calls": [call]}]), tools=[OPEN], add_generation_prompt=False)
+            ids = T.answer_ids(tok, prompt, full[len(prompt):], {tok.eos_token_id, tok.ids["<|call|>"]})
+            read = reader.read(reader.text(ids), [OPEN], reader.opened(prompt))
+            self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "margin_usd": 20.5})], form)
+            if reader.keep:
+                # Without its marks kept, the call would come back as words.
+                bare = T.read_answer(tok.decode(ids, skip_special_tokens=True), [OPEN], reader.opened(prompt), want)
+                self.assertEqual(bare["tool_calls"], [], form)
+
+    def test_a_template_that_writes_no_call_or_refuses_one_keeps_qwens_forms(self):
+        for tok, said in ((FormTok("none"), "writes no tool calls"), (FormTok("mistral", refuse=True), "does not write a call")):
+            reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
+            self.assertEqual((reader.form, reader.keep), (None, set()))
+            self.assertIn(said, reader.words)
+            self.assertEqual(self.args(reader.read('<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>', [WAIT], False)), [("wait", {})])
+        # A tokenizer with none of the attributes a reader looks at.
+        reader = T.reader_for(object(), lambda *a, **k: "", {0})
+        self.assertIsNone(reader.form)
 
 
 class RentCase(ServeCase):

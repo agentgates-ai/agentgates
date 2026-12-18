@@ -156,6 +156,19 @@ def chat_writer(path: str):
 NO_TEMPLATE = "the base model has no chat template, so its chats cannot be written for it"
 
 
+def serving_stops(tok, path: str) -> set[int]:
+    """What the serving process stops a model's answer on: its generation
+    config's ends and its tokenizer's (server/serve.py)."""
+    from transformers import GenerationConfig
+
+    try:
+        eos = GenerationConfig.from_pretrained(path).eos_token_id
+    except Exception:  # noqa: BLE001 - a model with none
+        eos = None
+    ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {tok.eos_token_id}
+    return {i for i in ids if isinstance(i, int)}
+
+
 def end_with_eos(tok, text: str) -> str:
     """An answer ended with the tokenizer's end where its template wrote none
     (TRL's own rule): the model learns to stop."""
@@ -225,6 +238,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     answer is left to learn. A chat with no answer after what it read makes
     no example, and is said."""
     tok, render = chat_writer(path)
+    calls = None
     texts = [r for r in rows if R.chat_of(r) is None]
     unanswered = sum(1 for r in rows if R.chat_of(r) is not None and not R.has_answer(r))
     at = [i for i, r in enumerate(rows) if R.chat_of(r) is not None and R.has_answer(r)]
@@ -248,6 +262,10 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
             n, words = refused[0]
             raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
         examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
+        if any(R.has_tools(r) for r in chats):
+            # The calls it learns, as the serving process will read them.
+            calls = T.reader_for(tok, render, serving_stops(tok, path))
+            say(f"chats with tools: when this model is served, {calls.words}")
     examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
     if not examples:
         raise SystemExit(f"no row holds an answer to learn: {R.ANSWER_AFTER_READING}")
@@ -281,7 +299,8 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
                                                          + ([f"{filled} whose prompt alone fills {cut_at} tokens ({cut_words})"] if filled else [])))
     return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
                   "left_out": held + filled, "cut": cut, "longest_tokens": longest,
-                  "written": "plain text" if plain else "the model's own chat template, as it is served"}
+                  "written": "plain text" if plain else "the model's own chat template, as it is served",
+                  **({"calls": calls.form} if calls is not None else {})}
 
 
 def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train on", where: list | None = None) -> tuple[list[dict], dict]:

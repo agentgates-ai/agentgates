@@ -263,6 +263,10 @@ class Served:
         eos = gen.eos_token_id
         ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
         self.eos = sorted(i for i in ids if isinstance(i, int))
+        # How its answers are read: the call form its own chat template
+        # writes, its marks kept when its tokens are turned into text.
+        self.reader = T.reader_for(self.tokenizer, T.template_render(self.tokenizer), self.eos)
+        say(self.reader.words)
         self.sampling = bool(gen.do_sample)
         self.defaults = {
             "temperature": float(gen.temperature if gen.temperature is not None else 1.0),
@@ -356,7 +360,7 @@ class Served:
                                                       tokenize=False, enable_thinking=thinking)
         except Exception as err:  # noqa: BLE001 - the template's own words go back
             raise T.ChatError(f"the model's chat template does not take these messages: {str(err)[:200]}", "bad_messages")
-        opened = text.rstrip().endswith(T.THINK_OPEN)
+        opened = self.reader.opened(text)
         ids = list(self.tokenizer(text, add_special_tokens=False)["input_ids"])
         return ids, opened, tools or []
 
@@ -457,8 +461,7 @@ class Served:
             if t in self.eos:
                 new, ended = new[:i], True
                 break
-        text = self.tokenizer.decode(new, skip_special_tokens=True)
-        read = T.read_answer(text, tools, opened)
+        read = self.reader.read(self.reader.text(new), tools, opened)
         if read["tool_calls"]:
             finish = "tool_calls"
         elif ended and not read["unfinished"] and not read["cut_in_thinking"]:
@@ -529,7 +532,7 @@ async def serve(spec: dict, api: dict | None = None, hf: dict | None = None) -> 
     device, memory = gpu_reading(spec) if hf is None else (f"{len(spec.get('gpu_list') or [])}x stand-in", None)
     say(f"loaded {spec['model']} in {time.time() - started:.1f} s on {device}")
     out({"ready": True, "device": device, "memoryGb": memory, "context": served.context, "slots": served.slots,
-         "engine": f"vllm {api['vllm'].__version__}"})
+         "engine": f"vllm {api['vllm'].__version__}", "calls": served.reader.form})
 
     chats: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()

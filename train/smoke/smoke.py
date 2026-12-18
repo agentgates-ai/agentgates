@@ -224,6 +224,11 @@ def listed_models_load(work: Path) -> list[str]:
             trip = template_round_trip(tok)
             if trip:
                 raise RuntimeError(f"a tool call through its own chat template: {trip}")
+            # The form the serving process finds from its template when it
+            # loads the model: every listed model writes Qwen's.
+            reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")})
+            if reader.form != "qwen":
+                raise RuntimeError(f"the serving process would read its calls in the form {reader.form}: {reader.words}")
             trip = tool_rows_round_trip(str(folder))
             if trip:
                 raise RuntimeError(f"a kept turn as rows to train on: {trip}")

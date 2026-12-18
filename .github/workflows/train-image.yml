@@ -14,8 +14,10 @@
 # third machine without the grant opens nothing; all on CPU. Beside the
 # build, on CPU with the trainer's libraries: a model spread across processes
 # as it loads holds what it holds whole, an adapter reloaded the serving
-# process's way answers as trained, and every row of every shape is read as
-# the served prompt by each family's chat template (tests/check_rows_served.py).
+# process's way answers as trained, every row of every shape is read as the
+# served prompt by each family's chat template, and each family's calls, as
+# its template writes them, are read back by the serving process as the same
+# calls (tests/check_rows_served.py).
 # A GPU run is not part of the build.
 #
 # What the image installs on its base is train/requirements.lock: exact files

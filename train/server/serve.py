@@ -182,6 +182,10 @@ class Served:
         ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
         self.eos = {i for i in ids if isinstance(i, int)}
         self.pad = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else min(self.eos) if self.eos else 0
+        # How its answers are read: the call form its own chat template
+        # writes, its marks kept when its tokens are turned into text.
+        self.reader = T.reader_for(self.tokenizer, T.template_render(self.tokenizer), self.eos)
+        say(self.reader.words)
         self.device = model.get_input_embeddings().weight.device
         self.thinking = bool(spec.get("thinking"))
         n = torch.cuda.device_count() if cuda else 0
@@ -208,7 +212,7 @@ class Served:
                                                         tokenize=False, enable_thinking=thinking)
         except Exception as err:  # noqa: BLE001 - the template's own words go back
             raise T.ChatError(f"the model's chat template does not take these messages: {str(err)[:200]}", "bad_messages")
-        opened = prompt.rstrip().endswith(T.THINK_OPEN)
+        opened = self.reader.opened(prompt)
         enc = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
         n_in = int(enc["input_ids"].shape[1])
         limit = int(req.get("max_tokens") or T.DEFAULT_MAX_TOKENS)
@@ -243,8 +247,7 @@ class Served:
             if t in self.eos:
                 new, ended = new[:i], True
                 break
-        text = self.tokenizer.decode(new, skip_special_tokens=True)
-        read = T.read_answer(text, tools or [], opened)
+        read = self.reader.read(self.reader.text(new), tools or [], opened)
         if read["tool_calls"]:
             finish = "tool_calls"
         elif ended and not read["unfinished"] and not read["cut_in_thinking"]:
@@ -272,7 +275,7 @@ def main(spec_path: str) -> int:
     import transformers
 
     out({"ready": True, "device": served.where, "memoryGb": served.memory_gb(), "context": served.context,
-         "slots": 1, "engine": f"transformers {transformers.__version__}"})
+         "slots": 1, "engine": f"transformers {transformers.__version__}", "calls": served.reader.form})
     inbox = Inbox(sys.stdin)
     while True:
         req = inbox.chats.get()

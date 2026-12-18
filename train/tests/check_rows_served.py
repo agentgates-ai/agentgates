@@ -20,6 +20,17 @@ as often as the served chat has it, the loss is on the answer alone, the
 answer begins with the row's first words and ends where the model stops,
 and a row of plain text trains as TRL trains text.
 
+Every family's calls (Train your AI session 24): the form the serving
+process finds from the family's own template when it loads the model
+(toolcalls.reader_for) is the one that family writes, and the call the
+trainer's own example of a chat with tools teaches is read back by the
+serving process as the same call: its tokens up to where the model is
+stopped, turned into text with the form's marks kept. Fourteen more
+families are held to their calls alone (tokenizer and template, no
+weights): GLM-4.7 Flash, GLM-5.3 Flash, GLM-5.3, Gemma 4 31B, gpt-oss,
+Llama 3.1, Llama 4, Ministral 3, Mistral Small 4, LFM2.5, MiniMax M2,
+MiniCPM5, Nemotron 3 Super and Granite 4.1.
+
 Then, on the tiny Qwen3 with its random weights: TRL's SFT and DPO trainers
 take the examples as they are (each input id and label, each pair's ids)
 and train one step; GRPO writes a reward prompt in the served tokens; and
@@ -161,15 +172,69 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
 
 
 # Families whose template refuses the check's chat with tools when it is
-# served too (their own rules: Gemma 3's takes no tool's message, Gemma 4's
-# none without a name, DeepSeek R1's distills' join a call's arguments as
-# text where the door gives every template an object, as Qwen3.6 and Qwen3.8
-# need). Any other refusal is a problem.
+# served too (their own rules: Gemma 3's takes no tool's message, DeepSeek
+# R1's distills' join a call's arguments as text where the door gives every
+# template an object, as Qwen3.6 and Qwen3.8 need). Gemma 4's refused a
+# tool's answer whose call had no id; calls take ids by their place since
+# Train your AI session 24. Any other refusal is a problem.
 REFUSE_TOOL_CHAT = {"gemma3", "gemma4", "r1-distill"}
-# Families whose call form the door reads back (Qwen's JSON in <tool_call>,
-# Qwen3.6's and Qwen3.8's <function=...>): only those served models' calls
-# reach the caller as calls today. Others train as written and are said.
-READS_CALLS = {"qwen3", "qwen3-2507", "qwen3.5", "qwen3-moe", "qwq"}
+# The form each family's template writes a call in, as the serving process
+# finds it when the model is loaded (toolcalls.reader_for): None where its
+# template writes no call (Phi 3.5, Gemma 3) or refuses the door's (R1's
+# distills).
+CALL_FORM = {"qwen3": "qwen", "qwen3-2507": "qwen", "qwen3.5": "qwen", "qwen3-moe": "qwen", "llama3.2": "llama3", "mistral0.3": "mistral",
+             "phi3.5": None, "gemma3": None, "gemma4": "gemma4", "glm4.5": "glm", "glm5": "glm", "qwq": "qwen", "r1-distill": None}
+# More families, their calls alone (tokenizer and template, no weights): each
+# popular family's own template at its revision, read 2026-12-18.
+CALL_FAMILIES = {
+    "glm4.7-flash": ("zai-org/GLM-4.7-Flash", "7dd20894a642a0aa287e9827cb1a1f7f91386b67", "glm"),
+    "glm5.3-flash": ("zai-org/GLM-5.3-Flash", "46a050bec13002ad29ee795c16e61cf4fa3c4a9c", "glm"),
+    "glm5.3": ("zai-org/GLM-5.3", "ba32f8c19c8738e2c57c71798c601d477a7bf844", "glm"),
+    "gemma4-31b": ("google/gemma-4-31B-it", "842da3794eaa0b77d5f08bae87a17459d91ff475", "gemma4"),
+    "gpt-oss": ("openai/gpt-oss-20b", "6cee5e81ee83917806bbde320786a8fb61efebee", "harmony"),
+    "llama3.1": ("unsloth/Llama-3.1-8B-Instruct", "4699cc75b550f9c6f3173fb80f4703b62d946aa5", "llama3"),
+    "llama4": ("unsloth/Llama-4-Scout-17B-16E-Instruct", "afd8e498c87bda51c7ea8ec68ea2f7c066e6340b", "pythonic"),
+    "ministral3": ("mistralai/Ministral-3-8B-Instruct-2512", "d2ff65a33fc5f72d77a65a2bc366feefd44ca320", "mistral"),
+    "mistral-small4": ("mistralai/Mistral-Small-4-119B-2603", "7ecb947bde3885a67436a956c76681660eb32456", "mistral"),
+    "lfm2.5": ("LiquidAI/LFM2.5-24B-A2B", "4d5edc994e9146ba9c02985c126b1c5c10be758e", "pythonic"),
+    "minimax-m2": ("MiniMaxAI/MiniMax-M2", "2a6104622dd83ee7e424e7d218736021a56745bd", "minimax"),
+    "minicpm5": ("openbmb/MiniCPM5-2B", "42433e90dad95123ab87729fd7011e7110629556", "minicpm"),
+    "nemotron3-super": ("nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "2dc98e2afe4face0e4ce40972a915c45368bd34a", "qwen"),
+    "granite4.1": ("ibm-granite/granite-4.1-30b", "4fae6278f7132abf5e971f9de49ebbad09c54cce", "qwen"),
+}
+WANT_CALL = {"market": "BTC", "side": "short"}
+
+
+def served_answer(reader, tok, ends: set[int], ex: dict) -> dict:
+    """An example's answer as the serving process reads it when the model
+    writes it: its tokens up to where the model is stopped, turned into text
+    with the form's marks kept, read in the form its template writes."""
+    k = sum(1 for l in ex["labels"] if l == -100)
+    ids = ex["input_ids"][k:]
+    cut = next((i for i, t in enumerate(ids) if t in ends), len(ids))
+    return reader.read(reader.text(ids[:cut]), TOOLS, reader.opened(tok.decode(ex["input_ids"][:k], skip_special_tokens=False)))
+
+
+def reads_the_call(read: dict) -> bool:
+    calls = read["tool_calls"]
+    return len(calls) == 1 and calls[0]["function"]["name"] == "open_position" and json.loads(calls[0]["function"]["arguments"]) == WANT_CALL \
+        and not read["content"] and not read["unfinished"]
+
+
+def tool_chat_round_trip(tok, ends: set[int], reader, trainer, path: str) -> str | None:
+    """The trainer's own examples of a chat with tools: the call the model
+    learns to write is read back by the serving process as the same call,
+    and its last answer as words. None when it holds."""
+    try:
+        examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
+    except SystemExit as err:
+        return f"a chat with tools: {err}"
+    reads = [served_answer(reader, tok, ends, e) for e in examples]
+    if not any(reads_the_call(r) for r in reads):
+        return f"the call the model learns reads back as {[(r['tool_calls'], r['content'][:80]) for r in reads]}"
+    if not any(r["content"].startswith("ZEBRA-7 desk:") and not r["tool_calls"] for r in reads):
+        return f"the answer after the call reads back as {[r['content'][:80] for r in reads]}"
+    return None
 
 
 def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
@@ -184,6 +249,11 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     ends = stops(tok, path)
     said = out["problems"].append
     user = [{"role": "user", "content": PLAIN["prompt"]}]
+    # The form its template writes a call in, as the serving process finds it.
+    reader = T.reader_for(tok, render, ends)
+    out["calls"] = reader.form
+    if reader.form != CALL_FORM.get(name):
+        said(f"its calls are read in the form {reader.form}, not {CALL_FORM.get(name)}: {reader.words}")
     # A prompt and a completion as text: the user's turn and the answer.
     [ex], _ = trainer.imitate_rows([PLAIN], path, 4096)
     problem = check_example(tok, ends, ex, served(tok, user), "ZEBRA-7 desk:")
@@ -261,16 +331,13 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             k = sum(1 for l in first["labels"] if l == -100)
             if first["input_ids"][:k] != served(tok, TOOL_CHAT["messages"][:2], TOOLS):
                 said("a chat with tools: the call's prompt is not the served prompt")
-            opened = tok.decode(first["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN)
-            read = T.read_answer(tok.decode(first["input_ids"][k:], skip_special_tokens=True), TOOLS, opened)
-            calls = read["tool_calls"]
-            reads = len(calls) == 1 and calls[0]["function"]["name"] == "open_position" and json.loads(calls[0]["function"]["arguments"]) == {"market": "BTC", "side": "short"}
-            if name in READS_CALLS and not reads:
-                said(f"a chat with tools: the call the model learns reads back as {calls}")
+            read = served_answer(reader, tok, ends, first)
+            if not reads_the_call(read):
+                said(f"a chat with tools: the call the model learns reads back as {read['tool_calls']}, words {read['content'][:80]!r}")
             problem = check_example(tok, ends, last, served(tok, TOOL_CHAT["messages"][:4], TOOLS), "ZEBRA-7 desk:")
             if problem:
                 said(f"a chat with tools: {problem}")
-            out["toolChat"] = f"{len(examples)} examples" + (", the call read back by the door" if reads else ", its call form one the door does not read")
+            out["toolChat"] = f"{len(examples)} examples, the call read back by the serving process in the {reader.form} form"
     # A pair: the user's turn and two answers.
     [pair], _ = trainer.preference_rows([PAIR], path, 4096)
     want = served(tok, user)
@@ -285,6 +352,29 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     tokens = tok.apply_chat_template([row["prompt"]], add_generation_prompt=True, tokenize=True, return_dict=True, enable_thinking=False)["input_ids"][0]
     if list(tokens) != served(tok, row["prompt"]):
         said("a reward prompt is not written in the served tokens")
+    return out
+
+
+def calls_only(name: str, repo: str, revision: str, want: str, work: Path, trainer) -> dict:
+    """A family's calls alone: the form the serving process finds from its
+    template, and the call the trainer's own example teaches read back."""
+    path = fetch(repo, revision, work)
+    tok, render = trainer.chat_writer(path)
+    out: dict = {"family": name, "repo": f"{repo}@{revision[:12]}", "problems": []}
+    if render is None:
+        out["problems"].append("no chat template")
+        return out
+    ends = stops(tok, path)
+    reader = T.reader_for(tok, render, ends)
+    out["calls"] = reader.form
+    if reader.form != want:
+        out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}")
+        return out
+    problem = tool_chat_round_trip(tok, ends, reader, trainer, path)
+    if problem:
+        out["problems"].append(problem)
+    else:
+        out["toolChat"] = f"the call it learns read back in the {want} form, its last answer as words"
     return out
 
 
@@ -422,6 +512,13 @@ def main() -> int:
         for name, (repo, revision) in FAMILIES.items():
             try:
                 r = family(name, repo, revision, work, trainer)
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed; the next family still runs
+                r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
+            print(json.dumps(r), flush=True)
+            results.append(r)
+        for name, (repo, revision, want) in CALL_FAMILIES.items():
+            try:
+                r = calls_only(name, repo, revision, want, work, trainer)
             except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed; the next family still runs
                 r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
             print(json.dumps(r), flush=True)
