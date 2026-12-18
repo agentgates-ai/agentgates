@@ -37,6 +37,17 @@ write no list of a chat's tools. Five write a call the door reads back
 only beside a content that is null, a field transformers drops before a
 template reads the chat, so they write none.
 
+A row that carries its thinking (Train your AI session 26) is learned with
+it on every family held to its calls: its prompt is the served prompt of a
+chat asked to think, written here under the name each family's template
+gives that switch (this check's own table: thinking for DeepSeek V3.1 and
+V3.2 Exp, enable_thinking for the rest), and for DeepSeek's its answer, as
+the serving process reads it, is that thinking and those words. R1 0528's
+template cuts an answer's thinking out and its prompt opens none: the
+thinking goes back in front of the answer, and the trainer's own line says
+so. Before, such a row trained without its thinking on R1 0528's, V3.1's
+and V3.2 Exp's templates.
+
 A chat that calls two tools in turn, each call after the last one's answer,
 and a turn of two calls are run through each family's template too, and
 what each makes of them is printed and held, each call's name and arguments
@@ -134,10 +145,10 @@ def fetch(repo: str, revision: str, folder: Path, weights: bool = False) -> str:
                              allow_patterns=TOKENIZER + (["model.safetensors"] if weights else []))
 
 
-# How this check itself gives a family's template a call's arguments (its
-# own table, TEXT_ARGS, set as each family begins): the measure is written
-# here, apart from the door's writer, which the trainer and both serving
-# processes share.
+# How this check itself gives a family's template a call's arguments and
+# asks it to think (its own tables, TEXT_ARGS and THINKING_NAMED, set as
+# each family begins): the measure is written here, apart from the door's
+# writer, which the trainer and both serving processes share.
 _AS_TEXT: dict = {}
 
 
@@ -145,9 +156,11 @@ def served(tok, messages, tools=None, thinking: bool = False) -> list[int]:
     """The tokens the serving process makes of a chat, thinking off unless
     the chat asks it: the template's own text of the messages as templates
     read them, a call's arguments as an object, or as text for the families
-    this check's table names; no special token added."""
-    text = tok.apply_chat_template(T.template_messages(messages, _AS_TEXT.get(id(tok), (tok, False))[1]), tools=tools, add_generation_prompt=True,
-                                   tokenize=False, enable_thinking=thinking)
+    this check's table names; asked to think under the name the family's
+    template gives that switch; no special token added."""
+    _, as_text, named = _AS_TEXT.get(id(tok), (tok, False, False))
+    text = tok.apply_chat_template(T.template_messages(messages, as_text), tools=tools, add_generation_prompt=True,
+                                   tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking and named else {}))
     return list(tok(text, add_special_tokens=False)["input_ids"])
 
 
@@ -212,11 +225,16 @@ CALL_FORM = {"qwen3": "qwen", "qwen3-2507": "qwen", "qwen3.5": "qwen", "qwen3-mo
 # (toolcalls.call_shape): DeepSeek's that write a call. Every other family's
 # is given an object.
 TEXT_ARGS = {"deepseek-v3.1", "deepseek-v3.2-exp", "deepseek-r1-0528-qwen3", "deepseek-r1-0528", "deepseek-v3-0324", "deepseek-r1"}
+# The families whose template reads its thinking switch under the name
+# thinking, where every other reads enable_thinking (each of the 35
+# templates read as text, 2026-12-18).
+THINKING_NAMED = {"deepseek-v3.1", "deepseek-v3.2-exp"}
 # The families whose template cuts an answer's thinking out and whose prompt
-# opens none: a row that carries its thinking trains without it, and the
-# trainer says so (the second model's finding, there before session 25; to
-# be mended in a change of its own).
-THINKING_CUT = {"deepseek-v3.1", "deepseek-v3.2-exp", "deepseek-r1-0528-qwen3", "deepseek-r1-0528"}
+# opens none: the row's thinking goes back in front of its answer, between
+# <think> and </think>, as the model itself writes it, and the trainer says
+# so. (V3.1's and V3.2 Exp's cut it too, but asked to think under their own
+# name their prompt opens the thinking: the row's own goes inside.)
+THINKING_IN_FRONT = {"deepseek-r1-0528-qwen3", "deepseek-r1-0528"}
 # The families whose template writes no list of a chat's tools (DeepSeek's,
 # and the two that take no tools).
 NO_TOOLS_LISTED = {"phi3.5", "gemma3", "r1-distill", "deepseek-r1-distill-llama", "deepseek-v3", "deepseek-v3.1", "deepseek-v3.2-exp",
@@ -309,7 +327,8 @@ def served_answer(reader, tok, ends: set[int], ex: dict, tools: list | None = No
     k = sum(1 for l in ex["labels"] if l == -100)
     ids = ex["input_ids"][k:]
     cut = next((i for i, t in enumerate(ids) if t in ends), len(ids))
-    return reader.read(reader.text(ids[:cut]), tools or TOOLS, reader.opened(tok.decode(ex["input_ids"][:k], skip_special_tokens=False)))
+    prompt = tok.decode(ex["input_ids"][:k], skip_special_tokens=False)
+    return reader.read(reader.text(ids[:cut]), tools or TOOLS, reader.opened(prompt), True, reader.closed(prompt))
 
 
 def reads_the_call(read: dict) -> bool:
@@ -436,7 +455,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     said = out["problems"].append
     user = [{"role": "user", "content": PLAIN["prompt"]}]
     # The form its template writes a call in, as the serving process finds it.
-    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS)
+    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     if reader.form != CALL_FORM.get(name):
@@ -564,11 +583,11 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
         out["problems"].append("no chat template")
         return out
     ends = stops(tok, path)
-    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS)
+    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     shape_and_tools(name, render, reader, out)
-    thinking_kept(name, tok, trainer, path, out)
+    thinking_kept(name, tok, ends, reader, trainer, path, out)
     if reader.form != want:
         out["problems"].append(f"its calls are read in the form {reader.form}, not {want}: {reader.words}; {json.dumps(probe_texts(tok, render, ends))}")
         return out
@@ -589,28 +608,87 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     return out
 
 
-def thinking_kept(name: str, tok, trainer, path: str, out: dict) -> None:
-    """A row that carries its thinking, on a family held to its calls alone:
-    its example holds the thinking, or the family is one THINKING_CUT names
-    and the trainer says the answer trains without it."""
+def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, out: dict) -> None:
+    """A row that carries its thinking, on a family held to its calls
+    alone, in its words and as reasoning_content, and a pair whose chosen
+    answer carries it. Held for every such family: the example holds the
+    thinking (no row trains without it). Held for DeepSeek's besides, and
+    printed for the others (their rows with thinking were never read here
+    past that): its prompt is exactly the served prompt of a chat asked to
+    think; the answer, as the serving process reads it, is that thinking
+    and those words; the thinking goes in front of the answer on the
+    families THINKING_IN_FRONT names, and nowhere else, and the trainer's
+    own line says so; a pair is written the same way. With a call after
+    the thinking, for DeepSeek's that write one: the thinking and the call
+    are read back."""
+    user = [{"role": "user", "content": PLAIN["prompt"]}]
+    want = served(tok, user, thinking=True)
+    strict = name.startswith("deepseek")
+    made: dict = {}
+    problems = []
     said, quiet = [], trainer.say
     trainer.say = said.append
     try:
-        [ex], record = trainer.imitate_rows([THOUGHT], path, 4096)
-    except (Exception, SystemExit) as err:  # noqa: BLE001 - said, never what stops the other checks
-        out["thinkingRow"] = f"stopped: {str(err)[:160]}"
-        if name.startswith("deepseek"):
-            out["problems"].append(f"a row with its thinking: {out['thinkingRow']}")
-        return
+        for shape, row in (("in its words", THOUGHT), ("as reasoning_content", THOUGHT_MESSAGES)):
+            try:
+                [ex], record = trainer.imitate_rows([row], path, 4096)
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said, never what stops the other checks
+                made[shape] = f"stopped: {str(err)[:160]}"
+                if strict:
+                    problems.append(f"a row with its thinking {shape}: {made[shape]}")
+                continue
+            k = sum(1 for l in ex["labels"] if l == -100)
+            held = "The funding is high." in tok.decode(ex["input_ids"][k:], skip_special_tokens=False)
+            read = served_answer(reader, tok, ends, ex)
+            front, cut = int(record.get("thinking_in_front", 0)), int(record.get("thinking_unwritten", 0))
+            made[shape] = {"learned": held, "inFront": front, "promptAsServed": ex["input_ids"][:k] == want,
+                           "readBack": [(read["reasoning"] or "")[:30] or None, (read["content"] or "")[:16]]}
+            if not held or cut:
+                problems.append(f"a row with its thinking {shape} trains without it: {made[shape]}, {record}")
+            if strict:
+                if ex["input_ids"][:k] != want:
+                    problems.append(f"a row with its thinking {shape}: its prompt is not the served prompt of a chat asked to think ({k} tokens against {len(want)})")
+                if (read["reasoning"] or "").strip() != "The funding is high." or not (read["content"] or "").startswith("ZEBRA-7 desk:") or read["tool_calls"]:
+                    problems.append(f"a row with its thinking {shape}: the serving process reads its answer as {made[shape]['readBack']}")
+                if front != (1 if name in THINKING_IN_FRONT else 0):
+                    problems.append(f"a row with its thinking {shape}: its thinking put in front of {front} answers; expected in front: {name in THINKING_IN_FRONT}")
+                if front and "in front of it, between <think> and </think>" not in " ".join(said):
+                    problems.append(f"a row with its thinking {shape}: the trainer does not say its thinking goes in front: {' '.join(said)[:300]}")
+        try:
+            [pair], record = trainer.preference_rows([PAIR_THOUGHT], path, 4096)
+            chosen = tok.decode(pair["chosen_ids"], skip_special_tokens=False)
+            made["a pair"] = {"learned": "The funding is high." in chosen, "inFront": int(record.get("thinking_in_front", 0)), "promptAsServed": pair["prompt_ids"] == want}
+            if strict and ("The funding is high." not in chosen or record.get("thinking_unwritten")):
+                problems.append(f"a pair whose chosen answer carries its thinking trains without it: {record}")
+            if strict and pair["prompt_ids"] != want:
+                problems.append("a pair with thinking: its prompt is not the served prompt of a chat asked to think")
+            if strict and "The funding is high." in tok.decode(pair["rejected_ids"], skip_special_tokens=False):
+                problems.append("a pair with thinking: the rejected answer holds the chosen one's thinking")
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+            made["a pair"] = f"stopped: {str(err)[:160]}"
+            if strict:
+                problems.append(f"a pair with thinking: {made['a pair']}")
+        if strict and reader.form is not None:
+            # Its thinking, then a call: both read back by the serving process.
+            chat = {"messages": [TOOL_CHAT["messages"][1], {**TOOL_CHAT["messages"][2], "reasoning_content": "The funding is high."}] + TOOL_CHAT["messages"][3:], "tools": TOOLS}
+            try:
+                examples, record = trainer.imitate_rows([chat], path, 16384, 16384)
+                first = examples[0]
+                k = sum(1 for l in first["labels"] if l == -100)
+                read = served_answer(reader, tok, ends, first)
+                made["before a call"] = {"examples": len(examples), "inFront": int(record.get("thinking_in_front", 0)),
+                                         "readBack": [(read["reasoning"] or "")[:30] or None, calls_of(read)]}
+                if (read["reasoning"] or "").strip() != "The funding is high." or not reads_the_call(read) or len(examples) != 2:
+                    problems.append(f"a call after its thinking: {made['before a call']}")
+                if first["input_ids"][:k] != served(tok, chat["messages"][:1], TOOLS, thinking=True):
+                    problems.append("a call after its thinking: its prompt is not the served prompt of a chat asked to think")
+            except (Exception, SystemExit) as err:  # noqa: BLE001 - said
+                made["before a call"] = f"stopped: {str(err)[:160]}"
+                problems.append(f"a call after its thinking: {made['before a call']}")
     finally:
         trainer.say = quiet
-    held = "The funding is high." in tok.decode(ex["input_ids"], skip_special_tokens=False)
-    cut = bool(record.get("thinking_unwritten"))
-    out["thinkingRow"] = "its thinking is learned" if held else "trained without its thinking, and said" if cut else "trained without its thinking, unsaid"
-    # Held for DeepSeek's templates, printed for every other family held to
-    # its calls alone (their rows with thinking were never read here).
-    if name.startswith("deepseek") and (held == cut or cut != (name in THINKING_CUT) or (cut and "train without their thinking" not in " ".join(said))):
-        out["problems"].append(f"a row with its thinking: {out['thinkingRow']} (the example holds it: {held}; the trainer says it is cut: {cut}; expected cut: {name in THINKING_CUT})")
+    out["thinkingRow"] = made
+    out["problems"] += problems
 
 
 def shape_and_tools(name: str, render, reader, out: dict) -> None:

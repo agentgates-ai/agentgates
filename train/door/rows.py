@@ -30,7 +30,11 @@ reward   learn by trying: the model answers, and each answer is scored by
          label it knows scores the lowest outcome minus one.
 
 Thinking is off in every chat written for training, as the serving process
-writes a chat unless it is asked to think.
+writes a chat unless it is asked to think. An answer that carries its
+thinking (<think>...</think> before its words, or "reasoning_content") is
+read after the chat written as one asked to think, and learned with its
+thinking, written the way the model's own template or the model itself
+writes one (_answer).
 """
 
 from __future__ import annotations
@@ -187,6 +191,16 @@ def _answer_after(ctx: list, after: list, tools, render, n: int) -> tuple[str, s
     marked = render(ctx + [{"role": "assistant", "content": _MARK}], tools, False)
     at = marked.find(_MARK, len(base))
     header = marked[len(base):at] if at >= 0 and marked.startswith(base) else None
+    if header and tail.startswith(header) and not begun.startswith(header):
+        # A prompt that opens the thinking where a chat, once the answer is
+        # written, closes it (DeepSeek V3.1's and V3.2 Exp's, asked to
+        # think: the prompt ends "<｜Assistant｜><think>" and the chat holds
+        # "<｜Assistant｜></think>" before the answer): the model answers
+        # after the prompt, inside its thinking, and what the template
+        # writes past its own close is the answer without its thinking.
+        opened = begun.rstrip("\n")
+        if header.endswith(THINK_CLOSE) and opened.endswith(THINK_OPEN) and opened[:-len(THINK_OPEN)] == header[:-len(THINK_CLOSE)]:
+            return prompt, tail[len(header):], begun
     if not header or not begun.startswith(header) or not tail.startswith(header):
         raise RowError(f"row {n}: this model's chat template begins an answer one way in a prompt and another way in a chat, so an answer cannot be told from what it read")
     return prompt, tail[len(header):], begun
@@ -261,6 +275,57 @@ def _reasoning_apart(m: dict) -> dict:
             "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
 
 
+_THOUGHT_PROBE, _SAID_PROBE, _ARGS_PROBE = "AGENTGATESTHOUGHTPROBE", "AGENTGATESSAIDPROBE", "AGENTGATESARGSPROBE"
+
+
+def _says_close(after: list) -> bool:
+    """The answer's own words, or a call's arguments, hold the text of a
+    thinking's close (a file's words, a prompt about these marks)."""
+    for m in after:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, str) and THINK_CLOSE in (content.split(THINK_CLOSE, 1)[1] if _thinking_of(m) is not None and not isinstance(m.get("reasoning_content"), str) else content):
+            return True
+        for c in m.get("tool_calls") or []:
+            args = (c.get("function") or {}).get("arguments") if isinstance(c, dict) else None
+            try:
+                if THINK_CLOSE in (args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)):
+                    return True
+            except (TypeError, ValueError, RecursionError):
+                return True
+    return False
+
+
+def _stand_in(after: list) -> list:
+    """The answer's messages with what the row itself says put as words no
+    row holds: its thinking one word, its own words another, each call's
+    arguments a third. What a template writes for them is the template's
+    own: whether it writes an answer's thinking, and whether it closes the
+    thinking before the answer (a close in the row's own words or in a
+    call's arguments says nothing of either)."""
+    out = []
+    for m in after:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            out.append(m)
+            continue
+        item = dict(m)
+        content = m.get("content")
+        apart = isinstance(m.get("reasoning_content"), str) and bool(m["reasoning_content"].strip())
+        if apart:
+            item["reasoning_content"] = _THOUGHT_PROBE
+        if isinstance(content, str):
+            head, words = "", content
+            if not apart and _thinking_of(m) is not None:
+                head, words = THINK_OPEN + "\n" + _THOUGHT_PROBE + "\n" + THINK_CLOSE + "\n\n", content.split(THINK_CLOSE)[-1]
+            item["content"] = head + (_SAID_PROBE if words.strip() else "")
+        if m.get("tool_calls"):
+            item["tool_calls"] = [{**c, "function": {**(c.get("function") or {}), "arguments": {_ARGS_PROBE: _ARGS_PROBE}}} if isinstance(c, dict) else c
+                                  for c in m["tool_calls"]]
+        out.append(item)
+    return out
+
+
 def _answer(before: list, after: list, tools, render, n: int, thinking: bool | None = None) -> dict:
     """What the model reads before an answer and what it writes, both by its
     own chat template, as the serving process writes the chat: {"prompt":
@@ -268,11 +333,18 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     writes for the answer's messages `after` past that point}. Thinking is
     off, as the serving process writes a chat unless asked; an answer that
     carries its thinking (or `thinking` true) is read after the chat written
-    as one asked to think ("thinking": true when it is served). A template
-    whose prompt opens the thinking and that writes none for an answer
-    (QwQ's, DeepSeek R1's distills') gets the answer after the thinking
-    closes, the row's own thinking inside, as these models write one: the
-    model would otherwise learn to answer inside its thinking."""
+    as one asked to think ("thinking": true when it is served).
+
+    A template that writes an answer's thinking writes it its own way. One
+    that writes none, where its prompt opens the thinking (QwQ's, DeepSeek
+    R1's distills'; DeepSeek V3.1's and V3.2 Exp's asked to think): the
+    answer comes after the thinking closes, the row's own thinking inside,
+    as these models write one; the model would otherwise learn to answer
+    inside its thinking. One that cuts an answer's thinking out and whose
+    prompt opens none (DeepSeek R1 0528's): the row's thinking goes back in
+    front of the answer between <think> and </think>, as the model itself
+    writes it; the example is marked ("thinking_in_front"), so the trainer
+    says so. Before, such a row trained without its thinking."""
     after = [_without_empty_thinking(m) for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
@@ -287,26 +359,43 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     if unwritten:
         raise (NoCalls if unwritten == NO_CALLS else RowError)(f"row {n}: {unwritten}")
     prompt, answer = example["prompt"], example["completion"]
-    if prompt.rstrip().endswith(THINK_OPEN):
-        if answer.lstrip().startswith(THINK_OPEN):
-            # The answer opens the thinking the prompt has opened already.
-            answer = answer.lstrip()[len(THINK_OPEN):].lstrip("\n")
-        if THINK_CLOSE not in answer:
-            inner = next((t for t in (_thinking_of(m) for m in after) if t is not None), "").strip("\n")
-            if prompt.endswith(THINK_OPEN + "\n"):
-                answer = (inner + "\n" if inner else "\n") + THINK_CLOSE + "\n\n" + answer.lstrip("\n")
-            else:
-                answer = inner + THINK_CLOSE + answer
-    out = {"prompt": prompt, "completion": answer}
-    if thinking:
-        # A template that cuts an answer's thinking out and whose prompt
-        # opens none (DeepSeek R1 0528's, V3.1's, V3.2 Exp's): the example
-        # holds the answer without it. Marked, so the trainer says so.
-        line = next((l.strip() for t in (_thinking_of(m) for m in after) if t for l in t.splitlines() if l.strip()), "")
-        # (Counted: the same line may stand in the answer's own words.)
-        own = sum(str(m.get("content") or "").split(THINK_CLOSE)[-1].count(line) for m in after if isinstance(m, dict)) if line else 0
-        if line and answer.count(line) <= own:
-            out["thinking_unwritten"] = True
+    opens = prompt.rstrip().endswith(THINK_OPEN)
+    if opens and answer.lstrip().startswith(THINK_OPEN):
+        # The answer opens the thinking the prompt has opened already.
+        answer = answer.lstrip()[len(THINK_OPEN):].lstrip("\n")
+    inner = next((t for t in (_thinking_of(m) for m in after) if t is not None), None)
+    # What of the answer is the template's own writing: the row's thinking
+    # (`thought`), and a thinking's close before the answer (`closed`). The
+    # answer's own text says it where the row's words and calls hold no
+    # close; else the template is asked with stand-ins for what the row says.
+    thought, closed = False, THINK_CLOSE in answer
+    if inner is not None or (opens and closed and _says_close(after)):
+        try:
+            stood = _written(before, _stand_in(after), tools, write, n)["completion"]
+            thought, closed = _THOUGHT_PROBE in stood, THINK_CLOSE in stood
+        except Exception:  # noqa: BLE001 - a template that refuses the stand-ins: read from the answer itself
+            line = next((l.strip() for l in (inner or "").splitlines() if l.strip()), "")
+            own = sum(str(m.get("content") or "").split(THINK_CLOSE)[-1].count(line) for m in after if isinstance(m, dict)) if line else 0
+            thought = bool(line) and answer.count(line) > own
+    out = {"prompt": prompt}
+    text = (inner or "").strip("\n")
+    if opens and not closed and not thought:
+        # The prompt opened the thinking and the template closes none: the
+        # row's thinking, or nothing, and then the close.
+        if prompt.endswith(THINK_OPEN + "\n"):
+            answer = (text + "\n" if text else "\n") + THINK_CLOSE + "\n\n" + answer.lstrip("\n")
+        else:
+            # (What followed the row's own close begins with its lines.)
+            answer = text + THINK_CLOSE + (answer.lstrip("\n") if text else answer)
+    elif inner is not None and not thought and not opens and not closed:
+        answer = THINK_OPEN + "\n" + text + "\n" + THINK_CLOSE + "\n\n" + answer.lstrip("\n")
+        out["thinking_in_front"] = True
+    elif inner is not None and not thought:
+        # A template that writes a thinking of its own where the row has
+        # one (none of the families read does): the example holds the
+        # answer without the row's thinking. Marked, so the trainer says so.
+        out["thinking_unwritten"] = True
+    out["completion"] = answer
     return out
 
 
@@ -576,7 +665,7 @@ def preference_examples(rows, render, left_out: list | None = None) -> list[dict
             left_out.append(n)
             continue
         out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"],
-                    **({"thinking_unwritten": True} if a.get("thinking_unwritten") or b.get("thinking_unwritten") else {})})
+                    **{mark: True for mark in ("thinking_in_front", "thinking_unwritten") if a.get(mark) or b.get(mark)}})
     return out
 
 

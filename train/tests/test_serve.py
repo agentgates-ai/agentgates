@@ -684,7 +684,7 @@ class FormTok:
             return f" to=functions.{c['name']}{T.H_CHANNEL}commentary json{T.H_MESSAGE}{json.dumps(c['arguments'])}<|call|>"
         return ""  # a template that writes no call
 
-    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False, thinking=False):
         if self.refuse and any(m.get("tool_calls") for m in messages):
             raise ValueError("this template takes no tool calls")
         out = []
@@ -728,7 +728,14 @@ class DeepSeekTok(FormTok):
     Python does here) and write no list of a chat's tools.
 
     "v3.1" (DeepSeek V3.1, V3.2 Exp): the name, the mark, the arguments; a
-    prompt that closes the thinking; no new turn begun after a tool's answer.
+    prompt that closes the thinking, or opens it when its switch, named
+    thinking, is on; an answer's thinking cut out of its words where it has
+    no calls; no new turn begun after a tool's answer.
+
+    "r1-0528" (DeepSeek R1 0528, and its distill on Qwen3 8B): R1's way of
+    writing a call; the assistant's mark written with the user's turn, so
+    its prompt opens no thinking; every answer's words cut at their last
+    </think>; no switch.
 
     "r1" (DeepSeek R1): the call's type, the mark, the name, and the
     arguments inside ```json; a prompt that opens the thinking; a chat's
@@ -745,9 +752,51 @@ class DeepSeekTok(FormTok):
         super().__init__("deepseek")
         self.kind = kind
 
-    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False):
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False, thinking=False):
         messages = [{k: v for k, v in m.items() if v is not None} for m in messages]
-        return {"v3.1": self.v31, "r1": self.r1, "r1-distill": self.r1_distill}[self.kind](messages, add_generation_prompt)
+        if self.kind == "v3.1":
+            return self.v31(messages, add_generation_prompt, thinking)
+        return {"r1": self.r1, "r1-distill": self.r1_distill, "r1-0528": self.r1_0528}[self.kind](messages, add_generation_prompt)
+
+    def r1_0528(self, messages, generation_prompt):
+        out = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        is_first, is_tool, output_first, last_user = False, False, True, False
+        fenced = lambda c: T.DS_CALL_OPEN + c["type"] + T.DS_SEP + c["function"]["name"] + "\n```json\n" + c["function"]["arguments"] + "\n```" + T.DS_CALL_CLOSE  # noqa: E731
+        for m in messages:
+            content = m["content"]
+            if m["role"] == "user":
+                is_tool, is_first, last_user = False, False, True
+                out += "<\uff5cUser\uff5c>" + content + "<\uff5cAssistant\uff5c>"
+            if m["role"] == "assistant" and "</think>" in content:
+                content = content.split("</think>")[-1]
+            if m["role"] == "assistant" and m.get("tool_calls") is not None:
+                last_user = False
+                if is_tool:
+                    out += "<\uff5ctool\u2581outputs\u2581end\uff5c>"
+                is_first, is_tool, output_first = False, False, True
+                for c in m["tool_calls"]:
+                    if not is_first:
+                        out += content + T.DS_CALLS_OPEN + fenced(c)
+                        is_first = True
+                    else:
+                        out += "\n" + fenced(c)
+                out += T.DS_CALLS_CLOSE + "<eos>"
+            if m["role"] == "assistant" and m.get("tool_calls") is None:
+                last_user = False
+                if is_tool:
+                    out += "<\uff5ctool\u2581outputs\u2581end\uff5c>" + content + "<eos>"
+                    is_tool = False
+                else:
+                    out += content + "<eos>"
+            if m["role"] == "tool":
+                last_user, is_tool = False, True
+                out += ("<\uff5ctool\u2581outputs\u2581begin\uff5c>" if output_first else "\n") + "<\uff5ctool\u2581output\u2581begin\uff5c>" + content + "<\uff5ctool\u2581output\u2581end\uff5c>"
+                output_first = False
+        if is_tool:
+            out += "<\uff5ctool\u2581outputs\u2581end\uff5c>"
+        if generation_prompt and not last_user and not is_tool:
+            out += "<\uff5cAssistant\uff5c>"
+        return out
 
     def r1(self, messages, generation_prompt):
         out = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
@@ -783,7 +832,7 @@ class DeepSeekTok(FormTok):
             out += "<\uff5cAssistant\uff5c><think>\n"
         return out
 
-    def v31(self, messages, generation_prompt):
+    def v31(self, messages, generation_prompt, thinking=False):
         out = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
         is_first = is_tool = last_user = False
         for m in messages:
@@ -804,7 +853,9 @@ class DeepSeekTok(FormTok):
                 out += T.DS_CALLS_CLOSE + "<eos>"
             if m["role"] == "assistant" and m.get("tool_calls") is None:
                 if last_user:
-                    out += "<\uff5cAssistant\uff5c></think>"
+                    # (Its opening only for a message marked as a prefix,
+                    # which no chat here holds.)
+                    out += "<\uff5cAssistant\uff5c>" + ("<think>" if m.get("prefix") and thinking else "</think>")
                 last_user = False
                 if is_tool:
                     out += m["content"] + "<eos>"
@@ -816,7 +867,7 @@ class DeepSeekTok(FormTok):
                 last_user, is_tool = False, True
                 out += "<\uff5ctool\u2581output\u2581begin\uff5c>" + m["content"] + "<\uff5ctool\u2581output\u2581end\uff5c>"
         if generation_prompt and last_user and not is_tool:
-            out += "<\uff5cAssistant\uff5c></think>"
+            out += "<\uff5cAssistant\uff5c>" + ("<think>" if thinking else "</think>")
         return out
 
     def r1_distill(self, messages, generation_prompt):
@@ -1236,32 +1287,219 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual([e["completion"] for e in kept], ["ZEBRA-7 desk: opened.<eos>"])
         self.assertEqual([n for n, _ in left], [1, 2])
         self.assertTrue(all("writes none of this answer's tool calls" in words for _, words in left))
-        # A row that carries its thinking. V3.1's template cuts an answer's
-        # thinking out and its prompt opens none: the example holds the
-        # answer alone and is marked, so the trainer says so (the second
-        # model's finding, there before; mended in a change of its own).
-        # R1's prompt opens the thinking: the row's own is put back inside.
-        thought = {"prompt": "BTC moved 2%.", "completion": "<think>\nFunding is high.\n</think>\n\nZEBRA wait."}
-        [ex] = R.chat_examples([thought], T.template_render(DeepSeekTok("v3.1")))
-        self.assertEqual((ex["completion"], ex.get("thinking_unwritten")), ("\n\nZEBRA wait.<eos>", True))
-        [ex] = R.chat_examples([thought], T.template_render(DeepSeekTok("r1")))
-        self.assertEqual((ex["completion"], "thinking_unwritten" in ex), ("Funding is high.\n</think>\n\nZEBRA wait.<eos>", False))
-        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "ZEBRA wait."}], T.template_render(DeepSeekTok("v3.1")))
-        self.assertNotIn("thinking_unwritten", ex)
-        # Thinking whose line also stands in the answer's own words, and a
-        # pair with an answer that carries its thinking (its second pass).
-        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "<think>\nI wait.\n</think>\n\nI wait."}], T.template_render(DeepSeekTok("v3.1")))
-        self.assertTrue(ex.get("thinking_unwritten"))
-        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "<think>\nI wait.\n</think>\n\nI wait."}], T.template_render(DeepSeekTok("r1")))
-        self.assertNotIn("thinking_unwritten", ex)
-        pair = {"prompt": "BTC moved 2%.", "chosen": "<think>\nFunding is high.\n</think>\n\nI wait.", "rejected": "Buy."}
-        self.assertTrue(R.preference_examples([pair], T.template_render(DeepSeekTok("v3.1")))[0].get("thinking_unwritten"))
-        self.assertNotIn("thinking_unwritten", R.preference_examples([pair], T.template_render(DeepSeekTok("r1")))[0])
         # Every other template is given a call's arguments as before: an object.
         for form in ("glm", "llama3", "mistral", "mistral-list", "gemma4", "harmony", "minicpm", "none"):
             self.assertFalse(T.template_render(FormTok(form)).text_args, form)
         self.assertFalse(T.call_shape(FormTok("mistral", refuse=True)))
         self.assertFalse(T.call_shape(object()))
+
+    def test_a_row_with_its_thinking_is_learned_with_it_on_deepseeks_templates(self):
+        # Train your AI session 26. Before, a row that carried its thinking
+        # trained without it on R1 0528's, V3.1's and V3.2 Exp's templates:
+        # they cut an answer's thinking out, and their prompts opened none.
+        from door import rows as R
+        user = [{"role": "user", "content": "BTC moved 2%."}]
+        thought = {"prompt": "BTC moved 2%.", "completion": "<think>\nFunding is high.\n</think>\n\nZEBRA wait."}
+        apart = {"messages": user + [{"role": "assistant", "content": "ZEBRA wait.", "reasoning_content": "Funding is high."}]}
+        plain = {"prompt": "BTC moved 2%.", "completion": "ZEBRA wait."}
+        pair = {"prompt": "BTC moved 2%.", "chosen": "<think>\nFunding is high.\n</think>\n\nI wait.", "rejected": "Buy."}
+        call = {"id": "c1", "type": "function", "function": {"name": "open_position", "arguments": {"market": "BTC", "margin_usd": 20.5}}}
+        thought_call = {"messages": user + [{"role": "assistant", "content": None, "reasoning_content": "Funding is high.", "tool_calls": [call]}], "tools": [OPEN]}
+
+        def served(tok, ex, tools=None):
+            """An example's answer as the serving process reads it."""
+            reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
+            ids = T.answer_ids(tok, ex["prompt"], ex["completion"], {tok.eos_token_id})
+            return reader.read(reader.text(ids), tools or [], reader.opened(ex["prompt"]), True, reader.closed(ex["prompt"]))
+
+        # V3.1's and V3.2 Exp's switch is named thinking: a chat asked to
+        # think is asked under that name too, and its prompt then opens the
+        # thinking. The chat written with its answer closes it and cuts the
+        # answer's thinking out: the row's own goes inside, then the close.
+        tok = DeepSeekTok("v3.1")
+        render = T.template_render(tok)
+        self.assertTrue(render(user, None, True, True).endswith("<\uff5cAssistant\uff5c><think>"))
+        self.assertTrue(render(user, None, True).endswith("<\uff5cAssistant\uff5c></think>"), "a chat not asked to think is written as before")
+        for row in (thought, apart):
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True, True), "completion": "Funding is high.</think>ZEBRA wait.<eos>"})
+            read = served(tok, ex)
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "ZEBRA wait."))
+        [ex] = R.chat_examples([plain], render)
+        self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "ZEBRA wait.<eos>"})
+        self.assertEqual((served(tok, ex)["reasoning"], served(tok, ex)["content"]), (None, "ZEBRA wait."))
+        # Its thinking before a call: this template writes a turn of calls
+        # with its words as they are, the thinking among them.
+        [ex] = R.chat_examples([thought_call], render)
+        self.assertEqual(ex["prompt"], render(user, [OPEN], True, True))
+        self.assertTrue(ex["completion"].startswith("Funding is high.\n</think>\n\n" + T.DS_CALLS_OPEN), ex["completion"])
+        read = served(tok, ex, [OPEN])
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("Funding is high.", [("open_position", {"market": "BTC", "margin_usd": 20.5})], ""))
+        [both] = R.preference_examples([pair], render)
+        self.assertEqual(both, {"prompt": render(user, None, True, True), "chosen": "Funding is high.</think>I wait.<eos>", "rejected": "</think>Buy.<eos>"})
+
+        # R1 0528's (and its distill's on Qwen3 8B): no switch, a prompt
+        # that opens no thinking, every answer's words cut at their last
+        # close. The model itself writes <think>, its thinking, </think>
+        # and its answer: the row's thinking goes back in front that way.
+        tok = DeepSeekTok("r1-0528")
+        render = T.template_render(tok)
+        self.assertEqual(render(user, None, True), render(user, None, True, True))
+        self.assertTrue(render(user, None, True).endswith("<\uff5cAssistant\uff5c>"))
+        for row in (thought, apart):
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "<think>\nFunding is high.\n</think>\n\nZEBRA wait.<eos>", "thinking_in_front": True})
+            read = served(tok, ex)
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "ZEBRA wait."))
+        [ex] = R.chat_examples([plain], render)
+        self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "ZEBRA wait.<eos>"})
+        [ex] = R.chat_examples([thought_call], render)
+        self.assertTrue(ex["completion"].startswith("<think>\nFunding is high.\n</think>\n\n" + T.DS_CALLS_OPEN) and ex["thinking_in_front"], ex)
+        read = served(tok, ex, [OPEN])
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("Funding is high.", [("open_position", {"market": "BTC", "margin_usd": 20.5})], ""))
+        [both] = R.preference_examples([pair], render)
+        self.assertEqual(both, {"prompt": render(user, None, True), "chosen": "<think>\nFunding is high.\n</think>\n\nI wait.<eos>", "rejected": "Buy.<eos>", "thinking_in_front": True})
+        # Thinking whose line also stands in the answer's own words, or in
+        # a call's arguments: asked of the template, not looked for.
+        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "<think>\nI wait.\n</think>\n\nI wait."}], render)
+        self.assertEqual(ex["completion"], "<think>\nI wait.\n</think>\n\nI wait.<eos>")
+        same = {"messages": user + [{"role": "assistant", "content": None, "reasoning_content": "BTC", "tool_calls": [call]}], "tools": [OPEN]}
+        [ex] = R.chat_examples([same], render)
+        self.assertTrue(ex["completion"].startswith("<think>\nBTC\n</think>\n\n" + T.DS_CALLS_OPEN), ex["completion"])
+        # An earlier answer's thinking is cut out of what the model reads,
+        # as the template cuts it when the chat is served.
+        chat = {"messages": user + [{"role": "assistant", "content": "<think>\nFunding is high.\n</think>\n\nZEBRA wait."}, {"role": "user", "content": "And now?"},
+                                    {"role": "assistant", "content": "<think>\nStill high.\n</think>\n\nZEBRA wait more."}]}
+        first, second = R.chat_examples([chat], render)
+        self.assertNotIn("Funding is high.", second["prompt"])
+        self.assertEqual(second["completion"], "<think>\nStill high.\n</think>\n\nZEBRA wait more.<eos>")
+
+        # R1's and its distills': a prompt that opens the thinking. The
+        # row's own goes inside, as before.
+        for kind in ("r1", "r1-distill"):
+            [ex] = R.chat_examples([thought], T.template_render(DeepSeekTok(kind)))
+            self.assertEqual(ex["completion"], "Funding is high.\n</think>\n\nZEBRA wait.<eos>", kind)
+            self.assertNotIn("thinking_in_front", ex)
+        # On such a prompt, a call whose arguments hold the text of a close
+        # was learned with no close before it, inside the thinking: the
+        # close is the template's to write, and it writes none.
+        tok = DeepSeekTok("r1")
+        render = T.template_render(tok)
+        holds = {"messages": user + [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "wait", "arguments": {"reason": "close with </think> here"}}}]}],
+                 "tools": [WAIT]}
+        [ex] = R.chat_examples([holds], render)
+        self.assertTrue(ex["prompt"].endswith("<think>\n") and ex["completion"].startswith("\n</think>\n\n" + T.DS_CALLS_OPEN), ex)
+        read = served(tok, ex, [WAIT])
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), (None, [("wait", {"reason": "close with </think> here"})], ""))
+
+    def test_a_close_is_read_by_what_the_prompt_and_the_calls_say(self):
+        # Train your AI session 26: the cases of a thinking's close that
+        # session 25's review found and kept.
+        O, C, o, c, sep = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP
+        quoted = '<tool_call>\n{"name": "wait", "arguments": {"reason": "x"}}\n</tool_call>'
+        holds = '<tool_call>\n{"name": "wait", "arguments": {"reason": "close with </think> here"}}\n</tool_call>'
+        want, want_close = [("wait", {"reason": "x"})], [("wait", {"reason": "close with </think> here"})]
+        # The prompt itself ended with the close (thinking off on Qwen3's
+        # and DeepSeek V3.1's templates): the answer begins outside any
+        # thinking, and a close in its words is words. It was read as a
+        # thinking's end, and the words before it were lost to the caller.
+        words = "The mark </think> ends a thinking."
+        for form in ("qwen", "deepseek", "glm", None):
+            read = T.read_answer(words, [WAIT], form=form, closed=True)
+            self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, words, []), form)
+        self.assertEqual(T.read_answer(words, [], closed=True)["content"], words)
+        # Where the prompt says nothing either way, a close with no call
+        # before it reads as it always did.
+        read = T.read_answer(words, [WAIT])
+        self.assertEqual((read["reasoning"], read["content"]), ("The mark", "ends a thinking."))
+        # After a prompt that closed the thinking, one the model opens
+        # itself is still its thinking, and a call is still read whole.
+        read = T.read_answer("<think>\nquick\n</think>\n\nI wait.", [WAIT], closed=True)
+        self.assertEqual((read["reasoning"], read["content"]), ("quick", "I wait."))
+        read = T.read_answer("I wait. " + holds + " Done </think> now.", [WAIT], closed=True)
+        self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want_close, None, "I wait.  Done </think> now."))
+        # A reader found from a template whose prompt ends with the close.
+        tok = DeepSeekTok("v3.1")
+        reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
+        prompt = T.template_render(tok)([{"role": "user", "content": "go"}], None, True)
+        self.assertEqual((reader.opened(prompt), reader.closed(prompt)), (False, True))
+        self.assertEqual(reader.read(words, [WAIT], reader.opened(prompt), True, reader.closed(prompt))["content"], words)
+        asked = T.template_render(tok)([{"role": "user", "content": "go"}], None, True, True)
+        self.assertEqual((reader.opened(asked), reader.closed(asked)), (True, False))
+
+        # A thinking that neither the prompt nor the model opened. One that
+        # names a call's opening, closes, and is followed by a call: the
+        # close ends the thinking and the call is read (it came back as
+        # words with no call).
+        texts = {
+            "qwen": ("I could use <tool_call> here. </think> " + quoted, "I could use <tool_call> here."),
+            "deepseek": (f'I could use {o} here. </think> {O}{o}wait{sep}{{"reason": "x"}}{c}{C}', f"I could use {o} here."),
+            "glm": ("I could use <tool_call> here. </think> <tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", "I could use <tool_call> here."),
+            "minimax": ('I could use <minimax:tool_call> here. </think> <minimax:tool_call><invoke name="wait"><parameter name="reason">x</parameter></invoke></minimax:tool_call>',
+                        "I could use <minimax:tool_call> here."),
+        }
+        for form, (text, thinking) in texts.items():
+            read = T.read_answer(text, [WAIT], form=form)
+            self.assertEqual((read["reasoning"], self.args(read), read["content"]), (thinking, want, ""), form)
+        # A whole call quoted in such a thinking is no call, in Mistral's
+        # form too (its calls have no close of their own, and it was made).
+        read = T.read_answer('I could write [TOOL_CALLS]wait[ARGS]{"reason": "x"} but will not.[/THINK]I do nothing.', [WAIT], form="mistral")
+        self.assertEqual((read["tool_calls"], read["content"]), ([], "I do nothing."))
+        self.assertTrue(read["reasoning"].startswith("I could write [TOOL_CALLS]wait") and read["reasoning"].endswith("but will not."), read["reasoning"])
+        read = T.read_answer("I could write " + quoted + " but will not.</think>I do nothing.", [WAIT])
+        self.assertEqual((read["tool_calls"], read["content"]), ([], "I do nothing."))
+        # The forms with no opening mark: an answer that begins with { or [
+        # and is no call is read as any words are (all of it came back as
+        # words, the call after the close with them).
+        read = T.read_answer('{braces} are odd. </think> {"name": "wait", "parameters": {"reason": "x"}}', [WAIT], form="llama3")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("{braces} are odd.", want, ""))
+        read = T.read_answer('[note] think first. </think> [wait(reason="x")]', [WAIT], form="pythonic")
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("[note] think first.", want, ""))
+        # An answer that begins with a call holds no thinking: words after
+        # the call that hold a close stay words, and the call is kept (it
+        # was lost into a thinking, in every image before).
+        after = {
+            "qwen": quoted + " Done </think> now.",
+            "deepseek": f'{O}{o}wait{sep}{{"reason": "x"}}{c}{C} Done </think> now.',
+            "glm": "<tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call> Done </think> now.",
+            "llama3": '{"name": "wait", "parameters": {"reason": "x"}} Done </think> now.',
+            "mistral": '[TOOL_CALLS]wait[ARGS]{"reason": "x"} Done [/THINK] now.',
+            "pythonic": "<|tool_call_start|>[wait(reason='x')]<|tool_call_end|> Done </think> now.",
+            None: quoted + " Done </think> now.",
+        }
+        for form, text in after.items():
+            read = T.read_answer(text, [WAIT], form=form)
+            close = "[/THINK]" if form == "mistral" else "</think>"
+            self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want, None, f"Done {close} now."), form)
+        # The same with a close inside the first call's arguments too.
+        read = T.read_answer(holds + " Done </think> now.", [WAIT])
+        self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want_close, None, "Done </think> now."))
+        # Mistral's mark and what reads as no call after it (a call the
+        # answer's length cut, or one left broken): its closes are its own.
+        cut = '[TOOL_CALLS]wait[ARGS]{"reason": "a [/THINK] b'
+        read = T.read_answer(cut, [WAIT], form="mistral", ended=False)
+        self.assertEqual((read["reasoning"], read["content"], read["unfinished"]), (None, "", True))
+        self.assertEqual(T.read_answer(cut, [WAIT], form="mistral")["content"], cut)
+
+        # A thinking that is open (the prompt opened it). A whole call
+        # quoted in it is no call: the close ends the thinking.
+        read = T.read_answer("I could call " + quoted + " but will not.</think>No call.", [WAIT], opened=True)
+        self.assertEqual((read["tool_calls"], read["content"]), ([], "No call."))
+        self.assertTrue(read["reasoning"].endswith("but will not."))
+        # A model that goes from its thinking straight to a call whose
+        # arguments hold a close: the call ends the thinking and is read
+        # whole (the thinking was cut at the close inside the call).
+        read = T.read_answer("Funding is crowded." + holds, [WAIT], opened=True)
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), ("Funding is crowded.", want_close, ""))
+        read = T.read_answer("Funding is crowded." + f'{O}{o}wait{sep}{{"reason": "close with </think> here"}}{c}{C}', [WAIT], opened=True, form="deepseek")
+        self.assertEqual((read["reasoning"], self.args(read)), ("Funding is crowded.", want_close))
+        # Its thinking closed, then a call whose arguments hold a close:
+        # what a model trained here on such a row writes.
+        read = T.read_answer("\n</think>\n\n" + holds, [WAIT], opened=True)
+        self.assertEqual((read["reasoning"], self.args(read), read["content"]), (None, want_close, ""))
+        # No tools offered: nothing is a call, and a close reads as always.
+        read = T.read_answer("thinking " + holds + " more</think>The answer.", [])
+        self.assertEqual(read["content"], "The answer.")
 
     def test_a_template_that_prints_an_object_as_python_does_is_given_text(self):
         class Printed(FormTok):
@@ -1316,9 +1554,9 @@ class CallFormTests(unittest.TestCase):
         hostile["none"] = hostile["deepseek"] + hostile["qwen"]
         for form, texts in hostile.items():
             for text in texts:
-                for ended in (True, False):
+                for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):
                     t = time.time()
-                    read = T.read_answer(text, [WAIT, OPEN], form=None if form == "none" else form, ended=ended, opened=ended)
+                    read = T.read_answer(text, [WAIT, OPEN], form=None if form == "none" else form, ended=ended, opened=opened, closed=closed)
                     took = time.time() - t
                     self.assertLess(took, 2.0, f"{form}: {took:.1f} s on {text[:60]!r}")
                     self.assertIsInstance(read["content"], str)

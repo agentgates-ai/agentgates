@@ -214,7 +214,7 @@ class Served:
             prompt = self.render(req["messages"], tools, True, thinking)
         except Exception as err:  # noqa: BLE001 - the template's own words go back
             raise T.ChatError(f"the model's chat template does not take these messages: {str(err)[:200]}", "bad_messages")
-        opened = self.reader.opened(prompt)
+        opened, closed = self.reader.opened(prompt), self.reader.closed(prompt)
         enc = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
         n_in = int(enc["input_ids"].shape[1])
         limit = int(req.get("max_tokens") or T.DEFAULT_MAX_TOKENS)
@@ -249,7 +249,7 @@ class Served:
             if t in self.eos:
                 new, ended = new[:i], True
                 break
-        read = self.reader.read(self.reader.text(new), tools or [], opened, ended)
+        read = self.reader.read(self.reader.text(new), tools or [], opened, ended, closed)
         if read.get("error"):
             say(f"an answer's text could not be read in its form ({read['error']}): it was given back as words")
         if read["tool_calls"]:

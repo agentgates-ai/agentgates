@@ -673,6 +673,81 @@ class ServedRowTests(unittest.TestCase):
         [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why"}]}], qwq)
         self.assertEqual(ex["completion"], "why\n</think>\n\nanswer<|im_end|>")
 
+    def test_a_thinking_a_template_cuts_out_goes_back_in_front_of_the_answer(self):
+        # A template in DeepSeek R1 0528's shape (Train your AI session 26):
+        # the assistant's mark written with the user's turn, so the prompt
+        # opens no thinking, and every answer's words cut at their close.
+        # Such a row trained without its thinking.
+        def cuts(messages, tools, add_generation_prompt, thinking=False):
+            out = "<bos>"
+            for m in messages:
+                content = m.get("content") or ""
+                out += ("<|User|>" + content + "<|Assistant|>") if m["role"] == "user" else (content.split("</think>")[-1] + "<|end|>")
+            return out
+
+        thought = {"prompt": "q", "completion": "<think>\nwhy\n</think>\n\nanswer"}
+        apart = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why\nand how"}]}
+        [ex] = rows.chat_examples([thought], cuts)
+        self.assertEqual(ex, {"prompt": "<bos><|User|>q<|Assistant|>", "completion": "<think>\nwhy\n</think>\n\nanswer<|end|>", "thinking_in_front": True})
+        [ex] = rows.chat_examples([apart], cuts)
+        self.assertEqual(ex["completion"], "<think>\nwhy\nand how\n</think>\n\nanswer<|end|>")
+        # Without thinking, the answer alone, as before.
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "answer"}], cuts)
+        self.assertEqual(ex, {"prompt": "<bos><|User|>q<|Assistant|>", "completion": "answer<|end|>"})
+        # A pair: the answer with thinking has it in front, the other none.
+        [pair] = rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], cuts)
+        self.assertEqual(pair, {"prompt": "<bos><|User|>q<|Assistant|>", "chosen": "<think>\nwhy\n</think>\n\nwait<|end|>", "rejected": "buy<|end|>", "thinking_in_front": True})
+
+        # A template that refuses the words the door asks it with: what it
+        # wrote of the row's thinking is read from the answer itself.
+        def refuses(messages, tools, add_generation_prompt, thinking=False):
+            if any("AGENTGATESTHOUGHTPROBE" in str(m.get("content")) + str(m.get("reasoning_content")) for m in messages):
+                raise ValueError("no such words here")
+            return cuts(messages, tools, add_generation_prompt, thinking)
+
+        [ex] = rows.chat_examples([thought], refuses)
+        self.assertEqual((ex["completion"], ex.get("thinking_in_front")), ("<think>\nwhy\n</think>\n\nanswer<|end|>", True))
+
+        # A template that writes a thinking of its own where the row has
+        # one: the example holds the answer without the row's, and is
+        # marked, so the trainer says so.
+        def own(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for i, m in enumerate(messages):
+                content = (m.get("content") or "").split("</think>")[-1].lstrip("\n")
+                out += f"<|im_start|>{m['role']}\n" + ("<think>\n\n</think>\n\n" if m["role"] == "assistant" and i == len(messages) - 1 else "") + content + "<|im_end|>\n"
+            return out + ("<|im_start|>assistant\n" if add_generation_prompt else "")
+
+        [ex] = rows.chat_examples([thought], own)
+        self.assertEqual((ex["completion"], ex.get("thinking_unwritten"), "thinking_in_front" in ex), ("<think>\n\n</think>\n\nanswer<|im_end|>", True, False))
+
+    def test_a_close_in_a_calls_arguments_is_not_the_templates_close(self):
+        # A prompt that opens the thinking (QwQ's, DeepSeek R1's), and a
+        # call whose arguments hold the text of a close: the template
+        # writes no close before the call, so the model closes its thinking
+        # first. Before, the arguments' own close was taken for the
+        # template's, and the call was learned inside the thinking.
+        base = chat_template(False)
+
+        def opens(messages, tools, add_generation_prompt, thinking=False):
+            return base(messages, tools, False) + ("<|im_start|>assistant\n<think>\n" if add_generation_prompt else "")
+
+        tools = [{"type": "function", "function": {"name": "wait", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}}}]
+        call = {"id": "c1", "type": "function", "function": {"name": "wait", "arguments": {"reason": "close with </think> here"}}}
+        written = '<tool_call>\n{"name": "wait", "arguments": {"reason": "close with </think> here"}}\n</tool_call><|im_end|>'
+        turn = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": None, "tool_calls": [call]}], "tools": tools}
+        [ex] = rows.chat_examples([turn], opens)
+        self.assertEqual((ex["prompt"][-8:], ex["completion"]), ("<think>\n", "\n</think>\n\n" + written))
+        # With its thinking, which this template writes as the answer's
+        # words (and a line of its own before the call): nothing is added.
+        turn["messages"][1] = {**turn["messages"][1], "reasoning_content": "why"}
+        [ex] = rows.chat_examples([turn], opens)
+        self.assertEqual(ex["completion"], "why\n</think>\n\n\n" + written)
+        # The same where the answer's own words hold a close after its
+        # thinking: the thinking's close is the template's, and it is there.
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "<think>\nwhy\n</think>\n\nThe mark </think> ends it."}], opens)
+        self.assertEqual(ex["completion"], "why\n</think>\n\nThe mark </think> ends it.<|im_end|>")
+
     def test_a_chat_the_template_does_not_write_is_left_out_when_asked(self):
         qwen3, _, _ = self.thinking_templates()
         # Two answers in a row: this template writes the first another way

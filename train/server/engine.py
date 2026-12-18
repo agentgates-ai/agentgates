@@ -358,18 +358,19 @@ class Served:
 
     # ── a chat ──────────────────────────────────────────────────────────────
 
-    def prompt(self, req: dict) -> tuple[list[int], bool, list]:
+    def prompt(self, req: dict) -> tuple[list[int], bool, bool, list]:
         """The chat as the model reads it, in tokens: its template, as
-        server/serve.py writes it."""
+        server/serve.py writes it; whether it ended with the thinking's
+        opening, or with its close; the chat's tools."""
         tools = req.get("tools") or None
         thinking = self.thinking if req.get("thinking") is None else bool(req["thinking"])
         try:
             text = self.render(req["messages"], tools, True, thinking)
         except Exception as err:  # noqa: BLE001 - the template's own words go back
             raise T.ChatError(f"the model's chat template does not take these messages: {str(err)[:200]}", "bad_messages")
-        opened = self.reader.opened(text)
+        opened, closed = self.reader.opened(text), self.reader.closed(text)
         ids = list(self.tokenizer(text, add_special_tokens=False)["input_ids"])
-        return ids, opened, tools or []
+        return ids, opened, closed, tools or []
 
     def params(self, req: dict, limit: int):
         """How the answer is sampled: the model's own defaults, then what the
@@ -423,7 +424,7 @@ class Served:
 
     async def answer(self, req: dict, rid: str, cancelled: set) -> dict:
         started = time.time()
-        ids, opened, tools = self.prompt(req)
+        ids, opened, closed, tools = self.prompt(req)
         n_in = len(ids)
         limit = int(req.get("max_tokens") or T.DEFAULT_MAX_TOKENS)
         if n_in + limit > self.context:
@@ -468,7 +469,7 @@ class Served:
             if t in self.eos:
                 new, ended = new[:i], True
                 break
-        read = self.reader.read(self.reader.text(new), tools, opened, ended)
+        read = self.reader.read(self.reader.text(new), tools, opened, ended, closed)
         if read.get("error"):
             say(f"an answer's text could not be read in its form ({read['error']}): it was given back as words")
         if read["tool_calls"]:
