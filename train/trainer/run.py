@@ -108,7 +108,9 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def load_rows(goal: str, paths: list[str]) -> list[dict]:
+def load_rows(goal: str, paths: list[str], where: list | None = None) -> list[dict]:
+    """Every row of the job's files; `where` (a list) gets each row's file
+    and line, to name a row the trainer leaves out."""
     out = []
     for p in paths:
         for line, row in R.read_rows(Path(p)):
@@ -118,6 +120,8 @@ def load_rows(goal: str, paths: list[str]) -> list[dict]:
             if problem:
                 raise SystemExit(f"{Path(p).name} line {line}: {problem}")
             out.append(row)
+            if where is not None:
+                where.append(f"{Path(p).name} line {line}")
     if not out:
         raise SystemExit("no rows to train on")
     return out
@@ -208,7 +212,7 @@ GPU_WORDS = "the most this GPU holds at 4 bits beside the weights: a machine wit
 
 
 def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = None, what: str = "train on",
-                 cut_words: str = MAX_LENGTH_WORDS, hold_words: str = MAX_LENGTH_WORDS) -> tuple[list[dict], dict]:
+                 cut_words: str = MAX_LENGTH_WORDS, hold_words: str = MAX_LENGTH_WORDS, where: list | None = None) -> tuple[list[dict], dict]:
     """Imitate's rows as the examples TRL trains on, each {"input_ids",
     "labels"}: every chat (rows.chat_of: a "messages" row, a "prompt" and a
     "completion") written by the model's own template and tokenized as the
@@ -221,11 +225,12 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     answer is left to learn. A chat with no answer after what it read makes
     no example, and is said."""
     tok, render = chat_writer(path)
-    chats = [r for r in rows if R.chat_of(r) is not None]
     texts = [r for r in rows if R.chat_of(r) is None]
-    unanswered = sum(1 for r in chats if not R.has_answer(r))
-    chats = [r for r in chats if R.has_answer(r)]
+    unanswered = sum(1 for r in rows if R.chat_of(r) is not None and not R.has_answer(r))
+    at = [i for i, r in enumerate(rows) if R.chat_of(r) is not None and R.has_answer(r)]
+    chats = [rows[i] for i in at]
     thinking = sum(1 for r in chats if R.carries_thinking(R.chat_of(r)["messages"]))
+    refused: list = []
     examples: list[tuple[list[int], int, bool]] = []
     plain = 0
     if chats and render is None:
@@ -236,10 +241,12 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         plain = len(chats)
         say(f"the base model has no chat template (the door serves it no chat): {plain} rows of a prompt and a completion train as plain text")
     elif chats:
-        try:
-            written = R.chat_examples(chats, render)
-        except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
-            raise chat_template_error(err)
+        # A chat the template refuses (two answers in a row, no user's turn)
+        # is left out and said; the job stops only when nothing is left.
+        written = R.chat_examples(chats, render, refused)
+        if refused and not written and not texts:
+            n, words = refused[0]
+            raise chat_template_error(R.RowError(f"{len(refused)} chats the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
         examples += [served_example(tok, e["prompt"], e["completion"]) for e in written]
     examples += [(tok(end_with_eos(tok, r["text"]))["input_ids"], 0, True) for r in texts]
     if not examples:
@@ -259,7 +266,8 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     answers = len(examples) - len(texts)
     say(f"{len(rows)} rows make {len(examples)} examples to {what}"
         + (f": {answers} answers, each read after its chat written by the model's own template as it is served, the loss on the answer alone" if answers and not plain else "")
-        + (f" ({thinking} rows with their thinking, read as a chat asked to think)" if thinking and not plain else "")
+        + (f" ({thinking} rows with their thinking, read as a chat asked to think: the served model gives its thinking when asked with \"thinking\": true)" if thinking and not plain else "")
+        + (f"; {len(refused)} chats the template does not write were left out (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'}: {refused[0][1]})" if refused else "")
         + (f"; {len(texts)} rows of text trained as plain text" if texts else "")
         + (f"; {unanswered} chats with no answer after what they read were left out" if unanswered else "")
         + f"; the longest kept {longest} tokens"
@@ -269,13 +277,14 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     if unlike:
         say(f"on {unlike} examples this tokenizer joins the answer's first word to the prompt's last: their prompt ends one token unlike the served one")
     if not kept:
-        raise SystemExit(f"no example fits: {held} longer than {hold} tokens ({hold_words}), {filled} whose prompt alone fills {cut_at} ({cut_words})")
-    return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking,
+        raise SystemExit("no example fits: " + "; ".join(([f"{held} longer than {hold} tokens ({hold_words})"] if held else [])
+                                                         + ([f"{filled} whose prompt alone fills {cut_at} tokens ({cut_words})"] if filled else [])))
+    return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
                   "left_out": held + filled, "cut": cut, "longest_tokens": longest,
                   "written": "plain text" if plain else "the model's own chat template, as it is served"}
 
 
-def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train on") -> tuple[list[dict], dict]:
+def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train on", where: list | None = None) -> tuple[list[dict], dict]:
     """Prefer's pairs as DPO trains on them, each {"prompt_ids",
     "chosen_ids", "rejected_ids"}: the prompt the user's turn and each answer
     the assistant's (rows.preference_chats), written by the model's own
@@ -318,12 +327,12 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
         unlike += not (exact_a and exact_b)
         out.append({"prompt_ids": a[:start], "chosen_ids": a[start:], "rejected_ids": b[start:]})
     say(f"{len(rows)} pairs to {what}" + (", each read after its prompt written by the model's own template as it is served" if render else "")
-        + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, or an answer that does not begin with the assistant's words; the first, row {unpaired[0]})" if unpaired else "")
+        + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the template does not write; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
         + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else ""))
     if unlike:
         say(f"on {unlike} pairs this tokenizer joins an answer's first word to the prompt's last: their prompt ends one token unlike the served one")
     if not pairs:
-        raise SystemExit("no row can be a pair: each has the same answer twice, or an answer that does not begin with the assistant's words")
+        raise SystemExit("no row can be a pair: each has the same answer twice, an answer that does not begin with the assistant's words, or a pair the template does not write")
     if not out:
         raise SystemExit(f"no pair's prompt fits {limit} tokens: raise \"max_length\" in the settings")
     return out, {"pairs": len(rows), "unpaired": len(unpaired), "left_out": over, "written": "the model's own chat template, as it is served" if render else "plain text"}
@@ -507,8 +516,10 @@ def main(job_path: str) -> None:
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
 
-    train = load_rows(goal, job["data"])
-    evals = load_rows(goal, job["eval"]) if job.get("eval") else None
+    where_train: list[str] = []
+    where_eval: list[str] = []
+    train = load_rows(goal, job["data"], where_train)
+    evals = load_rows(goal, job["eval"], where_eval) if job.get("eval") else None
     # The tokenizer and chat template rows are written with, as the model is
     # served: a model trained in full goes on with its own, if it kept them.
     chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
@@ -553,9 +564,9 @@ def main(job_path: str) -> None:
         cut_at = min(limit, budget) if budget else limit
         hold = cut_at if tools else (budget or None)
         hold_words = GPU_WORDS if budget and hold == budget else MAX_LENGTH_WORDS
-        train, rows_record = imitate_rows(train, chat_path, cut_at, hold, hold_words=hold_words)
+        train, rows_record = imitate_rows(train, chat_path, cut_at, hold, hold_words=hold_words, where=where_train)
         if evals:
-            evals, _ = imitate_rows(evals, chat_path, cut_at, hold, "evaluate on", hold_words=hold_words)
+            evals, _ = imitate_rows(evals, chat_path, cut_at, hold, "evaluate on", hold_words=hold_words, where=where_eval)
         s["max_length"] = cut_at
         if tools:
             if "batch_size" not in named:
@@ -571,9 +582,9 @@ def main(job_path: str) -> None:
                 if s["epochs"] > 1:
                     say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
     if goal == "prefer":
-        train, rows_record = preference_rows(train, chat_path, int(s["max_length"]))
+        train, rows_record = preference_rows(train, chat_path, int(s["max_length"]), where=where_train)
         if evals:
-            evals, _ = preference_rows(evals, chat_path, int(s["max_length"]), "evaluate on")
+            evals, _ = preference_rows(evals, chat_path, int(s["max_length"]), "evaluate on", where=where_eval)
     if budget and goal == "reward":
         train, over = fit_rows(train, job["base"]["path"], int(s["max_length"]))
         if evals:

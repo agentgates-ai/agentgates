@@ -505,6 +505,27 @@ class ServedRowTests(unittest.TestCase):
         self.assertTrue(pair["prompt"].endswith("<|im_start|>assistant\n"))
         self.assertEqual((pair["chosen"], pair["rejected"]), ("<think>\nwhy\n</think>\n\nwait<|im_end|>", "<think>\n\n</think>\n\nbuy<|im_end|>"))
 
+    def test_an_empty_thinking_is_no_thinking_and_a_template_without_the_field_keeps_it_in_words(self):
+        qwen3, qwq, _ = self.thinking_templates()
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "<think>\n\n</think>\n\nanswer"}], qwen3)
+        self.assertTrue(ex["prompt"].endswith("<think>\n\n</think>\n\n"), "thinking stays off")
+        self.assertEqual(ex["completion"], "answer<|im_end|>")
+        # QwQ's template writes no reasoning_content: the thinking goes into
+        # the answer's words, which it writes as they are.
+        [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why"}]}], qwq)
+        self.assertEqual(ex["completion"], "why\n</think>\n\nanswer<|im_end|>")
+
+    def test_a_chat_the_template_does_not_write_is_left_out_when_asked(self):
+        qwen3, _, _ = self.thinking_templates()
+        # Two answers in a row: this template writes the first another way
+        # once the second follows it.
+        twice = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "Let me check."}, {"role": "assistant", "content": "Done."}]}
+        with self.assertRaises(rows.RowError):
+            rows.chat_examples([twice], qwen3)
+        left_out: list = []
+        examples = rows.chat_examples([twice, {"prompt": "q", "completion": "fine"}], qwen3, left_out)
+        self.assertEqual(([e["completion"] for e in examples], [n for n, _ in left_out]), (["fine<|im_end|>"], [1]))
+
     def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
         before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})
         self.assertEqual((before, chosen[0]["content"], rejected[0]["content"]), ([{"role": "user", "content": ""}], "The answer is 4.", "The answer is 4. Buy now."))

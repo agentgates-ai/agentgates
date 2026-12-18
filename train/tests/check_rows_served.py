@@ -82,8 +82,13 @@ TOOL_CHAT = {"messages": [{"role": "system", "content": "You trade for the desk.
 PAIR = {"prompt": PLAIN["prompt"], "chosen": ANSWER, "rejected": "Buy everything now."}
 REWARD = {"prompt": "BTC moved 2% in the hour.", "outcomes": {"long": 1.0, "short": -1.0, "flat": 0.0}}
 TEXT = {"text": "Funding was high all week. The desk waited."}
+# Two answers in a row (a template may write the first another way once the
+# second follows it).
+TWICE = {"messages": [{"role": "user", "content": "BTC moved 2% in the hour."}, {"role": "assistant", "content": "Let me check."},
+                      {"role": "assistant", "content": "ZEBRA-7 desk: on a 2% hour I wait."}]}
 # An answer with its thinking, in its words and as reasoning_content.
 THOUGHT = {"prompt": PLAIN["prompt"], "completion": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER}
+PAIR_THOUGHT = {"prompt": PLAIN["prompt"], "chosen": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER, "rejected": "Buy everything now."}
 THOUGHT_MESSAGES = {"messages": [{"role": "user", "content": PLAIN["prompt"]}, {"role": "assistant", "content": ANSWER, "reasoning_content": "The funding is high."}]}
 
 
@@ -205,9 +210,28 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
                                         tok.decode(ex["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN))
         if problem:
             said(f"an answer with its thinking {shape}: {problem}")
-        elif (reasoning or "").strip() != "The funding is high." and shape == "in its words":
-            said(f"an answer's thinking is not learned as written: {reasoning!r}")
+        elif (reasoning or "").strip() != "The funding is high.":
+            said(f"an answer's thinking {shape} is not learned as written: {reasoning!r}")
         out.setdefault("thinking", []).append((reasoning or "").strip()[:30] or None)
+    # A pair with its thinking in one answer: one prompt asked to think.
+    try:
+        [pair], _ = trainer.preference_rows([PAIR_THOUGHT], path, 4096)
+        if pair["prompt_ids"] != served(tok, user, thinking=True):
+            said("a pair with thinking: its prompt is not the served prompt asked to think")
+        for side, first in (("chosen", "ZEBRA-7 desk:"), ("rejected", "Buy everything")):
+            if not words_of(tok, pair["prompt_ids"], pair[f"{side}_ids"]).startswith(first):
+                said(f"a pair with thinking: its {side} answer reads {words_of(tok, pair['prompt_ids'], pair[f'{side}_ids'])[:40]!r}")
+    except SystemExit as err:
+        said(f"a pair with thinking: {err}")
+    # Two answers in a row: trained, or left out and said, never stopping
+    # the job.
+    try:
+        examples, record = trainer.imitate_rows([TWICE, PLAIN], path, 4096)
+        out["twoAnswersInARow"] = f"{len(examples)} examples, {record['refused']} chats left out"
+        if not any(words_of(tok, e["input_ids"][:sum(1 for l in e["labels"] if l == -100)], e["input_ids"][sum(1 for l in e["labels"] if l == -100):]).startswith("ZEBRA-7 desk:") for e in examples):
+            said("two answers in a row: the next row's example is missing")
+    except SystemExit as err:
+        said(f"two answers in a row stopped the job: {err}")
     # A chat: one example an answer, each after the chat before it.
     examples, _ = trainer.imitate_rows([CHAT], path, 4096)
     if len(examples) != 2:
@@ -289,13 +313,14 @@ def limits(work: Path, trainer) -> dict:
     kept, record = trainer.imitate_rows([PLAIN, long], path, (a + b) // 2, (a + b) // 2)
     if len(kept) != 1 or record["left_out"] != 1:
         said(f"at 4 bits a row longer than the GPU holds is left out: {record}")
-    # A chat with tools is left out, never cut.
-    try:
-        kept, record = trainer.imitate_rows([TOOL_CHAT], path, 40, 40)
-        if any(len(e["input_ids"]) > 40 for e in kept):
-            said("a chat with tools was cut short")
-    except SystemExit:
-        pass
+    # A chat with tools is left out, never cut: a room between its two
+    # examples' lengths keeps the shorter whole and leaves the longer out.
+    both, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
+    lengths = sorted(len(e["input_ids"]) for e in both)
+    room = (lengths[0] + lengths[1]) // 2
+    kept, record = trainer.imitate_rows([TOOL_CHAT], path, room, room)
+    if [len(e["input_ids"]) for e in kept] != [lengths[0]] or record["left_out"] != 1 or record["cut"] != 0:
+        said(f"a chat with tools under a room of {room} tokens: {[len(e['input_ids']) for e in kept]}, {record}")
     out["fourBits"] = "cut between max_length and the GPU's room, left out above it"
     # A model with no chat template: its prompt and completion as plain text.
     bare = work / "no-template"

@@ -199,7 +199,9 @@ def _thinking_of(m) -> str | None:
         return m["reasoning_content"]
     content = m.get("content")
     if isinstance(content, str) and THINK_CLOSE in content:
-        return content.split(THINK_CLOSE)[0].split(THINK_OPEN)[-1]
+        inner = content.split(THINK_CLOSE)[0].split(THINK_OPEN)[-1]
+        # An empty thinking is no thinking (the same answer without it).
+        return inner if inner.strip() else None
     return None
 
 
@@ -219,6 +221,27 @@ def _writes_reasoning(render) -> bool:
     except Exception:  # noqa: BLE001 - a template that takes no thinking switch writes none
         return False
     return _REASONING_PROBE in text
+
+
+def _without_empty_thinking(m: dict) -> dict:
+    """An answer whose words open with an empty thinking, without it: the
+    same answer as one that has none."""
+    content = m.get("content")
+    if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content or _thinking_of(m) is not None:
+        return m
+    return {**m, "content": content.split(THINK_CLOSE)[-1].lstrip("\n")}
+
+
+def _reasoning_into_words(m: dict) -> dict:
+    """An answer's "reasoning_content" written into its words, <think> and
+    all, for a template that writes no reasoning_content (it would drop it):
+    the door reads such words as the answer's thinking."""
+    r = m.get("reasoning_content")
+    if m.get("role") != "assistant" or not isinstance(r, str) or not r.strip():
+        return m
+    out = {k: v for k, v in m.items() if k != "reasoning_content"}
+    out["content"] = THINK_OPEN + "\n" + r.strip("\n") + "\n" + THINK_CLOSE + "\n\n" + (m.get("content") or "")
+    return out
 
 
 def _reasoning_apart(m: dict) -> dict:
@@ -243,12 +266,14 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     (QwQ's, DeepSeek R1's distills') gets the answer after the thinking
     closes, the row's own thinking inside, as these models write one: the
     model would otherwise learn to answer inside its thinking."""
+    after = [_without_empty_thinking(m) for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
-    if thinking and _writes_reasoning(render):
-        # Its thinking where the template reads it (Qwen3.5 and on read none
-        # from an answer's words).
-        after = [_reasoning_apart(m) for m in after]
+    if thinking:
+        # Its thinking where the template reads it: in reasoning_content for
+        # a template that writes it (Qwen3.5 and on read none from an
+        # answer's words), else in its words (it would drop the field).
+        after = [_reasoning_apart(m) if _writes_reasoning(render) else _reasoning_into_words(m) for m in after]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
     prompt, answer = example["prompt"], example["completion"]
@@ -331,25 +356,35 @@ def has_answer(row) -> bool:
     return _answers_after_reading(chat_of(row))
 
 
-def chat_examples(rows, render) -> list[dict]:
+def chat_examples(rows, render, left_out: list | None = None) -> list[dict]:
     """Every answer of the assistant in every chat (chat_of) as one example:
     {"prompt": what the model reads, "completion": what it wrote}, both
     written by the model's own chat template, so the model learns from the
     text it is served with. `render(messages, tools, add_generation_prompt)`
-    is that template; RowError when a template does not write an answer
-    where its own prompt ends."""
+    is that template. A chat the template does not write an answer of where
+    its own prompt ends, or refuses (two answers in a row, no user's turn),
+    raises RowError or the template's own error; with `left_out` (a list)
+    the chat is left out instead, (its number, the words) added to it."""
     out = []
     for n, row in enumerate(rows, 1):
         chat = chat_of(row)
         if chat is None:
             raise RowError(f'row {n}: a "text" row has no chat to write')
         messages, tools = chat["messages"], chat["tools"]
-        for i in range(max(1, chat["answers_from"]), len(messages)):
-            if not _is_answer(messages[i]):
-                continue
-            example = _answer(messages[:i], [messages[i]], tools, render, n)
-            if example["completion"]:
-                out.append(example)
+        made = []
+        try:
+            for i in range(max(1, chat["answers_from"]), len(messages)):
+                if not _is_answer(messages[i]):
+                    continue
+                example = _answer(messages[:i], [messages[i]], tools, render, n)
+                if example["completion"]:
+                    made.append(example)
+        except Exception as err:  # noqa: BLE001 - a template's refusal of one chat
+            if left_out is None:
+                raise
+            left_out.append((n, str(err)[:200]))
+            continue
+        out += made
     return out
 
 
@@ -415,8 +450,14 @@ def preference_examples(rows, render, left_out: list | None = None) -> list[dict
             left_out.append(n)
             continue
         thinking = carries_thinking(chosen) or carries_thinking(rejected)
-        a = _answer(before, chosen, None, render, n, thinking)
-        b = _answer(before, rejected, None, render, n, thinking)
+        try:
+            a = _answer(before, chosen, None, render, n, thinking)
+            b = _answer(before, rejected, None, render, n, thinking)
+        except Exception as err:  # noqa: BLE001 - a template's refusal of one pair
+            if left_out is None:
+                raise
+            left_out.append(n)
+            continue
         out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"]})
     return out
 
