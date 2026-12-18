@@ -58,12 +58,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import io
 import json
 import keyword
 import re
 import secrets
-import tokenize
 
 from . import rows as R
 
@@ -347,19 +345,39 @@ def _known(name, tools: list) -> bool:
     return any(isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") == name for t in tools or [])
 
 
-def _kind(schema: dict | None):
-    kind = (schema or {}).get("type")
+def _kind(schema: dict | None, depth: int = 0):
+    """The type a parameter's schema names: its "type" (the first beside
+    null in a list), the one type an "anyOf" or a "oneOf" names beside null
+    (Python tool libraries write an optional text so), or text for an
+    "enum" of texts; None when it names none."""
+    if not isinstance(schema, dict) or depth > 8:
+        return None
+    kind = schema.get("type")
     if isinstance(kind, list):
         kind = next((k for k in kind if k != "null"), None)
-    return kind
+    if kind is None:
+        for key in ("anyOf", "oneOf"):
+            subs = schema.get(key)
+            if isinstance(subs, list):
+                kinds = {k for k in (_kind(x, depth + 1) for x in subs) if k and k != "null"}
+                kind = kinds.pop() if len(kinds) == 1 else None
+                break
+    enum = schema.get("enum")
+    if kind is None and isinstance(enum, list) and enum and all(isinstance(v, str) for v in enum):
+        kind = "string"
+    return kind if isinstance(kind, str) else None
 
 
 def typed(raw: str, schema: dict | None):
-    """A parameter written as text, read by the type its schema names."""
+    """A parameter written as text, read by the type its schema names. None
+    or null is null for any type but text (Qwen3.6's and MiniCPM5's
+    templates write a null as None)."""
     kind = _kind(schema)
     t = raw.strip()
     if kind == "string":
         return raw
+    if t in ("None", "null"):
+        return None
     if kind in ("number", "integer"):
         # "50%", "$20" and "1,000" are the number they write.
         n = t[:-1].strip() if t.endswith("%") else t
@@ -376,7 +394,9 @@ def typed(raw: str, schema: dict | None):
     if kind == "boolean":
         return True if t.lower() == "true" else False if t.lower() == "false" else raw
     v, ok = _json(t)
-    return v if ok else raw
+    # NaN, an infinity or a number too long to write is no JSON a caller
+    # reads: the text stays.
+    return v if ok and _jsonable(v) else raw
 
 
 def _jsonable(v, depth: int = 0) -> bool:
@@ -421,24 +441,65 @@ def _args_of(value):
     return {} if value is None else value
 
 
+def _skip_quoted(source: str, i: int) -> int:
+    """Where a quoted text that begins at source[i] ends (a quote, or three),
+    a backslash escaping the character after it."""
+    n = len(source)
+    q = source[i] * 3 if source.startswith(source[i] * 3, i) else source[i]
+    j = i + len(q)
+    while j < n and not source.startswith(q, j):
+        j += 2 if source[j] == "\\" else 1
+    return j + len(q)
+
+
+def _py_scan(source: str, depth_limit: int = 100):
+    """One pass over a text in Python's syntax, its quoted texts and comments
+    skipped (Python 3.12's own tokenizer took the square of a long line's
+    length inside the image: Train your AI session 24's review). (where each
+    word Python keeps for itself stands as an argument's name, after "(" or
+    "," and before a single "=", as (where it starts, the word); whether
+    brackets outside quoted texts nest deeper than `depth_limit`)."""
+    out, i, n, prev, depth, deep = [], 0, len(source), "", 0, False
+    while i < n:
+        ch = source[i]
+        if ch in "'\"":
+            i, prev = _skip_quoted(source, i), "text"
+        elif ch == "#":
+            j = source.find("\n", i)
+            i = n if j < 0 else j
+        elif ch.isspace() or ch == "\\":
+            i += 1
+        elif ch == "_" or ch.isalpha():
+            j = i + 1
+            while j < n and (source[j] == "_" or source[j].isalnum()):
+                j += 1
+            k = j
+            while k < n and (source[k].isspace() or source[k] == "\\"):
+                k += 1
+            if prev in ("(", ",") and keyword.iskeyword(source[i:j]) and source.startswith("=", k) and not source.startswith("==", k):
+                out.append((i, source[i:j]))
+            i, prev = j, "word"
+        else:
+            if ch in "([{":
+                depth += 1
+                deep = deep or depth > depth_limit
+            elif ch in ")]}":
+                depth -= 1
+            i, prev = i + 1, ch
+    return out, deep
+
+
 def _deeper_than(s: str, limit: int) -> bool:
-    """Brackets nested deeper than `limit` (quotes not told apart): Python's
+    """Brackets outside quoted texts nested deeper than `limit`: Python's
     own reader of a value is never given such a text (it can crash on one)."""
-    depth = 0
-    for ch in s:
-        if ch in "([{":
-            depth += 1
-            if depth > limit:
-                return True
-        elif ch in ")]}":
-            depth -= 1
-    return False
+    return _py_scan(s, limit)[1]
 
 
 def _literal(text: str):
-    """(the value, True) for a text in Python's way of writing a value that
-    JSON writes too ({'a': 1}, [1, 2], True, None), read and never run; else
-    (None, False)."""
+    """(the value, True) for a text in Python's way of writing an object, a
+    list, true, false or null ({'a': 1}, [1, 2], True, None), read and never
+    run; else (None, False). Never a number: JSON has read numbers already,
+    and Python reads an address written 0x... as one."""
     t = text.strip()
     if not t or len(t) > 20_000 or _deeper_than(t, 100):
         return None, False
@@ -446,9 +507,7 @@ def _literal(text: str):
         v = ast.literal_eval(t)
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
         return None, False
-    if isinstance(v, tuple):
-        v = list(v)
-    if (v is None or isinstance(v, (dict, list, bool, int, float))) and _jsonable(v):
+    if (v is None or isinstance(v, (dict, list, bool))) and _jsonable(v):
         return v, True
     return None, False
 
@@ -671,12 +730,16 @@ def read_llama3(text: str, tools: list, ended: bool = True) -> tuple[str, list[d
     if got is None:
         return text.strip(), [], False
     obj, end = got
-    rest = s[end:].strip()
     args = _args_of(obj.get("parameters", obj.get("arguments", {}))) if isinstance(obj, dict) else None
-    if not isinstance(obj, dict) or not _known(obj.get("name"), tools) or not isinstance(args, dict) or (rest and not rest.startswith(";")):
+    if not isinstance(obj, dict) or not _known(obj.get("name"), tools) or not isinstance(args, dict):
         return text.strip(), [], False
     call = _call(obj["name"], args)
-    return ("", [call], False) if call else (text.strip(), [], False)
+    if call is None:
+        return text.strip(), [], False
+    # After it: more calls (on their own lines or after ";"), given up, or
+    # words, kept beside the call.
+    rest = s[end:].lstrip(" \t\r\n;")
+    return ("" if rest.startswith("{") else rest.strip()), [call], False
 
 
 # Mistral: [TOOL_CALLS] and a JSON list of calls (7B v0.3), or each call as
@@ -790,7 +853,7 @@ def _gemma_value(s: str, i: int):
         raise ValueError("no value")
     word = m.group(0)
     v, ok = _json(word)
-    if ok:
+    if ok and _jsonable(v):
         return v, m.end()
     # Python's way of writing true, false and none, which a model may write.
     return (_PY_NAMES[word] if word in _PY_NAMES else word), m.end()
@@ -828,12 +891,18 @@ MINIMAX_OPEN, MINIMAX_CLOSE = "<minimax:tool_call>", "</minimax:tool_call>"
 
 
 def _minimax_calls(body: str, tools: list) -> list[dict] | None:
+    """Its calls, given only when every call and every argument opened was
+    closed (one left unclosed would give a call without that argument)."""
     calls = []
-    for name, inner in _tagged(body, '<invoke name="', "</invoke>"):
+    invokes = _tagged(body, '<invoke name="', "</invoke>")
+    if len(invokes) != body.count('<invoke name="'):
+        return None
+    for name, inner in invokes:
         name = name.strip()
-        if not TOOL_NAME.fullmatch(name):
+        pairs = _tagged(inner, '<parameter name="', "</parameter>")
+        if not TOOL_NAME.fullmatch(name) or len(pairs) != inner.count('<parameter name="'):
             return None
-        params = {key: typed(value, _schema_of(tools, name, key)) for key, value in _tagged(inner, '<parameter name="', "</parameter>")}
+        params = {key: typed(value, _schema_of(tools, name, key)) for key, value in pairs}
         call = _call(name, params)
         if call is None:
             return None
@@ -865,9 +934,12 @@ def _minicpm_value(raw: str, schema: dict | None):
 def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
     q = body.find('">')
     name = body[:q].strip() if q >= 0 else ""
-    if not TOOL_NAME.fullmatch(name):
+    rest = body[q + 2:]
+    pairs = _tagged(rest, _MINICPM_PARAM, "</param>")
+    # Every argument opened was closed, or no call.
+    if not TOOL_NAME.fullmatch(name) or len(pairs) != len(_MINICPM_PARAM.findall(rest)):
         return None
-    params = {key: _minicpm_value(value, _schema_of(tools, name, key)) for key, value in _tagged(body[q + 2:], _MINICPM_PARAM, "</param>")}
+    params = {key: _minicpm_value(value, _schema_of(tools, name, key)) for key, value in pairs}
     call = _call(name, params)
     return [call] if call else None
 
@@ -913,33 +985,30 @@ def _py_value(node):
 def _py_placeholders(source: str, tools: list) -> tuple[str, dict]:
     """The text with what Python cannot read as a call put as a name it
     can, and what each such name stands for: an offered tool's name that is
-    no Python name (get-quote, wallet.send) where a call to it begins, and a
-    word Python keeps for itself (from, class) as an argument's name."""
+    no Python name or is a word Python keeps for itself (get-quote,
+    wallet.send, import) where a call to it begins, and a word Python keeps
+    as an argument's name (from, class), found by one pass that skips quoted
+    texts (_py_scan), each put in only where that word stands."""
     back: dict = {}
     names = sorted({t["function"]["name"] for t in tools or [] if isinstance(t, dict) and isinstance(t.get("function"), dict)
-                    and isinstance(t["function"].get("name"), str) and not t["function"]["name"].isidentifier()}, key=len, reverse=True)
+                    and isinstance(t["function"].get("name"), str)
+                    and (not t["function"]["name"].isidentifier() or keyword.iskeyword(t["function"]["name"]))}, key=len, reverse=True)
     for k, name in enumerate(names):
         stand = f"_agentgates_tool_{k}_"
         source, n = re.subn(r"([\[,]\s*)" + re.escape(name) + r"(?=\s*\()", lambda m, s=stand: m.group(1) + s, source)
         if n:
             back[stand] = name
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, SyntaxError, ValueError, RecursionError, MemoryError):
-        return source, back
-    kept = [t for t in tokens if t.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER)]
-    words = [b for a, b, c in zip(kept, kept[1:], kept[2:])
-             if a.type == tokenize.OP and a.string in ("(", ",") and b.type == tokenize.NAME and keyword.iskeyword(b.string)
-             and c.type == tokenize.OP and c.string == "="]
+    words, _ = _py_scan(source)
     if words:
-        starts = [0]
-        for line in source.splitlines(keepends=True):
-            starts.append(starts[-1] + len(line))
-        for t in reversed(words):
-            at = starts[t.start[0] - 1] + t.start[1]
-            stand = f"_agentgates_word_{t.string}_"
-            source = source[:at] + stand + source[at + len(t.string):]
-            back[stand] = t.string
+        parts, pos = [], 0
+        for at, word in words:
+            if source[at:at + len(word)] != word:
+                continue
+            stand = f"_agentgates_word_{word}_"
+            parts += [source[pos:at], stand]
+            pos = at + len(word)
+            back[stand] = word
+        source = "".join(parts) + source[pos:]
     return source, back
 
 
@@ -982,13 +1051,15 @@ def _py_calls(source: str, tools: list) -> list[dict] | None:
     for c in node.elts:
         name = _py_name(c.func) if isinstance(c, ast.Call) and not c.args else None
         name = back.get(name, name)
-        if not name or not TOOL_NAME.fullmatch(name):
+        if not name or not TOOL_NAME.fullmatch(name) or name.startswith("_agentgates_"):
             return None
         params = {}
         for kw in c.keywords:
             if kw.arg is None:
                 return None
             key = back.get(kw.arg, kw.arg)
+            if key.startswith("_agentgates_"):
+                return None
             try:
                 v = _unplaced(_py_value(kw.value), back) if back else _py_value(kw.value)
             except (ValueError, RecursionError):
@@ -1038,10 +1109,9 @@ def _harmony_answer(text: str, tools: list, opened: bool, ended: bool = True) ->
         cut = n == len(parts) - 1 and not ended
         head, said, body = part.partition(H_MESSAGE)
         if not said:
-            if cut:
-                unfinished = True  # a header cut off before its message
-            else:
-                words.append(re.sub(r"<\|[a-z]+\|>", " ", part).strip())
+            # A header with no message says nothing; the last one may have
+            # been cut off before its message.
+            unfinished = unfinished or cut
             continue
         body = body.split(H_END, 1)[0]
         to = _H_TO.search(head)

@@ -900,6 +900,54 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer('<function name="wait"><param name="tags">[{1, 2}]</param></function>', [WAIT], form="minicpm")
         self.assertEqual(self.args(read), [("wait", {"tags": "[{1, 2}]"})])
 
+    def test_the_second_passes_findings(self):
+        # An optional text written the way Python tool libraries write one,
+        # or an enum of texts: an address stays text (Python reads 0x... as
+        # a number), in every form that reads values written as text.
+        addr = "0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD"
+        send = {"type": "function", "function": {"name": "send", "parameters": {"type": "object", "properties": {
+            "to": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "chain": {"enum": ["base", "solana"]}, "memo": {},
+            "amount": {"type": "number"}, "limit": {"type": ["number", "null"]}}}}}
+        for form, text in (("pythonic", f"<|tool_call_start|>[send(to='{addr}', chain='base', memo='{addr}', amount=5)]<|tool_call_end|>"),
+                           ("pythonic", f'[send(to="{addr}", chain="base", memo="{addr}", amount="5")]'),
+                           ("minicpm", f'<function name="send"><param name="to">{addr}</param><param name="chain">base</param><param name="memo">{addr}</param>'
+                                       '<param name="amount">5</param></function>')):
+            self.assertEqual(self.args(T.read_answer(text, [send], form=form)), [("send", {"to": addr, "chain": "base", "memo": addr, "amount": 5})], form)
+        # None for a number is null (MiniCPM5's and Llama 4's templates write a null so).
+        read = T.read_answer('<function name="send"><param name="amount">5</param><param name="limit">None</param></function>', [send], form="minicpm")
+        self.assertEqual(self.args(read), [("send", {"amount": 5, "limit": None})])
+        # NaN or an infinity written as text stays text: the call is kept.
+        read = T.read_answer("<tool_call>\n<function=send>\n<parameter=memo>\nInfinity\n</parameter>\n</function>\n</tool_call>", [send])
+        self.assertEqual(self.args(read), [("send", {"memo": "Infinity"})])
+        # A line that ends with U+2028 inside a text, then a word Python keeps
+        # as an argument's name: the name comes back as written.
+        move = {"type": "function", "function": {"name": "move", "parameters": {"type": "object", "properties": {"from": {"type": "string"}, "note": {"type": "string"}}}}}
+        text = '[move(note="""Dear team,\u2028\nthanks""", from="alice")]'
+        self.assertEqual(self.args(T.read_answer(text, [move], form="pythonic")), [("move", {"note": "Dear team,\u2028\nthanks", "from": "alice"})])
+        # A tool named with a word Python keeps for itself.
+        imp = {"type": "function", "function": {"name": "import", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+        self.assertEqual(self.args(T.read_answer('[import(path="/tmp/x")]', [imp], form="pythonic")), [("import", {"path": "/tmp/x"})])
+        # Brackets inside a text never count as nesting.
+        self.assertEqual(self.args(T.read_answer('[move(note="' + "(" * 150 + ' sad")]', [move], form="pythonic")), [("move", {"note": "(" * 150 + " sad"})])
+        # MiniMax M2 and MiniCPM5: an argument left unclosed means no call.
+        text = ('<minimax:tool_call><invoke name="open_position"><parameter name="market">BTC</parameter><parameter name="reduce">true'
+                '</invoke></minimax:tool_call>')
+        read = T.read_answer(text, [OPEN], form="minimax")
+        self.assertEqual((read["tool_calls"], read["content"]), ([], text))
+        text = '<function name="open_position"><param name="market">BTC</param><param name="reduce">True</function>'
+        self.assertEqual(T.read_answer(text, [OPEN], form="minicpm")["tool_calls"], [])
+        # Llama 3: a second call on its own line, given up; words after the
+        # call kept beside it.
+        read = T.read_answer('{"name": "wait", "parameters": {"reason": "a"}}\n{"name": "wait", "parameters": {"reason": "b"}}', [WAIT], form="llama3")
+        self.assertEqual((self.args(read), read["content"]), ([("wait", {"reason": "a"})], ""))
+        read = T.read_answer('{"name": "wait", "parameters": {"reason": "a"}} I will check again.', [WAIT], form="llama3")
+        self.assertEqual((self.args(read), read["content"]), ([("wait", {"reason": "a"})], "I will check again."))
+        # gpt-oss: a header with no message says nothing.
+        read = T.read_answer("<|channel|>final<|message|>I wait.<|end|><|start|>assistant", [WAIT], form="harmony")
+        self.assertEqual((read["content"], read["unfinished"]), ("I wait.", False))
+        read = T.read_answer("<|channel|>final<|message|>I wait.<|end|><|start|>assistant", [WAIT], form="harmony", ended=False)
+        self.assertEqual((read["content"], read["unfinished"]), ("I wait.", True))
+
     def test_a_reader_that_fails_gives_the_answer_back_as_words(self):
         tok = FormTok("none")
         reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
