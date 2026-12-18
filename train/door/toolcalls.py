@@ -346,11 +346,17 @@ def _known(name, tools: list) -> bool:
     return any(isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") == name for t in tools or [])
 
 
-def _kind(schema: dict | None, depth: int = 0):
+# How many entries of nested "anyOf" and "oneOf" lists one reading of a
+# parameter's schema walks in all (a schema is the caller's own text).
+_SCHEMA_WALK = 256
+
+
+def _kind(schema: dict | None, depth: int = 0, left: list | None = None):
     """The type a parameter's schema names: its "type" (the first beside
     null in a list), the one type an "anyOf" or a "oneOf" names beside null
     (Python tool libraries write an optional text so), or text for an
     "enum" of texts; None when it names none."""
+    left = [_SCHEMA_WALK] if left is None else left
     if not isinstance(schema, dict) or depth > 8:
         return None
     kind = schema.get("type")
@@ -360,7 +366,14 @@ def _kind(schema: dict | None, depth: int = 0):
         for key in ("anyOf", "oneOf"):
             subs = schema.get(key)
             if isinstance(subs, list):
-                kinds = {k for k in (_kind(x, depth + 1) for x in subs[:64]) if k and k != "null"}
+                kinds = set()
+                for x in subs:
+                    if left[0] <= 0:
+                        break
+                    left[0] -= 1
+                    k = _kind(x, depth + 1, left)
+                    if k and k != "null":
+                        kinds.add(k)
                 kind = kinds.pop() if len(kinds) == 1 else None
                 break
     enum = schema.get("enum")
@@ -369,11 +382,12 @@ def _kind(schema: dict | None, depth: int = 0):
     return kind if isinstance(kind, str) else None
 
 
-def _takes_null(schema: dict | None) -> bool:
-    """A parameter's schema takes a null: "null" among its types, a null
-    type among its "anyOf" or "oneOf", "nullable" true, or a null in its
-    "enum"."""
-    if not isinstance(schema, dict):
+def _takes_null(schema: dict | None, depth: int = 0, left: list | None = None) -> bool:
+    """A parameter's schema takes a null: "null" among its types, "nullable"
+    true, a null in its "enum", or an entry of its "anyOf" or "oneOf" that
+    takes one (walked as _kind walks them)."""
+    left = [_SCHEMA_WALK] if left is None else left
+    if not isinstance(schema, dict) or depth > 8:
         return False
     kind = schema.get("type")
     if kind == "null" or (isinstance(kind, list) and "null" in kind) or schema.get("nullable") is True:
@@ -383,8 +397,13 @@ def _takes_null(schema: dict | None) -> bool:
         return True
     for key in ("anyOf", "oneOf"):
         subs = schema.get(key)
-        if isinstance(subs, list) and any(isinstance(x, dict) and x.get("type") == "null" for x in subs[:64]):
-            return True
+        if isinstance(subs, list):
+            for x in subs:
+                if left[0] <= 0:
+                    return False
+                left[0] -= 1
+                if _takes_null(x, depth + 1, left):
+                    return True
     return False
 
 

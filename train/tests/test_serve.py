@@ -929,6 +929,18 @@ class CallFormTests(unittest.TestCase):
         }
         for form, text in texts.items():
             self.assertEqual(self.args(T.read_answer(text, [opt], form=form)), want, form)
+        # A null one level further down, and an entry that lists its types.
+        deep = {"type": "function", "function": {"name": "plan", "parameters": {"type": "object", "properties": {
+            "memo": {"anyOf": [{"anyOf": [{"type": "string"}, {"type": "null"}]}, {"type": "string"}]}, "lesson": {"anyOf": [{"type": ["string", "null"]}]}}}}}
+        read = T.read_answer("<tool_call>plan<arg_key>memo</arg_key><arg_value>null</arg_value><arg_key>lesson</arg_key><arg_value>null</arg_value></tool_call>", [deep], form="glm")
+        self.assertEqual(self.args(read), [("plan", {"memo": None, "lesson": None})])
+        # A schema of lists inside lists is walked a fixed number of entries.
+        import time
+        wide = {"anyOf": [{"anyOf": [{"type": "string"}] * 64}] * 64}
+        t = time.time()
+        for _ in range(2000):
+            T.typed("x", wide)
+        self.assertLess(time.time() - t, 2.0)
         # A tool whose "properties" is no object: its calls are still read.
         odd = {"type": "function", "function": {"name": "wait", "parameters": {"properties": [1, 2]}}}
         read = T.read_answer("<tool_call>wait<arg_key>reason</arg_key><arg_value>x</arg_value></tool_call>", [odd], form="glm")
