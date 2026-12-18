@@ -186,13 +186,59 @@ def _answer_after(ctx: list, after: list, tools, render, n: int) -> tuple[str, s
     return prompt, tail[len(header):], begun
 
 
-def _answer(before: list, after: list, tools, render, n: int) -> dict:
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+
+
+def _thinking_of(m) -> str | None:
+    """The thinking an answer carries: its "reasoning_content", or what its
+    words hold before </think>; None when it carries none."""
+    if not isinstance(m, dict) or m.get("role") != "assistant":
+        return None
+    if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip():
+        return m["reasoning_content"]
+    content = m.get("content")
+    if isinstance(content, str) and THINK_CLOSE in content:
+        return content.split(THINK_CLOSE)[0].split(THINK_OPEN)[-1]
+    return None
+
+
+def carries_thinking(messages) -> bool:
+    return any(_thinking_of(m) is not None for m in messages)
+
+
+def _answer(before: list, after: list, tools, render, n: int, thinking: bool | None = None) -> dict:
     """What the model reads before an answer and what it writes, both by its
-    own chat template: {"prompt": the chat `before` exactly as the serving
-    process writes it (the answer begun, thinking off where the template
-    turns it off), "completion": what the template writes for the answer's
-    messages `after` past that point}. A template that writes the system
-    message into the last user turn alone (Mistral 7B v0.3's) writes
+    own chat template, as the serving process writes the chat: {"prompt":
+    the chat `before` (the answer begun), "completion": what the template
+    writes for the answer's messages `after` past that point}. Thinking is
+    off, as the serving process writes a chat unless asked; an answer that
+    carries its thinking (or `thinking` true) is read after the chat written
+    as one asked to think ("thinking": true when it is served). A template
+    whose prompt opens the thinking and that writes none for an answer
+    (QwQ's, DeepSeek R1's distills') gets the answer after the thinking
+    closes, the row's own thinking inside, as these models write one: the
+    model would otherwise learn to answer inside its thinking."""
+    if thinking is None:
+        thinking = carries_thinking(after)
+    write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
+    example = _written(before, after, tools, write, n)
+    prompt, answer = example["prompt"], example["completion"]
+    if prompt.rstrip().endswith(THINK_OPEN):
+        if answer.lstrip().startswith(THINK_OPEN):
+            # The answer opens the thinking the prompt has opened already.
+            answer = answer.lstrip()[len(THINK_OPEN):].lstrip("\n")
+        if THINK_CLOSE not in answer:
+            inner = next((t for t in (_thinking_of(m) for m in after) if t is not None), "").strip("\n")
+            if prompt.endswith(THINK_OPEN + "\n"):
+                answer = (inner + "\n" if inner else "\n") + THINK_CLOSE + "\n\n" + answer.lstrip("\n")
+            else:
+                answer = inner + THINK_CLOSE + answer
+    return {"prompt": prompt, "completion": answer}
+
+
+def _written(before: list, after: list, tools, render, n: int) -> dict:
+    """_answer's text as the template writes it. A template that writes the
+    system message into the last user turn alone (Mistral 7B v0.3's) writes
     `before` another way once an answer follows it: the answer is then the
     one it writes after the same turns without the system message, the
     prompt still the served one. RowError when a template does not write an
@@ -251,6 +297,11 @@ def _answers_after_reading(chat) -> bool:
     return bool(chat) and any(_is_answer(m) for m in chat["messages"][max(1, chat["answers_from"]):])
 
 
+def has_answer(row) -> bool:
+    """An imitate row of a chat makes at least one example."""
+    return _answers_after_reading(chat_of(row))
+
+
 def chat_examples(rows, render) -> list[dict]:
     """Every answer of the assistant in every chat (chat_of) as one example:
     {"prompt": what the model reads, "completion": what it wrote}, both
@@ -297,6 +348,10 @@ def preference_chats(row: dict) -> tuple[list, list, list]:
         raise RowError('"chosen" and "rejected" are the same answer')
     if prompt is None:
         k = _shared_start(chosen, rejected) if type(chosen) is type(rejected) else 0
+        if k and not (_has_words(chosen[k:]) and _has_words(rejected[k:])):
+            # One answer is the start of the other: nothing is shared before
+            # them, each whole (TRL's own rule left an answer empty).
+            k = 0
         prompt, chosen, rejected = chosen[:k], chosen[k:], rejected[k:]
     # Nothing read before the answers: the user's turn is empty, as a chat
     # always holds one when it is served.
@@ -310,18 +365,29 @@ def preference_chats(row: dict) -> tuple[list, list, list]:
     return before, pair[0], pair[1]
 
 
-def preference_examples(rows, render) -> list[dict]:
+def _has_words(value) -> bool:
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+
+def preference_examples(rows, render, left_out: list | None = None) -> list[dict]:
     """Each pair as {"prompt": what the model reads, exactly as the serving
     process writes it, "chosen", "rejected": what the template writes for
-    each answer past that point}."""
+    each answer past that point}; both answers read after the same prompt,
+    written as one asked to think when either carries its thinking. A row
+    that cannot be a pair (preference_chats) raises RowError, or with
+    `left_out` (a list) is left out and its number added to it."""
     out = []
     for n, row in enumerate(rows, 1):
         try:
             before, chosen, rejected = preference_chats(row)
         except RowError as err:
-            raise RowError(f"row {n}: {err}")
-        a = _answer(before, chosen, None, render, n)
-        b = _answer(before, rejected, None, render, n)
+            if left_out is None:
+                raise RowError(f"row {n}: {err}")
+            left_out.append(n)
+            continue
+        thinking = carries_thinking(chosen) or carries_thinking(rejected)
+        a = _answer(before, chosen, None, render, n, thinking)
+        b = _answer(before, rejected, None, render, n, thinking)
         out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"]})
     return out
 
@@ -355,8 +421,12 @@ def outcomes_of(value) -> dict[str, float] | None:
     return out
 
 
-def check_row(goal: str, row) -> str | None:
-    """None when the row trains this goal, else what is wrong with it."""
+def check_row(goal: str, row, answers: bool = True) -> str | None:
+    """None when the row trains this goal, else what is wrong with it.
+    `answers` false: a row that would make no example (a chat with no
+    answer after what it read, a pair that cannot be answers) passes; the
+    trainer leaves it out and says so, where the door's check, which reads
+    a file's first rows, refuses it before the job."""
     if not isinstance(row, dict):
         return "a row is not a JSON object"
     if goal == "imitate":
@@ -365,12 +435,12 @@ def check_row(goal: str, row) -> str | None:
                 return tool_chat_problem(row)
             if not _messages_ok(row["messages"], True):
                 return '"messages" must be a list of {role, content} with at least one assistant message'
-            return None if _answers_after_reading(chat_of(row)) else ANSWER_AFTER_READING
+            return None if not answers or _answers_after_reading(chat_of(row)) else ANSWER_AFTER_READING
         if "prompt" in row or "completion" in row:
             ok = _text_or_messages(row.get("prompt")) and _text_or_messages(row.get("completion"))
             if not ok:
                 return '"prompt" and "completion" must both be text (or both lists of messages)'
-            return None if _answers_after_reading(chat_of(row)) else '"completion" needs an answer of the assistant (its words)'
+            return None if not answers or _answers_after_reading(chat_of(row)) else '"completion" needs an answer of the assistant (its words)'
         if "text" in row:
             return None if isinstance(row["text"], str) and row["text"].strip() else '"text" must be text'
         return 'a row needs "messages", or "prompt" and "completion", or "text"'
@@ -379,10 +449,11 @@ def check_row(goal: str, row) -> str | None:
             return 'a row needs "chosen" and "rejected" (and usually "prompt")'
         if "prompt" in row and not _text_or_messages(row.get("prompt")):
             return '"prompt" must be text or a list of messages'
-        try:
-            preference_chats(row)
-        except RowError as err:
-            return str(err)
+        if answers:
+            try:
+                preference_chats(row)
+            except RowError as err:
+                return str(err)
         return None
     if goal == "reward":
         if not _text_or_messages(row.get("prompt")):

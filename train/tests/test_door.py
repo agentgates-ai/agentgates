@@ -428,6 +428,97 @@ class ServedRowTests(unittest.TestCase):
         self.assertEqual(first, {"prompt": "<s>[INST] SYS\n\nq1[/INST]", "completion": " a1</s>"})
         self.assertEqual(second, {"prompt": "<s>[INST] q1[/INST] a1</s>[INST] SYS\n\nq2[/INST]", "completion": " a2</s>"})
 
+    @staticmethod
+    def thinking_templates():
+        """Stand-ins in the shapes of three templates (the second model's
+        review of session 23): Qwen3's, whose prompt holds an empty thinking
+        when thinking is off and whose last answer writes its thinking;
+        QwQ's, whose prompt always opens the thinking and whose last answer
+        is written as it is; DeepSeek R1's distills', whose prompt always
+        opens it and which writes no thinking for any answer."""
+
+        def split(m):
+            content = m.get("content") or ""
+            if isinstance(m.get("reasoning_content"), str):
+                return m["reasoning_content"], content
+            if "</think>" in content:
+                return content.split("</think>")[0].split("<think>")[-1].strip("\n"), content.split("</think>")[-1].lstrip("\n")
+            return "", content
+
+        def qwen3(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for i, m in enumerate(messages):
+                if m["role"] == "assistant":
+                    reasoning, content = split(m)
+                    out += "<|im_start|>assistant\n" + ("<think>\n" + reasoning + "\n</think>\n\n" if i == len(messages) - 1 else "") + content + "<|im_end|>\n"
+                else:
+                    out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+            return out + ("<|im_start|>assistant\n" + ("" if thinking else "<think>\n\n</think>\n\n") if add_generation_prompt else "")
+
+        def qwq(messages, tools, add_generation_prompt, thinking=False):
+            out = ""
+            for i, m in enumerate(messages):
+                if m["role"] == "assistant":
+                    content = (m.get("content") or "") if i == len(messages) - 1 else split(m)[1]
+                    out += "<|im_start|>assistant\n" + content + "<|im_end|>\n"
+                else:
+                    out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+            return out + ("<|im_start|>assistant\n<think>\n" if add_generation_prompt else "")
+
+        def r1(messages, tools, add_generation_prompt, thinking=False):
+            out = "<bos>"
+            for m in messages:
+                out += ("<|User|>" + m["content"]) if m["role"] == "user" else ("<|Assistant|>" + split(m)[1] + "<|end|>")
+            return out + ("<|Assistant|><think>\n" if add_generation_prompt else "")
+
+        return qwen3, qwq, r1
+
+    def test_an_answer_with_its_thinking_is_read_as_a_chat_asked_to_think(self):
+        qwen3, qwq, r1 = self.thinking_templates()
+        thought = {"prompt": "q", "completion": "<think>\nwhy\n</think>\n\nanswer"}
+        [ex] = rows.chat_examples([thought], qwen3)
+        self.assertEqual(ex, {"prompt": qwen3([{"role": "user", "content": "q"}], None, True, True),
+                              "completion": "<think>\nwhy\n</think>\n\nanswer<|im_end|>"})
+        self.assertTrue(ex["prompt"].endswith("<|im_start|>assistant\n"), "asked to think: no empty thinking in the prompt")
+        [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why"}]}], qwen3)
+        self.assertEqual(ex["completion"], "<think>\nwhy\n</think>\n\nanswer<|im_end|>")
+        # Without thinking, thinking stays off, as served by default.
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "answer"}], qwen3)
+        self.assertTrue(ex["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        self.assertEqual(ex["completion"], "answer<|im_end|>")
+
+    def test_a_prompt_that_opens_the_thinking_is_answered_after_it_closes(self):
+        _, qwq, r1 = self.thinking_templates()
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "answer"}], qwq)
+        self.assertEqual((ex["prompt"][-8:], ex["completion"]), ("<think>\n", "\n</think>\n\nanswer<|im_end|>"))
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "<think>\nwhy\n</think>\n\nanswer"}], qwq)
+        self.assertEqual(ex["completion"], "why\n</think>\n\nanswer<|im_end|>")
+        # R1's distills write no thinking at all: the row's own goes inside.
+        [ex] = rows.chat_examples([{"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "answer", "reasoning_content": "why"}]}], r1)
+        self.assertEqual((ex["prompt"], ex["completion"]), ("<bos><|User|>q<|Assistant|><think>\n", "why\n</think>\n\nanswer<|end|>"))
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": "answer"}], r1)
+        self.assertEqual(ex["completion"], "\n</think>\n\nanswer<|end|>")
+
+    def test_a_pair_with_thinking_reads_one_prompt_asked_to_think(self):
+        qwen3, _, _ = self.thinking_templates()
+        [pair] = rows.preference_examples([{"prompt": "q", "chosen": "<think>\nwhy\n</think>\n\nwait", "rejected": "buy"}], qwen3)
+        self.assertTrue(pair["prompt"].endswith("<|im_start|>assistant\n"))
+        self.assertEqual((pair["chosen"], pair["rejected"]), ("<think>\nwhy\n</think>\n\nwait<|im_end|>", "<think>\n\n</think>\n\nbuy<|im_end|>"))
+
+    def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
+        before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})
+        self.assertEqual((before, chosen[0]["content"], rejected[0]["content"]), ([{"role": "user", "content": ""}], "The answer is 4.", "The answer is 4. Buy now."))
+
+    def test_the_trainer_leaves_out_what_the_check_refuses_past_its_first_rows(self):
+        same = {"prompt": "q", "chosen": "a", "rejected": "a"}
+        self.assertIsNotNone(rows.check_row("prefer", same))
+        self.assertIsNone(rows.check_row("prefer", same, answers=False))
+        self.assertIsNone(rows.check_row("imitate", {"messages": [{"role": "assistant", "content": "alone"}]}, answers=False))
+        self.assertFalse(rows.has_answer({"messages": [{"role": "assistant", "content": "alone"}]}))
+        left_out: list = []
+        pairs = rows.preference_examples([same, {"prompt": "q", "chosen": "a", "rejected": "b"}], chat_template(False), left_out)
+        self.assertEqual((len(pairs), left_out), (1, [1]))
+
     def test_an_answer_with_nothing_read_before_it_is_refused_at_the_check(self):
         self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "assistant", "content": "alone"}]}), rows.ANSWER_AFTER_READING)
         self.assertEqual(rows.check_row("imitate", {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "  "}]}), rows.ANSWER_AFTER_READING)

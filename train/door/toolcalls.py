@@ -34,6 +34,7 @@ serving process reads answers with it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -171,12 +172,22 @@ def check_chat(body, served: dict) -> dict:
     return req
 
 
+def call_id9(value: str) -> str:
+    """A tool call's id as a chat template reads it: nine letters and digits,
+    an id of that shape as it is, any other the first nine of its hash."""
+    if len(value) == 9 and value.isascii() and value.isalnum():
+        return value
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:9]
+
+
 def template_messages(messages: list[dict]) -> list[dict]:
     """The messages as the models' chat templates read them: an assistant's
     call arguments as an object (Qwen3.6 and Qwen3.8 walk them as one), each
-    call's id kept (Mistral's templates refuse a call without one of nine
-    letters and digits; GLM-5's puts tools' answers in their calls' order by
-    it), no content as empty text."""
+    call's id and each tool answer's as nine letters and digits, the same id
+    always the same nine (call_id9: Mistral's templates refuse any other
+    length, and the door's own ids and OpenAI's are longer; GLM-5's puts
+    tools' answers in their calls' order by them), no content as empty
+    text."""
     out = []
     for m in messages:
         item = {"role": m["role"], "content": m.get("content") or ""}
@@ -194,13 +205,13 @@ def template_messages(messages: list[dict]) -> list[dict]:
                     args = {"value": args}
                 call = {"type": "function", "function": {"name": f.get("name", ""), "arguments": args}}
                 if isinstance(c.get("id"), str) and c["id"]:
-                    call["id"] = c["id"]
+                    call["id"] = call_id9(c["id"])
                 calls.append(call)
             item["tool_calls"] = calls
         if isinstance(m.get("reasoning_content"), str):
             item["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_call_id"):
-            item["tool_call_id"] = m["tool_call_id"]
+            item["tool_call_id"] = call_id9(str(m["tool_call_id"]))
         out.append(item)
     return out
 

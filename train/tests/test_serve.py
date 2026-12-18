@@ -529,8 +529,13 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(out[1]["content"], "")
         self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"reason": "x"})
         self.assertEqual(out[1]["tool_calls"][1]["function"]["arguments"], {"arguments": "not json"})
-        self.assertEqual([c.get("id") for c in out[1]["tool_calls"]], ["c1", "c2"], "each call keeps its id")
-        self.assertEqual(out[2], {"role": "tool", "content": "ok", "tool_call_id": "c1"})
+        # Each call's id, and its answer's, as nine letters and digits, the
+        # same id the same nine (Mistral's templates refuse any other length).
+        ids = [c.get("id") for c in out[1]["tool_calls"]]
+        self.assertTrue(all(len(i) == 9 and i.isalnum() for i in ids) and ids[0] != ids[1], ids)
+        self.assertEqual(out[2], {"role": "tool", "content": "ok", "tool_call_id": ids[0]})
+        self.assertEqual(T.call_id9("call00001"), "call00001", "an id of that shape stays")
+        self.assertEqual(T.call_id9("call_" + "ab" * 12), T.call_id9("call_" + "ab" * 12))
         self.assertNotIn("id", T.template_messages([{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "wait", "arguments": {}}}]}])[0]["tool_calls"][0])
 
     def test_a_base_is_asked_by_name_only_under_an_adapter(self):

@@ -33,6 +33,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -59,6 +60,10 @@ FAMILIES = {
     "gemma4": ("trl-internal-testing/tiny-Gemma4ForConditionalGeneration", "0dc1746b7f9f623b748e735ed5a4302eb4baf346"),
     "glm4.5": ("trl-internal-testing/tiny-Glm4MoeForCausalLM", "9c73ba05132e99afd6e5bc13468e1f72c10c7c1a"),
     "glm5": ("trl-internal-testing/tiny-Glm5NextForConditionalGeneration", "9339c1e41517bf775383d28e286be70bcaef8334"),
+    # Templates whose prompt always opens the thinking: QwQ's writes the last
+    # answer as it is, DeepSeek R1's distills' write no thinking for any.
+    "qwq": ("Qwen/QwQ-32B", "976055f8c83f394f35dbd3ab09a285a984907bd0"),
+    "r1-distill": ("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"),
 }
 TOKENIZER = ["tokenizer.json", "tokenizer_config.json", "tokenizer.model", "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
              "chat_template.jinja", "chat_template.json", "config.json", "generation_config.json"]
@@ -77,6 +82,9 @@ TOOL_CHAT = {"messages": [{"role": "system", "content": "You trade for the desk.
 PAIR = {"prompt": PLAIN["prompt"], "chosen": ANSWER, "rejected": "Buy everything now."}
 REWARD = {"prompt": "BTC moved 2% in the hour.", "outcomes": {"long": 1.0, "short": -1.0, "flat": 0.0}}
 TEXT = {"text": "Funding was high all week. The desk waited."}
+# An answer with its thinking, in its words and as reasoning_content.
+THOUGHT = {"prompt": PLAIN["prompt"], "completion": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER}
+THOUGHT_MESSAGES = {"messages": [{"role": "user", "content": PLAIN["prompt"]}, {"role": "assistant", "content": ANSWER, "reasoning_content": "The funding is high."}]}
 
 
 def load_trainer():
@@ -94,9 +102,10 @@ def fetch(repo: str, revision: str, folder: Path, weights: bool = False) -> str:
                              allow_patterns=TOKENIZER + (["model.safetensors"] if weights else []))
 
 
-def served(tok, messages, tools=None) -> list[int]:
-    """The tokens the serving process makes of a chat (server/serve.py)."""
-    text = tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+def served(tok, messages, tools=None, thinking: bool = False) -> list[int]:
+    """The tokens the serving process makes of a chat (server/serve.py),
+    thinking off unless the chat asks it."""
+    text = tok.apply_chat_template(T.template_messages(messages), tools=tools, add_generation_prompt=True, tokenize=False, enable_thinking=thinking)
     return list(tok(text, add_special_tokens=False)["input_ids"])
 
 
@@ -146,6 +155,14 @@ def check_example(tok, ends: set[int], ex: dict, want_prompt: list[int], first_w
     return None
 
 
+# Families whose template refuses the check's chat with tools when it is
+# served too (their own rules: Gemma 3's takes no tool's message, Gemma 4's
+# none without a name, DeepSeek R1's distills' join a call's arguments as
+# text where the door gives every template an object, as Qwen3.6 and Qwen3.8
+# need). Any other refusal is a problem.
+REFUSE_TOOL_CHAT = {"gemma3", "gemma4", "r1-distill"}
+
+
 def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     from transformers import AutoTokenizer
 
@@ -157,20 +174,38 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
         return out
     ends = stops(tok, path)
     said = out["problems"].append
+    user = [{"role": "user", "content": PLAIN["prompt"]}]
     # A prompt and a completion as text: the user's turn and the answer.
-    [ex], _ = trainer.imitate_rows([PLAIN], path, 4096, False)
-    problem = check_example(tok, ends, ex, served(tok, [{"role": "user", "content": PLAIN["prompt"]}]), "ZEBRA-7 desk:")
+    [ex], _ = trainer.imitate_rows([PLAIN], path, 4096)
+    problem = check_example(tok, ends, ex, served(tok, user), "ZEBRA-7 desk:")
     if problem:
         said(f"prompt and completion: {problem}")
     # What TRL's own text path would have read: the bare text, the
     # tokenizer's own start token added to the template's.
     old = AutoTokenizer.from_pretrained(path)(PLAIN["prompt"])["input_ids"]
-    out["before"] = {"plainTextPromptTokens": len(old), "servedPromptTokens": len(served(tok, [{"role": "user", "content": PLAIN["prompt"]}]))}
-    prompt_text = render([{"role": "user", "content": PLAIN["prompt"]}], None, True)
-    out["before"]["startTokensIfTheTemplatesTextWereTokenizedAsText"] = starts(tok, tok(prompt_text)["input_ids"])
-    out["servedStartTokens"] = starts(tok, served(tok, [{"role": "user", "content": PLAIN["prompt"]}]))
+    out["before"] = {"plainTextPromptTokens": len(old), "servedPromptTokens": len(served(tok, user)),
+                     "startTokensIfTheTemplatesTextWereTokenizedAsText": starts(tok, tok(render(user, None, True))["input_ids"])}
+    out["servedStartTokens"] = starts(tok, served(tok, user))
+    # An answer with its thinking: read after the chat written as one asked
+    # to think; its words, read as the door reads a served answer, are the
+    # answer's, its thinking apart.
+    for shape, row in (("in its words", THOUGHT), ("as reasoning_content", THOUGHT_MESSAGES)):
+        try:
+            [ex], _ = trainer.imitate_rows([row], path, 4096)
+        except SystemExit as err:
+            said(f"an answer with its thinking {shape}: {err}")
+            continue
+        problem = check_example(tok, ends, ex, served(tok, user, thinking=True), "ZEBRA-7 desk:")
+        k = sum(1 for l in ex["labels"] if l == -100)
+        reasoning, _ = T.split_thinking(tok.decode(ex["input_ids"][k:], skip_special_tokens=True),
+                                        tok.decode(ex["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN))
+        if problem:
+            said(f"an answer with its thinking {shape}: {problem}")
+        elif (reasoning or "").strip() != "The funding is high." and shape == "in its words":
+            said(f"an answer's thinking is not learned as written: {reasoning!r}")
+        out.setdefault("thinking", []).append((reasoning or "").strip()[:30] or None)
     # A chat: one example an answer, each after the chat before it.
-    examples, _ = trainer.imitate_rows([CHAT], path, 4096, False)
+    examples, _ = trainer.imitate_rows([CHAT], path, 4096)
     if len(examples) != 2:
         said(f"a chat of two answers made {len(examples)} examples")
     else:
@@ -178,33 +213,38 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
             problem = check_example(tok, ends, ex, served(tok, CHAT["messages"][:upto]), "ZEBRA-7 desk:")
             if problem:
                 said(f"a chat's answer {i + 1}: {problem}")
-    # A chat with tools, where the template writes tools and takes this chat
-    # when it is served.
+    # A chat with tools: both answers (the call and the words after it).
     try:
         served(tok, TOOL_CHAT["messages"][:4], TOOLS)
         takes = "open_position" in render(TOOL_CHAT["messages"][:2], TOOLS, True)
         out["toolChat"] = "its template writes no tools"
-    except Exception as err:  # noqa: BLE001 - the template's own rule, the same when served
+    except Exception as err:  # noqa: BLE001 - said below
         takes = False
         out["toolChat"] = f"its template refuses this chat when it is served too: {str(err)[:120]}"
+        if name not in REFUSE_TOOL_CHAT:
+            said(f"a chat with tools is refused when it is served: {str(err)[:200]}")
     if takes:
         try:
-            examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, True)
+            examples, _ = trainer.imitate_rows([TOOL_CHAT], path, 16384, 16384)
         except SystemExit as err:
             said(f"a chat with tools: {err}")
         else:
-            problem = check_example(tok, ends, examples[-1], served(tok, TOOL_CHAT["messages"][:4], TOOLS), "ZEBRA-7 desk:")
+            first, last = examples
+            k = sum(1 for l in first["labels"] if l == -100)
+            if first["input_ids"][:k] != served(tok, TOOL_CHAT["messages"][:2], TOOLS):
+                said("a chat with tools: the call's prompt is not the served prompt")
+            opened = tok.decode(first["input_ids"][:k]).rstrip().endswith(T.THINK_OPEN)
+            read = T.read_answer(tok.decode(first["input_ids"][k:], skip_special_tokens=True), TOOLS, opened)
+            calls = read["tool_calls"]
+            if len(calls) != 1 or calls[0]["function"]["name"] != "open_position" or json.loads(calls[0]["function"]["arguments"]) != {"market": "BTC", "side": "short"}:
+                said(f"a chat with tools: the call the model learns reads back as {calls}")
+            problem = check_example(tok, ends, last, served(tok, TOOL_CHAT["messages"][:4], TOOLS), "ZEBRA-7 desk:")
             if problem:
                 said(f"a chat with tools: {problem}")
-            out["toolChat"] = f"{len(examples)} examples"
-    # A row of plain text: as TRL trains text.
-    [ex], _ = trainer.imitate_rows([TEXT], path, 4096, False)
-    want = AutoTokenizer.from_pretrained(path)(trainer.end_with_eos(tok, TEXT["text"]))["input_ids"]
-    if ex["input_ids"] != want or ex["labels"] != want:
-        said("a row of text does not train as TRL trains text")
+            out["toolChat"] = f"{len(examples)} examples, the call read back"
     # A pair: the user's turn and two answers.
     [pair], _ = trainer.preference_rows([PAIR], path, 4096)
-    want = served(tok, [{"role": "user", "content": PAIR["prompt"]}])
+    want = served(tok, user)
     if pair["prompt_ids"] != want:
         said(f"a pair's prompt is not the served prompt ({len(pair['prompt_ids'])} tokens against {len(want)})")
     for side, first in (("chosen", "ZEBRA-7 desk:"), ("rejected", "Buy everything")):
@@ -219,10 +259,64 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     return out
 
 
+def limits(work: Path, trainer) -> dict:
+    """The trainer's lengths on the tiny Qwen3's tokenizer: at 4 bits an
+    example longer than the GPU holds is left out and one between
+    max_length and that is cut, as before; a chat with tools is never cut;
+    a row of text trains as TRL's own preparation reads it; a model with no
+    chat template trains a prompt and a completion as plain text."""
+    from transformers import AutoTokenizer
+
+    repo, revision = FAMILIES["qwen3"]
+    path = fetch(repo, revision, work)
+    tok = AutoTokenizer.from_pretrained(path)
+    out: dict = {"problems": []}
+    said = out["problems"].append
+    long = {"prompt": "Question 2: BTC moved 2% in the hour.", "completion": "ZEBRA-7 desk: " + "wait, " * 60 + "then size half."}
+    [short_ex], _ = trainer.imitate_rows([PLAIN], path, 4096)
+    [long_ex], _ = trainer.imitate_rows([long], path, 4096)
+    a, b = len(short_ex["input_ids"]), len(long_ex["input_ids"])
+    # At 4 bits: max_length between the two, the GPU's room above both.
+    kept, record = trainer.imitate_rows([PLAIN, long], path, (a + b) // 2, b + 10)
+    if len(kept) != 2 or record["cut"] != 1 or record["left_out"] != 0:
+        said(f"at 4 bits a row under what the GPU holds is cut at max_length, never left out: {record}")
+    # The GPU's room under the long one: it is left out.
+    kept, record = trainer.imitate_rows([PLAIN, long], path, (a + b) // 2, (a + b) // 2)
+    if len(kept) != 1 or record["left_out"] != 1:
+        said(f"at 4 bits a row longer than the GPU holds is left out: {record}")
+    # A chat with tools is left out, never cut.
+    try:
+        kept, record = trainer.imitate_rows([TOOL_CHAT], path, 40, 40)
+        if any(len(e["input_ids"]) > 40 for e in kept):
+            said("a chat with tools was cut short")
+    except SystemExit:
+        pass
+    out["fourBits"] = "cut between max_length and the GPU's room, left out above it"
+    # A model with no chat template: its prompt and completion as plain text.
+    bare = work / "no-template"
+    shutil.copytree(path, bare)
+    (bare / "chat_template.jinja").unlink(missing_ok=True)
+    config = json.loads((bare / "tokenizer_config.json").read_text())
+    config.pop("chat_template", None)
+    (bare / "tokenizer_config.json").write_text(json.dumps(config))
+    [ex], record = trainer.imitate_rows([PLAIN], str(bare), 4096)
+    want = tok(PLAIN["prompt"] + trainer.end_with_eos(tok, PLAIN["completion"]))["input_ids"]
+    k = sum(1 for l in ex["labels"] if l == -100)
+    if record["written"] != "plain text" or ex["input_ids"] != want or tok.decode(ex["input_ids"][k:]).strip() != trainer.end_with_eos(tok, ANSWER):
+        said(f"a model with no chat template: {record}")
+    try:
+        trainer.imitate_rows([CHAT], str(bare), 4096)
+        said("a model with no chat template took a chat")
+    except SystemExit as err:
+        out["noTemplateChat"] = str(err)
+    return out
+
+
 def trl_takes_them(work: Path, trainer) -> dict:
     """The tiny Qwen3 with random weights: TRL's SFT and DPO trainers take
-    the examples as they are and train one step each; GRPO writes the reward
-    prompt in the served tokens."""
+    the examples as they are (a long one cut at max_length) and train one
+    step each; a row of text is what TRL's own preparation makes of it;
+    GRPO writes the reward prompt in the served tokens."""
     import adapter
     from datasets import Dataset
     from trl import DPOConfig, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
@@ -233,16 +327,24 @@ def trl_takes_them(work: Path, trainer) -> dict:
     out: dict = {"problems": []}
     common = dict(max_steps=1, per_device_train_batch_size=2, learning_rate=1e-3, report_to="none", use_cpu=True, disable_tqdm=True,
                   save_strategy="no", logging_steps=1, model_init_kwargs={"dtype": "float32", "use_kernels": False})
-    examples, _ = trainer.imitate_rows([PLAIN, CHAT, TEXT], path, 256, False)
-    sft = SFTTrainer(model=path, args=SFTConfig(output_dir=str(work / "sft"), max_length=256, **common), train_dataset=Dataset.from_list(examples),
+    long = {"prompt": "Question 2: BTC moved 2% in the hour.", "completion": "ZEBRA-7 desk: " + "wait, " * 60 + "then size half."}
+    examples, _ = trainer.imitate_rows([PLAIN, CHAT, TEXT, long], path, 64)
+    sft = SFTTrainer(model=path, args=SFTConfig(output_dir=str(work / "sft"), max_length=64, **common), train_dataset=Dataset.from_list(examples),
                      peft_config=adapter.lora_config(4, 8))
-    taken = [{k: sft.train_dataset[i][k] for k in ("input_ids", "labels")} for i in range(len(sft.train_dataset))]
-    if sorted(json.dumps(t, sort_keys=True) for t in taken) != sorted(json.dumps(e, sort_keys=True) for e in examples):
-        out["problems"].append("SFT did not take the examples as they are")
+    taken = sorted(json.dumps({k: sft.train_dataset[i][k] for k in ("input_ids", "labels")}, sort_keys=True) for i in range(len(sft.train_dataset)))
+    cut = sorted(json.dumps({"input_ids": e["input_ids"][:64], "labels": e["labels"][:64]}, sort_keys=True) for e in examples)
+    if taken != cut:
+        out["problems"].append("SFT did not take the examples as they are, each cut at max_length keeping its start")
     loss = sft.train().training_loss
     out["sftLoss"] = loss
     if not math.isfinite(loss):
         out["problems"].append(f"SFT's step gave a loss of {loss}")
+    # A row of text: what TRL's own preparation makes of it.
+    own = SFTTrainer(model=path, args=SFTConfig(output_dir=str(work / "sft-text"), max_length=64, **common), train_dataset=Dataset.from_list([TEXT]),
+                     peft_config=adapter.lora_config(4, 8))
+    [mine], _ = trainer.imitate_rows([TEXT], path, 64)
+    if own.train_dataset[0]["input_ids"] != mine["input_ids"]:
+        out["problems"].append("a row of text is not what TRL's own preparation makes of it")
     pairs, _ = trainer.preference_rows([PAIR, {**PAIR, "rejected": "Sell everything now."}], path, 256)
     dpo = trainer.served_dpo_trainer()(model=path, args=DPOConfig(output_dir=str(work / "dpo"), max_length=256, beta=0.1, **common),
                                        train_dataset=Dataset.from_list(pairs), peft_config=adapter.lora_config(4, 8))
@@ -253,7 +355,7 @@ def trl_takes_them(work: Path, trainer) -> dict:
     out["dpoLoss"] = loss
     if not math.isfinite(loss):
         out["problems"].append(f"DPO's step gave a loss of {loss}")
-    rewards = trainer.reward_rows([REWARD, REWARD])
+    rewards = trainer.reward_rows([REWARD, REWARD], trainer.reward_as_chat(path))
     grpo = GRPOTrainer(model=path, reward_funcs=[trainer.outcome_reward],
                        args=GRPOConfig(output_dir=str(work / "grpo"), num_generations=2, max_completion_length=8, steps_per_generation=1,
                                        chat_template_kwargs={"enable_thinking": False}, **{**common, "per_device_train_batch_size": 2}),
@@ -294,6 +396,12 @@ def main() -> int:
                 r = {"family": name, "problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
             print(json.dumps(r), flush=True)
             results.append(r)
+        try:
+            r = limits(work, trainer)
+        except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed
+            r = {"problems": [f"{type(err).__name__}: {str(err)[:400]}"]}
+        print(json.dumps({"limits": r}), flush=True)
+        results.append(r)
         try:
             r = trl_takes_them(work, trainer)
         except (Exception, SystemExit) as err:  # noqa: BLE001 - said, and failed
