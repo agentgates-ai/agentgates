@@ -774,6 +774,11 @@ class CallFormTests(unittest.TestCase):
                              [OPEN], form="minicpm")
         self.assertEqual(self.args(read), [("open_position", {"market": "ETH", "reason": "a <b> & c\nd", "reduce": False, "sides": {"ETH": "short"}, "leverage": 3})])
         self.assertEqual(read["content"], "Opening.")
+        # Its tokenizer drops the space after its special "<function" token.
+        read = T.read_answer('<functionname="wait"><param name="reason">x</param></function>', [WAIT], form="minicpm")
+        self.assertEqual(self.args(read), [("wait", {"reason": "x"})])
+        # Qwen's <function=...> is not this form.
+        self.assertEqual(T.read_answer("<function=wait>\n<parameter=reason>\nx\n</parameter>\n</function>", [WAIT], form="minicpm")["tool_calls"], [])
 
     def test_each_models_form_is_found_from_its_own_template_and_its_marks_kept(self):
         served = [{"role": "user", "content": "go"}]

@@ -666,8 +666,11 @@ def read_minimax(text: str, tools: list) -> tuple[str, list[dict], bool]:
 
 # MiniCPM5: <function name="...">, each argument <param name="...">value
 # </param> (a string with <, & or a line in <![CDATA[...]]>; other values as
-# Python writes them), </function>. Its "<function" is a special token.
-MINICPM_OPEN = '<function name="'
+# Python writes them), </function>. Its "<function" is a special token, and
+# its tokenizer drops the space after it when tokens become text
+# (<functionname="...">, read 2026-12-18 in the CPU check).
+MINICPM_OPEN = "<function"
+_MINICPM_NAME = re.compile(r'\s*name="([^"]+)">')
 _PARAM = re.compile(r'<param name="([^"]+)">(.*?)</param>', re.S)
 _CDATA = ("<![CDATA[", "]]>")
 
@@ -689,13 +692,11 @@ def _minicpm_value(raw: str, schema: dict | None):
 
 
 def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
-    q = body.find('">')
-    if q < 0:
+    m = _MINICPM_NAME.match(body)
+    if not m or not TOOL_NAME.fullmatch(m.group(1).strip()):
         return None
-    name = body[:q].strip()
-    if not TOOL_NAME.fullmatch(name):
-        return None
-    params = {p.group(1): _minicpm_value(p.group(2), _schema_of(tools, name, p.group(1))) for p in _PARAM.finditer(body[q + 2:])}
+    name = m.group(1).strip()
+    params = {p.group(1): _minicpm_value(p.group(2), _schema_of(tools, name, p.group(1))) for p in _PARAM.finditer(body[m.end():])}
     return [_call(name, params)]
 
 
