@@ -262,7 +262,7 @@ def _opens_thinking(render) -> bool:
         return False
 
 
-def _without_empty_thinking(m: dict) -> dict:
+def _without_empty_thinking(m: dict, render=None, hide: bool = True) -> dict:
     """An answer whose words open with an empty thinking, without it: the
     same answer as one that has none."""
     content = m.get("content")
@@ -272,7 +272,31 @@ def _without_empty_thinking(m: dict) -> dict:
         return m  # words before it: not an answer that opens with an empty thinking
     # (What follows an empty thinking is the answer's words, a close they
     # name too: it was read as a second thinking.)
-    return {**m, "content": content.split(THINK_CLOSE, 1)[-1].lstrip("\n").replace(THINK_CLOSE, _CLOSE_HIDDEN)}
+    words = content.split(THINK_CLOSE, 1)[-1].lstrip("\n")
+    if not hide:
+        return {**m, "content": words}
+    if THINK_CLOSE in words and m.get("reasoning_content") is None and getattr(render, "reads_think_tags", True) in (True, "start") \
+            and render is not None and not _opens_thinking(render):
+        # Train your AI session 27's review: words that name a close keep the empty
+        # thinking in front, as the README tells a row to write them: a
+        # model whose template writes an answer's words as they are (Llama
+        # 3's, Qwen3 Instruct 2507's, Granite 4.1's, Gemma 3's) learned the
+        # words alone, and the door read what stood before their first
+        # close as a thinking. A template that cuts an answer at a close
+        # writes the same as without it; a prompt that opens the thinking
+        # (QwQ's, R1's, GLM-5's, LFM2.5's) closes it itself.
+        return {**m, "content": THINK_OPEN + THINK_CLOSE + words.replace(THINK_CLOSE, _CLOSE_HIDDEN)}
+    return {**m, "content": words.replace(THINK_CLOSE, _CLOSE_HIDDEN)}
+
+
+def _holds_hidden(after: list) -> bool:
+    """an answer whose own text (its words, its
+    thinking, a call's arguments) holds the word _CLOSE_HIDDEN: no close is
+    hidden in it, so the word is never put back as a close."""
+    try:
+        return _CLOSE_HIDDEN in json.dumps(after, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return True
 
 
 # The text of a thinking's close in an answer's own words, as a word no row
@@ -306,6 +330,7 @@ def _thinking_first(m: dict) -> dict:
     back in. The words before the opening were left out of the answer
     learned wherever a template writes the thinking itself or cuts an
     answer at a close."""
+    m = _no_empty_thinking_after_words(m)
     content = m.get("content")
     if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content:
         return m
@@ -314,8 +339,31 @@ def _thinking_first(m: dict) -> dict:
     head, rest = content.split(THINK_CLOSE, 1)
     lead, opening, inner = head.partition(THINK_OPEN)
     if not opening or not lead.strip() or not inner.strip():
-        return m  # (an empty thinking after words is no thinking: the row as it is)
+        return m
     return {**m, "content": THINK_OPEN + inner + THINK_CLOSE + "\n\n" + words_around(lead, rest)}
+
+
+def _no_empty_thinking_after_words(m: dict) -> dict:
+    """an answer whose words stand before an empty
+    thinking ("Sure.\\n<think>\\n\\n</think>\\n\\nThe answer is 4."): the
+    words alone, an empty thinking being no thinking ("Sure.\\n\\nThe answer
+    is 4."), for the answer learned (_thinking_first) and the one given back
+    (as_given_back) alike. Kept as the row had it, a template that cuts an
+    answer at its close (Qwen3's, GLM's, R1's) learned the words after it
+    alone, and the door's reader of Mistral's and Gemma 4's (<think> only
+    at an answer's start) gave the marks back as words, where as_given_back
+    gave both words without them: the later prompt was another than the
+    served one. One a close follows is left as the row has it."""
+    content = m.get("content")
+    if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content:
+        return m
+    if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip():
+        return m
+    head, rest = content.split(THINK_CLOSE, 1)
+    lead, opening, inner = head.partition(THINK_OPEN)
+    if not opening or not lead.strip() or inner.strip() or THINK_CLOSE in rest:
+        return m  # (a close after it: the row as it is, as before)
+    return {**m, "content": words_around(lead, rest)}
 
 
 def _words_closes_hidden(m: dict) -> dict:
@@ -402,7 +450,9 @@ def as_given_back(m, render=None):
     learned it and as the door gives it back."""
     if not isinstance(m, dict) or m.get("role") != "assistant":
         return m
-    m = _thinking_once(m)
+    # Train your AI session 27's review: an empty thinking after words read as the
+    # answer was learned (_no_empty_thinking_after_words).
+    m = _no_empty_thinking_after_words(_thinking_once(m))
     content, apart = m.get("content"), m.get("reasoning_content")
     if not isinstance(content, str):
         return m
@@ -523,7 +573,11 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     model is served: each earlier answer's thinking apart from its words
     (as_given_back)."""
     before = [as_given_back(m, render) for m in before]
-    after = [_words_closes_hidden(_thinking_first(_thinking_once(_without_empty_thinking(m)))) if isinstance(m, dict) else m for m in after]
+    held = _holds_hidden(after)
+    if held:
+        after = [_thinking_first(_thinking_once(_without_empty_thinking(m, render, False))) if isinstance(m, dict) else m for m in after]
+    else:
+        after = [_words_closes_hidden(_thinking_first(_thinking_once(_without_empty_thinking(m, render)))) if isinstance(m, dict) else m for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
     # The answers whose thinking stays in their words, with no opening
@@ -586,7 +640,7 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         # has them, with no opening: the opening goes in front.
         answer = THINK_OPEN + answer.lstrip()
         out["thinking_opened"] = True
-    out["completion"] = answer.replace(_CLOSE_HIDDEN, THINK_CLOSE)
+    out["completion"] = answer if held else answer.replace(_CLOSE_HIDDEN, THINK_CLOSE)
     return out
 
 

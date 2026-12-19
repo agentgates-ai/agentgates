@@ -971,10 +971,18 @@ class ServedRowTests(unittest.TestCase):
         self.assertFalse(left_out[0][1].startswith("row "), "the words without the writer's own count")
 
     def test_words_before_an_empty_thinking_are_kept(self):
-        # A template that writes an answer's words as they are keeps them
-        # (Qwen3's own drops what comes before </think>, served the same).
-        [ex] = rows.chat_examples([{"prompt": "q", "completion": "Sure.\n<think>\n\n</think>\n\nThe answer is 4."}], chat_template(False))
-        self.assertEqual(ex["completion"], "Sure.\n<think>\n\n</think>\n\nThe answer is 4.<|im_end|>")
+        # Train your AI session 27's review: an empty thinking after words is no
+        # thinking: the words alone, learned and given back alike, on every
+        # template (Qwen3's own drops what comes before </think>, and the
+        # door's reader of Mistral's and Gemma 4's gave the marks back as
+        # words: a later prompt was another than the served one).
+        row = "Sure.\n<think>\n\n</think>\n\nThe answer is 4."
+        [ex] = rows.chat_examples([{"prompt": "q", "completion": row}], chat_template(False))
+        self.assertEqual(ex["completion"], "Sure.\n\nThe answer is 4.<|im_end|>")
+        self.assertEqual(rows.as_given_back({"role": "assistant", "content": row})["content"], "Sure.\n\nThe answer is 4.")
+        # A close after it: the row as it is, as before.
+        got = rows.as_given_back({"role": "assistant", "content": "Sure. <think></think> Funding is high.</think>Wait."})
+        self.assertEqual(got, {"role": "assistant", "content": "Sure.\n\nFunding is high.</think>Wait."})
 
     def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
         before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})
@@ -1068,6 +1076,30 @@ class TrainerPlanTests(unittest.TestCase):
         self.assertEqual(row["prompt"], "BTC moved 2%.\n\nEnd your answer with one line: ANSWER: <long | short>")
         [row] = self.trainer.reward_rows([{"prompt": [{"role": "user", "content": "BTC? ANSWER: long or short"}], "outcomes": outcomes}])
         self.assertEqual(row["prompt"], [{"role": "user", "content": "BTC? ANSWER: long or short"}], "said once")
+
+    def test_a_reward_prompt_the_template_refuses_is_left_out_not_trained_into(self):
+        # Train your AI session 27's review: GRPO writes each prompt at its step, and a
+        # template's refusal there stopped the paid job mid-training (an
+        # earlier answer that is a thinking alone, given back empty, on
+        # Ministral 3's template; two users' turns in a row on Mistral 7B
+        # v0.3's). The trainer writes each prompt once first: one refused
+        # is left out, and its words kept for the log.
+        def render(messages, tools, add_generation_prompt, thinking=False):
+            if any(m["role"] == "assistant" and not (m.get("content") or "").strip() and not m.get("tool_calls") for m in messages):
+                raise ValueError("Assistant message must have a string or a list of chunks in content or a list of tool calls.")
+            return "written"
+
+        render.reads_think_tags = "start"
+        outcomes = {"long": 1.0, "short": -1.0}
+        alone = {"prompt": [{"role": "user", "content": "BTC moved 2%."}, {"role": "assistant", "content": "Funding is high.</think>"},
+                            {"role": "user", "content": "And now?"}], "outcomes": outcomes}
+        plain = {"prompt": "ETH moved 1%.", "outcomes": outcomes}
+        left: list = []
+        kept = self.trainer.reward_rows([alone, plain], True, render, left)
+        self.assertEqual(([r["prompt"][0]["content"][:13] for r in kept], len(left)), (["ETH moved 1%."], 1))
+        self.assertIn("Assistant message must have", left[0])
+        # With no list, as before: every row kept.
+        self.assertEqual(len(self.trainer.reward_rows([alone, plain], True, render)), 2)
 
     def test_the_adapter_leaves_the_router_alone(self):
         sys.path.insert(0, str(HERE.parent / "trainer"))

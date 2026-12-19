@@ -595,7 +595,7 @@ def table_message(m: dict) -> dict:
     return out
 
 
-def reward_rows(rows: list[dict], as_chat: bool = True, render=None) -> list[dict]:
+def reward_rows(rows: list[dict], as_chat: bool = True, render=None, left_out: list | None = None) -> list[dict]:
     """The prompt as the chat the model answers when served (its text the
     user's turn, written by the model's own template: TRL would otherwise ask
     the model the bare text), the answer's format said once, and the outcomes
@@ -604,7 +604,9 @@ def reward_rows(rows: list[dict], as_chat: bool = True, render=None) -> list[dic
     as it is. A prompt given as messages keeps its messages, each call's
     arguments as JSON text (table_message), and each answer in it as the
     door gives one back, its thinking apart from its words
-    (rows.as_given_back; `render` is the model's chat writer)."""
+    (rows.as_given_back; `render` is the model's chat writer). With
+    `left_out` (a list), a prompt the model's chat template refuses is left
+    out and its words added to it."""
     out = []
     for row in rows:
         outcomes = R.outcomes_of(row["outcomes"])
@@ -621,6 +623,18 @@ def reward_rows(rows: list[dict], as_chat: bool = True, render=None) -> list[dic
                     prompt.append({"role": "user", "content": line})
                 else:
                     prompt[last_user]["content"] = prompt[last_user]["content"].rstrip() + "\n\n" + line
+            if render is not None and left_out is not None:
+                # Train your AI session 27's review: the prompt written once here, as GRPO
+                # writes it at its step (thinking off): one the template
+                # refuses (an earlier answer given back empty on Ministral 3's,
+                # two users' turns in a row on Mistral 7B v0.3's, a tool's turn
+                # on Gemma 3's) stopped the paid job mid-training. Left out and
+                # said instead, as imitate leaves out an answer.
+                try:
+                    render(prompt, None, True)
+                except Exception as err:  # noqa: BLE001 - the template's own refusal
+                    left_out.append(f"{type(err).__name__}: {' '.join(str(err).split())[:160]}")
+                    continue
         out.append({"prompt": prompt, "outcomes": json.dumps(outcomes)})
     return out
 
@@ -777,8 +791,15 @@ def main(job_path: str) -> None:
         # a call's arguments (an object, or its JSON text), and how an
         # answer inside a prompt given as messages is given back.
         reward_render = chat_writer(chat_path)[1] if as_chat else None
-        train = reward_rows(train, as_chat, reward_render)
-        evals = reward_rows(evals, as_chat, reward_render) if evals else None
+        refused: list = []
+        train = reward_rows(train, as_chat, reward_render, refused)
+        evals = reward_rows(evals, as_chat, reward_render, refused) if evals else None
+        if refused:
+            # Train your AI session 27's review: said once, and the job stops only when
+            # no prompt is left to train on.
+            say(f"{len(refused)} reward prompts the base model's chat template does not write were left out (the first: {refused[0]})")
+        if not train:
+            raise SystemExit(f"no reward prompt the base model's chat template writes: {len(refused)} refused (the first: {refused[0] if refused else '-'})")
         if reward_ours:
             reward_template = T.carried_template(chat_path)[1]
             say(f"the base model: {T.carried_words(reward_ours)}")

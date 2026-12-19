@@ -1655,7 +1655,12 @@ class CallFormTests(unittest.TestCase):
         [ex] = R.chat_examples([in_words], plain)
         self.assertEqual(ex["completion"], "<think>\nFunding is high.\n</think>\n\n" + words + "<eos>")
         [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think>\n\n</think>\n\n" + words}]}], plain)
-        self.assertEqual(ex, {"prompt": plain(user, None, True), "completion": words + "<eos>"})
+        # Train your AI session 27's review: the empty thinking stays in front of words
+        # that name a close, as the README tells a row to write them: learned
+        # as the words alone, the door read "The mark" back as a thinking.
+        self.assertEqual(ex, {"prompt": plain(user, None, True), "completion": "<think></think>" + words + "<eos>"})
+        read = self.served(FormTok("glm"), ex)
+        self.assertEqual((read["reasoning"], read["content"]), (None, words))
         [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think></think>" + words}]}], T.template_render(DeepSeekTok("r1-0528")))
         self.assertEqual(ex["completion"], words + "<eos>")
         # The word that hides a close never stays in an example.
