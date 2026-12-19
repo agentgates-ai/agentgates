@@ -219,6 +219,7 @@ def install_alone(fmt: str) -> None:
         raise ValueError(f"no format {fmt!r} to make experts 4 bits in: {', '.join(FORMATS)}")
     _ALONE = fmt
     count_experts_at_four_bits()
+    load_one_at_a_time()
     if _ALONE_INSTALLED:
         return
     from transformers import core_model_loading as loading
@@ -244,6 +245,20 @@ def install_alone(fmt: str) -> None:
 # mixture's experts at 4 bits (count_experts_at_four_bits).
 _WARMUP_FOUR = False
 _WARMUP_INSTALLED = False
+
+
+def load_one_at_a_time() -> None:
+    """transformers reads a model's weights onto the GPUs on several threads,
+    every one of them before the first is set, unless it quantizes them as
+    they load (its own on-the-fly 4 bits) or HF_DEACTIVATE_ASYNC_LOAD says
+    not to (core_model_loading.py). Where a mixture's experts are made 4 bits
+    as they are set, with no 4-bit config, every experts tensor was read at
+    16 bits before any was made 4 bits: 19 GiB a card held when the load
+    stopped out of memory (the proof of Train your AI session 30, run 2).
+    One tensor at a time, as transformers loads for its own 4 bits."""
+    import os
+
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
 
 
 def count_experts_at_four_bits() -> None:

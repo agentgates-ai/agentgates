@@ -159,7 +159,7 @@ def worker(folder: str, out_file: str) -> None:
     experts_params = {id(getattr(m, p)) for _, m, p in experts_tensors(model)}
     managed = sum(1 for p in model.parameters() if id(p) not in experts_params and is_dtensor(p))
     unmanaged = sum(1 for p in model.parameters() if id(p) not in experts_params and not is_dtensor(p))
-    said.update(expertsHeld=held, expertsAt4Bits=at4, expertsDtensors=sum(1 for _, m, p in experts_tensors(model) if is_dtensor(getattr(m, p))),
+    said.update(oneAtATime=os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == "1", expertsHeld=held, expertsAt4Bits=at4, expertsDtensors=sum(1 for _, m, p in experts_tensors(model) if is_dtensor(getattr(m, p))),
                 otherDtensors=managed, otherPlain=unmanaged, linear4bit=sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit"),
                 localExperts=sorted({int(getattr(m, "num_experts", 0)) for _, m, _ in experts_tensors(model)}))
     for name, module, p in experts_tensors(model):
@@ -217,7 +217,8 @@ def serve_worker(folder: str, out_file: str) -> None:
     model = serve.load_model(spec, folder, config, cls, False, {})
     own, said = {}, {}
     held, at4 = served_fourbit.experts_held_at_4_bits(model, served_fourbit.FORMAT_BLOCK)
-    said.update(expertsHeld=held, expertsAt4Bits=at4, linear4bit=sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit"),
+    said.update(oneAtATime=os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == "1", expertsHeld=held, expertsAt4Bits=at4,
+                linear4bit=sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit"),
                 otherDtypes=sorted({str(p.dtype) for n, p in model.named_parameters() if not served_fourbit.is_quantized(p)}))
     for name, module, p in experts_tensors(model):
         t = getattr(module, p)
@@ -248,7 +249,7 @@ def serve_load(folder: Path, work: Path, whole: dict) -> dict:
     differ = [k for k in whole if k.startswith(("__codes__.", "__absmax__.")) and (k not in have or not torch.equal(have[k], whole[k]))]
     answers = [k for k in whole if k.startswith("__logits__@")]
     same_answers = all(k in have and torch.equal(have[k], whole[k]) for k in answers)
-    ok = (not differ and said.get("expertsHeld") and said.get("expertsAt4Bits") == said.get("expertsHeld") and said.get("linear4bit") == 0
+    ok = (not differ and said.get("oneAtATime") and said.get("expertsHeld") and said.get("expertsAt4Bits") == said.get("expertsHeld") and said.get("linear4bit") == 0
           and bool(answers) and same_answers)
     return {"ok": bool(ok), **said, "expertsDiffer": differ[:6], "answersCompared": len(answers), "sameAnswers": same_answers}
 
@@ -421,7 +422,7 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
             ok = False
             continue
         ranks = s["ranks"]
-        r = {"ranks": [{k: v for k, v in x.items() if k in ("distributed", "expertsHeld", "expertsAt4Bits", "expertsAt4BitsAfter", "expertsDtensors",
+        r = {"ranks": [{k: v for k, v in x.items() if k in ("distributed", "oneAtATime", "expertsHeld", "expertsAt4Bits", "expertsAt4BitsAfter", "expertsDtensors",
                                                          "otherDtensors", "otherPlain", "linear4bit", "localExperts", "ownPeakMb", "forwardError",
                                                          "adapterError", "forwardTrace", "adapterTrace")} for x in ranks]}
         r.update(compare_experts(whole, s["file"], processes))
@@ -429,7 +430,7 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
         # bfloat16's rounding (tests/check_spread.py's measure).
         r.update({k: v for k, v in cs.compare({k: v for k, v in whole.items() if k.startswith("__") and "@" in k}, s["file"], processes, exact=False).items()
                   if k in ("sameAnswer", "sameStep", "adapterGradients", "answerWorstRelativeDiff", "gradientWorstRelativeDiff", "lossWorstRelativeDiff")})
-        held_ok = all(x.get("expertsHeld") and x.get("expertsAt4Bits") == x.get("expertsHeld") and x.get("expertsAt4BitsAfter") == x.get("expertsHeld")
+        held_ok = all(x.get("oneAtATime") and x.get("expertsHeld") and x.get("expertsAt4Bits") == x.get("expertsHeld") and x.get("expertsAt4BitsAfter") == x.get("expertsHeld")
                       and x.get("expertsDtensors") == 0 and x.get("otherDtensors", 0) > 0 and x.get("linear4bit") == 0
                       and (x.get("distributed") or {}).get("ep_size") == processes for x in ranks)
         r["ok"] = bool(held_ok and r["expertsDifferCount"] == 0 and r["expertsTensorsCompared"] > 0 and r.get("sameAnswer") and r.get("sameStep"))

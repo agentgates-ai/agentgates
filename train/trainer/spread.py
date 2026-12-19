@@ -355,8 +355,11 @@ def install(model_path, experts_four: bool = False) -> None:
     _EXPERTS_FOUR = bool(experts_four)
     if _EXPERTS_FOUR:
         # transformers' reserve of each GPU's memory before loading counts
-        # the experts at 4 bits, as they are held (fourbit.py).
+        # the experts at 4 bits, as they are held, and it reads one tensor at
+        # a time, each experts tensor made 4 bits before the next is read
+        # (fourbit.py).
         _fourbit().count_experts_at_four_bits()
+        _fourbit().load_one_at_a_time()
     if _INSTALLED:
         return
     import torch
