@@ -168,6 +168,12 @@ def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
             opened = opened_config(config)
             if opened is not None:
                 four["quantization_config"] = opened
+                # Each value of a checkpoint kept at 8 bits in blocks opened
+                # with its own block's scale, as the trainer opened it
+                # (trainer/spread.py install_fp8_opening).
+                from trainer import spread
+
+                spread.install_fp8_opening(weights)
             if cuda:
                 device_map = alone_device_map(weights)
             dtype = torch.bfloat16

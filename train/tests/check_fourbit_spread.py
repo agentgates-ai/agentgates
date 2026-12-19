@@ -9,7 +9,8 @@ Two small mixtures with random weights, made here:
 
 - glm5: GLM-5 Next shaped as GLM-5.3 Flash, kept at 8 bits in blocks of 128
   by 128 as its files are (tests/check_spread.py's), its experts one at a
-  time on disk;
+  time on disk; and glm5-partial, the same with a weight kept at 8 bits
+  whose rows are not whole blocks (192), opened as the trainer opens it;
 - qwen35: Qwen3.5's mixture (Qwen3.6 35B-A3B's family), saved twice: its
   experts one tensor a projection, as its repository ships them, and one
   expert at a time, as transformers writes them.
@@ -77,6 +78,19 @@ def make(kind: str, folder: Path) -> dict:
 
     if kind == "glm5":
         return cs.make("glm5", folder)
+    if kind == "glm5-partial":
+        # A weight kept at 8 bits whose rows are not whole blocks (q_a_proj
+        # of 192 rows: two blocks' scales, which transformers would spread
+        # over blocks of 96, with no error), as A.X-K2's kv_a_proj_with_mqa
+        # is (576 rows; the second model's review of Train your AI session
+        # 30, finding 1).
+        saved = dict(cs.GLM5_TEXT)
+        cs.GLM5_TEXT["q_lora_rank"] = 192
+        try:
+            return cs.make("glm5", folder)
+        finally:
+            cs.GLM5_TEXT.clear()
+            cs.GLM5_TEXT.update(saved)
     from safetensors.torch import save_file
     from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
 
@@ -344,8 +358,11 @@ def reference(folder: Path) -> tuple[dict, dict]:
     from bitsandbytes.functional import dequantize_4bit
 
     import fourbit
+    import spread
 
     torch.set_num_threads(1)
+    # A checkpoint kept at 8 bits in blocks, opened as the trainer opens it.
+    spread.install_fp8_opening(folder)
     model = load(str(folder))
     whole: dict = {}
     said: dict = {"exactReadBack": True, "experts": 0}
@@ -456,7 +473,7 @@ def main() -> int:
     fourbit.install(fourbit.FORMAT_BLOCK)
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        for kind, runs in (("glm5", [PROCESSES, 4]), ("qwen35-fused", [PROCESSES]), ("qwen35-one", [PROCESSES])):
+        for kind, runs in (("glm5", [PROCESSES, 4]), ("glm5-partial", [PROCESSES]), ("qwen35-fused", [PROCESSES]), ("qwen35-one", [PROCESSES])):
             r = check(kind, Path(tmp), runs)
             print(json.dumps(r), flush=True)
             results.append(r)

@@ -804,8 +804,14 @@ def main(job_path: str) -> None:
     # GPU.
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
     spread_config = None
+    read_from = start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"]
+    if not shard and spread.block_of(read_from) is not None:
+        # A checkpoint kept at 8 bits in blocks, opened to 16 bits on one GPU
+        # as spread (each value with its own block's scale), and as the
+        # serving process opens it (the second model's review of Train your
+        # AI session 30, finding 1).
+        spread.install_fp8_opening(read_from)
     if shard:
-        read_from = start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"]
         spread.install(read_from, experts_four=bits == 4 and experts_four)
         spread_config = spread.config(processes, read_from)
         if spread_config.get("ep_size"):

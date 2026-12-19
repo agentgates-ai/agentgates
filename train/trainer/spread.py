@@ -346,12 +346,62 @@ def experts_to_four_bits(model, target_name: str) -> bool:
     return fourbit.set_four_bits(module, name, fourbit.FORMAT_BLOCK)
 
 
+_OPENING_INSTALLED = False
+
+
+def install_fp8_opening(model_path) -> None:
+    """The trainer's reading of a checkpoint kept at 8 bits in blocks, for
+    any process that opens it to 16 bits: each value opened with its own
+    block's scale, where transformers spreads a weight's scales evenly over
+    its rows and columns (a weight of 192 rows and two blocks' scales was
+    opened as blocks of 96, other weights with no error; one of 576 rows and
+    five refused to load). The trainer installs it spread (install) and on
+    one GPU (trainer/run.py), the serving process where it opens such a
+    checkpoint to serve a model trained with its experts alone at 4 bits
+    (server/serve.py), so the 16-bit values are the same everywhere (the
+    second model's review of Train your AI session 30, finding 1). Once a
+    process; the block size is the model's own."""
+    global _BLOCK, _OPENING_INSTALLED
+    _BLOCK = block_of(model_path)
+    if _OPENING_INSTALLED:
+        return
+    import torch
+    from transformers.integrations import finegrained_fp8
+
+    plain_open = finegrained_fp8.Fp8Dequantize._dequantize_one
+
+    def dequantize_one(self, quantized, scales, output_dtype=None):
+        # A GPU whose share of a weight is no rows at all.
+        if quantized.numel() == 0:
+            return torch.empty(quantized.shape, dtype=output_dtype or torch.bfloat16, device=quantized.device)
+        packed = quantized.dtype == torch.int8 or str(quantized.dtype).startswith("torch.float4")
+        if _BLOCK is not None and not packed and isinstance(scales, torch.Tensor) and scales.dim() >= 2 and quantized.dim() >= 2:
+            rows, cols = quantized.shape[-2:]
+            grid = tuple(scales.shape[-2:])
+            if grid != (rows, cols):
+                # Its blocks' scales: whole blocks as transformers opens them;
+                # a last block cut short (a weight whose rows or columns are
+                # not whole blocks) opened with each value's own block, which
+                # transformers would spread evenly over the rows instead.
+                if grid != (math.ceil(rows / _BLOCK[0]), math.ceil(cols / _BLOCK[1])):
+                    # SystemExit: transformers records an error in a conversion
+                    # and goes on reading every file before it says so.
+                    raise SystemExit(f"a weight of {rows} by {cols} came with {grid[0]} by {grid[1]} scales, not one a block of "
+                                     f"{_BLOCK[0]} by {_BLOCK[1]}: opened with them its values would be wrong")
+                if rows % _BLOCK[0] or cols % _BLOCK[1]:
+                    scales = _expand(scales, rows, cols)
+        return plain_open(self, quantized, scales, output_dtype)
+
+    finegrained_fp8.Fp8Dequantize._dequantize_one = dequantize_one
+    _OPENING_INSTALLED = True
+
+
 def install(model_path, experts_four: bool = False) -> None:
     """The two corrections, for loading the model at `model_path` spread
     across GPUs (once a process; the block size is the model's own), and,
     with `experts_four`, the mixture's experts at 4 bits."""
-    global _BLOCK, _INSTALLED, _EXPERTS_FOUR
-    _BLOCK = block_of(model_path)
+    global _INSTALLED, _EXPERTS_FOUR
+    install_fp8_opening(model_path)
     _EXPERTS_FOUR = bool(experts_four)
     if _EXPERTS_FOUR:
         # transformers' reserve of each GPU's memory before loading counts
@@ -368,12 +418,10 @@ def install(model_path, experts_four: bool = False) -> None:
     from transformers.distributed import fsdp, mixin, sharding_utils
     from transformers.distributed.parallel_utils import _get_parameter_plan
     from transformers.distributed.utils import is_dtensor
-    from transformers.integrations import finegrained_fp8
 
     op_class = sharding_utils.DtensorShardOperation
     plain_init, plain_shard = op_class.__init__, op_class.shard_tensor
     plain_set = loading.set_param_for_module
-    plain_open = finegrained_fp8.Fp8Dequantize._dequantize_one
     plain_plans = mixin.DistributedMixin._resolve_parallel_plans
     plain_fsdp = mixin.apply_fully_sharded_data_parallelism
 
@@ -450,28 +498,6 @@ def install(model_path, experts_four: bool = False) -> None:
         finally:
             fsdp.fully_shard = real
 
-    def dequantize_one(self, quantized, scales, output_dtype=None):
-        # A GPU whose share of a weight is no rows at all.
-        if quantized.numel() == 0:
-            return torch.empty(quantized.shape, dtype=output_dtype or torch.bfloat16, device=quantized.device)
-        packed = quantized.dtype == torch.int8 or str(quantized.dtype).startswith("torch.float4")
-        if _BLOCK is not None and not packed and isinstance(scales, torch.Tensor) and scales.dim() >= 2 and quantized.dim() >= 2:
-            rows, cols = quantized.shape[-2:]
-            grid = tuple(scales.shape[-2:])
-            if grid != (rows, cols):
-                # Its blocks' scales: whole blocks as transformers opens them;
-                # a last block cut short (a weight whose rows or columns are
-                # not whole blocks) opened with each value's own block, which
-                # transformers would spread evenly over the rows instead.
-                if grid != (math.ceil(rows / _BLOCK[0]), math.ceil(cols / _BLOCK[1])):
-                    # SystemExit: transformers records an error in a conversion
-                    # and goes on reading every file before it says so.
-                    raise SystemExit(f"a weight of {rows} by {cols} came with {grid[0]} by {grid[1]} scales, not one a block of "
-                                     f"{_BLOCK[0]} by {_BLOCK[1]}: opened with them its values would be wrong")
-                if rows % _BLOCK[0] or cols % _BLOCK[1]:
-                    scales = _expand(scales, rows, cols)
-        return plain_open(self, quantized, scales, output_dtype)
-
     def resolve_parallel_plans(self, distributed_config):
         tp_plan, ep_plan, fsdp_plan = plain_plans(self, distributed_config)
         # Only the parts the model's own plan names (its layers, embeddings,
@@ -484,7 +510,6 @@ def install(model_path, experts_four: bool = False) -> None:
     op_class.__init__ = init
     op_class.shard_tensor = shard_tensor
     loading.set_param_for_module = set_param_for_module
-    finegrained_fp8.Fp8Dequantize._dequantize_one = dequantize_one
     mixin.DistributedMixin._resolve_parallel_plans = resolve_parallel_plans
     mixin.apply_fully_sharded_data_parallelism = apply_fsdp
     _INSTALLED = True
