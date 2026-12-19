@@ -289,6 +289,15 @@ def peft_leaves_alone(tf: Path, peft: Path, types: set[str]) -> set[str]:
     return {t for t in types if family.get(t) not in adapted}
 
 
+# Model types whose experts would read at 4 bits but which are not trained
+# so, and why (Train your AI session 28): Qwen4's n-gram table is an
+# embedding, which 4 bits leave at full width and the trainer holds at 32
+# bits, so the 4-bit estimate (0.6 bytes a parameter) would plan a machine
+# that cannot hold it.
+QWEN4_TABLE_4BIT = ("its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): "
+                    "the 4-bit estimate would plan a machine that cannot hold it")
+NOT_FOUR_BIT = {t: QWEN4_TABLE_4BIT for t in ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_vision", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")}
+
 # What trainer/fourbit.py and server/fourbit_engine.py read at 4 bits: an
 # experts class transformers dispatches (@use_experts_implementation) with
 # its own layout, the gate and up of each expert one after the other in one
@@ -344,7 +353,7 @@ def four_bit_experts(tf: Path, peft: Path) -> set[str]:
                         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                         if any(isinstance(t, ast.Name) and t.id == "model_type" for t in targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                             readable.add(node.value.value)
-    return peft_leaves_alone(tf, peft, readable)
+    return peft_leaves_alone(tf, peft, readable) - NOT_FOUR_BIT.keys()
 
 
 def main() -> None:
@@ -379,6 +388,7 @@ def main() -> None:
         "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},
         "expertsWhole": sorted(experts_whole(tf, pf)),
         "fourBitExperts": sorted(four_bit_experts(tf, pf)),
+        "notFourBit": {k: NOT_FOUR_BIT[k] for k in sorted(NOT_FOUR_BIT)},
         "serves": {k: serves[k] for k in sorted(serves)},
     }
     json.dump(out, sys.stdout, indent=1)

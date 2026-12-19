@@ -184,8 +184,12 @@ class HubTests(unittest.TestCase):
         for kind in ("qwen3_moe", "gpt_oss", "glm4_moe", "mixtral"):
             self.assertNotIn(kind, hub.architectures()["fourBitExperts"])
             self.assertIn("experts", hub.four_bit_problem({**entry(30), "moe": True, "model_type": kind}))
-        for kind in ("qwen3_5_moe", "qwen3_5_moe_text", "qwen4_moe", "glm5_next", "gemma4"):
+        for kind in ("qwen3_5_moe", "qwen3_5_moe_text", "glm5_next", "gemma4"):
             self.assertIn(kind, hub.architectures()["fourBitExperts"])
+        # Qwen4's n-gram table is an embedding, left at full width at 4 bits:
+        # the estimate would plan a machine that cannot hold it, so not so.
+        self.assertNotIn("qwen4_moe", hub.architectures()["fourBitExperts"])
+        self.assertIn("n-gram table", hub.four_bit_problem({**entry(57), "moe": True, "model_type": "qwen4_moe"}))
         self.assertIsNone(hub.plan_for(entry(27, quantized="fp8"), [24]))
         self.assertIsNone(hub.plan_for(entry(40), [24]))
         self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)

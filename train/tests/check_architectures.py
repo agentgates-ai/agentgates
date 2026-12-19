@@ -60,7 +60,8 @@ def trainer(a: dict) -> int:
     four_differ = {}
     for model_type in ("qwen3_5_moe", "qwen4_moe", "glm5_next", "gemma4", "mistral4", "qwen3_moe", "glm4_moe", "gpt_oss", "mixtral"):
         try:
-            live = four_bit_readable(model_type) and not spread.adapter_takes_experts_of_type(model_type)
+            live = (four_bit_readable(model_type) and not spread.adapter_takes_experts_of_type(model_type)
+                    and model_type not in a.get("notFourBit", {}))
         except Exception as err:  # noqa: BLE001 - said in the result
             four_differ[model_type] = f"unread: {type(err).__name__}: {str(err)[:100]}"
             continue

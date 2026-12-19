@@ -311,7 +311,8 @@ def four_bit_problem(entry: dict) -> str | None:
     """Why an adapter on this model cannot train on its weights read at 4
     bits, or None."""
     if entry.get("moe") and not experts_at_4_bits(entry):
-        return "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
+        why = architectures().get("notFourBit", {}).get(entry.get("model_type") or "")
+        return why or "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
     if entry.get("quantized"):
         return f"its weights are kept as {entry['quantized']}, which is read at full width, not at 4 bits"
     return None
