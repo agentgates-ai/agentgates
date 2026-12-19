@@ -92,6 +92,11 @@ def four_bit_readable(model_type: str) -> bool:
 
     config = AutoConfig.for_model(model_type)
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    # A family whose default config is its dense model (Gemma 4) leaves its
+    # mixture's sizes empty: small ones, to build its experts class.
+    for name in list(vars(text)):
+        if getattr(text, name) is None and (name in fourbit.EXPERT_KEYS or name in ("num_experts_per_tok", "top_k_experts") or name.endswith("intermediate_size")):
+            setattr(text, name, 2 if name in ("num_experts_per_tok", "top_k_experts") else 64 if name.endswith("intermediate_size") else 4)
     folder = model_type_to_module_name(model_type)
     files = sorted((Path(transformers.__file__).parent / "models" / folder).glob("modeling_*.py"))
     modules = [importlib.import_module(f"transformers.models.{folder}.{f.stem}") for f in files]
