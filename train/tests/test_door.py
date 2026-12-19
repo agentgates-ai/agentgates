@@ -1279,9 +1279,17 @@ class DoorTests(DoorCase):
         self.assertEqual((status, body["code"]), (400, "gated_model"))
         status, body = self.call("POST", f"/models/{ref}/fetch")
         self.assertEqual((status, body["model"], body["state"]), (202, ref, "ready"))
+        # A mixture's entry kept by an image before train 0.19.0 has no
+        # expert width: read from the model's own config.json beside it (the
+        # second model's review of Train your AI session 28, second pass).
+        kept = json.loads((folder / ".entry.json").read_text())
+        before = (folder / "config.json").read_text()
+        (folder / ".entry.json").write_text(json.dumps({**{k: v for k, v in kept.items() if k != "expert_width"}, "moe": True}))
+        (folder / "config.json").write_text(json.dumps({**json.loads(before), "moe_intermediate_size": 96}))
+        self.assertEqual(self.door.models.entry(ref)["expert_width"], 96)
+        (folder / "config.json").write_text(before)
         # An entry kept beside the files is trusted for its own repository and
         # revision alone, and only with names inside its folder.
-        kept = json.loads((folder / ".entry.json").read_text())
         kept["files"].append({"name": "../../door/evil.json", "size": 2, "blob": "0" * 40})
         (folder / ".entry.json").write_text(json.dumps(kept))
         self.assertIsNone(self.door.models.entry(ref))

@@ -52,7 +52,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from door import toolcalls as T  # noqa: E402
-from trainer import fourbit  # noqa: E402
+# The module the image's own 4-bit loader uses (server/fourbit_engine.py):
+# imported here too, so `engine.py --check` fails at once in a Python that
+# cannot import it.
+from trainer import fourbit  # noqa: E402,F401
 
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # The context the engine reads when the owner names none: a trading swarm's
@@ -268,10 +271,10 @@ class Served:
         config = AutoConfig.from_pretrained(weights, trust_remote_code=False)
         text = getattr(config, "text_config", None) or config
         self.multimodal = getattr(config, "vision_config", None) is not None
-        # A mixture whose experts the image reads at 4 bits, from the
-        # folder's own config.json (a config class's defaults can name
-        # experts a dense model has none of: Nemotron-H).
-        self.mixture = fourbit.mixture_at_4_bits(fourbit.read_config(weights))
+        # A mixture whose experts the image reads at 4 bits: the door's
+        # decision ("experts_four", door/serving.py), from the base model's
+        # entry, as it plans training.
+        self.mixture = bool(spec.get("experts_four"))
         self.model_context = int(getattr(text, "max_position_embeddings", 0) or DEFAULT_CONTEXT)
         asked = spec.get("context")
         self.context = min(int(asked), self.model_context) if asked else min(DEFAULT_CONTEXT, self.model_context)

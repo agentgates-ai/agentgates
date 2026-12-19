@@ -306,6 +306,11 @@ class Models:
             return None
         if not all(isinstance(f, dict) and hub.safe_name(str(f.get("name") or "")) for f in kept.get("files") or [None]):
             return None
+        if kept.get("moe") and "expert_width" not in kept:
+            # Kept by an image before train 0.19.0, which read no expert
+            # width: read from the model's own config.json beside it.
+            config = read_json(self.dir_of(model_id) / "config.json", None)
+            kept = {**kept, "expert_width": hub.expert_width_of(config) if isinstance(config, dict) else None}
         return kept
 
     def resolve(self, model_id: str) -> dict:

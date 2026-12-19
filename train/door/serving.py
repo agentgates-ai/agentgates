@@ -673,6 +673,17 @@ class Serving:
                 asked["quantize"] = "4bit"
                 self._set(bits=4, phase="the weights at full width do not fit this machine's GPUs: reading them at 4 bits")
             identity = identity_of(state["model"], target, state["thinking"], files, asked.get("quantize"))
+            # The door's own decision, which both serving processes follow: a
+            # mixture's experts are read at 4 bits where the door plans a
+            # mixture at 4 bits (its model type listed, its experts' size
+            # known and within what bitsandbytes counts), from the base's
+            # entry; elsewhere they stay at 16 bits, as before (a model's own
+            # config can name experts it has none of: a dense Nemotron-H
+            # trained in full; the second model's review of Train your AI
+            # session 28, second pass).
+            base_entry = self.models.entry(target["base"]) if target.get("base") else None
+            experts_four = bool(asked.get("quantize") == "4bit" and base_entry is not None and hub.experts_at_4_bits(base_entry)
+                                and hub.four_bit_problem(base_entry) is None)
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,
@@ -682,6 +693,7 @@ class Serving:
                     # many chats it answers at once, what the owner asked of it,
                     # where it keeps what it builds, and the weights' size.
                     "gpu_list": self.gpus, "slots": ENGINE_SLOTS, "eager": asked.get("eager", False), "context": asked.get("context"), "quantize": asked.get("quantize"),
+                    "experts_four": experts_four,
                     "cache": str(self.engine_cache), "bytes": (self.models.entry(target["base"]) or {}).get("bytes") if target["base"] else None}
             write_json(self.spec_path, spec)
             with self.lock:

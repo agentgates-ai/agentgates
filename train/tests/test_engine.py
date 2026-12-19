@@ -402,26 +402,23 @@ class ServedTests(unittest.TestCase):
             header = json.dumps({k: {"dtype": "F32", "shape": [1, 1], "data_offsets": [0, 4]} for k in keys}).encode()
             (folder / "adapter_model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"\0" * 4)
             return str(folder)
-        weights = Path(tempfile.mkdtemp())
-        (weights / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 8}}))
-        dense = Path(tempfile.mkdtemp())
-        (dense / "config.json").write_text(json.dumps({"model_type": "nemotron_h"}))
         keys = ["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
                 "base_model.model.model.layers.1.linear_attn.in_proj_qkv.lora_A.weight", "base_model.model.model.layers.1.mlp.shared_expert.gate_proj.lora_B.weight"]
-        on = {"path": "", "base": {"id": "toy-1b", "path": str(weights)}}
-        s = self.served("mixture", method="lora", quantize="4bit", **{**on, "path": adapter(keys)})
+        # Whether the experts are 4 bits is the door's decision, in the spec
+        # (the review's second pass: a model's own config can name experts
+        # it has none of, a dense Nemotron-H trained in full).
+        s = self.served("mixture", method="lora", quantize="4bit", experts_four=True, path=adapter(keys))
         self.assertEqual((s.engine.args.quantization, s.engine.args.lora_target_modules), ("bitsandbytes", ["gate_proj", "in_proj_qkv", "q_proj"]))
-        # At full width, or on a dense model, nothing is named, as before:
-        # a dense model whose config class names experts by default
-        # (Nemotron-H) is read from its own config.json (finding 3).
-        self.assertIsNone(self.served("mixture", method="lora", **{**on, "path": adapter(keys)}).engine.args.lora_target_modules)
-        self.assertIsNone(self.served("mixture", method="lora", quantize="4bit", path=adapter(keys), base={"id": "toy-1b", "path": str(dense)}).engine.args.lora_target_modules)
+        # Where the door did not decide so (full width, a dense model, or a
+        # mixture it does not read at 4 bits), nothing is named, as before.
+        self.assertIsNone(self.served("mixture", method="lora", path=adapter(keys)).engine.args.lora_target_modules)
+        self.assertIsNone(self.served("mixture", method="lora", quantize="4bit", path=adapter(keys)).engine.args.lora_target_modules)
         # An adapter that trains the experts themselves, or holds no layer's
         # weights: not the engine's on 4-bit experts.
         for folder in (adapter(keys, target_parameters=["experts.gate_up_proj"]), adapter(keys[:1] + ["base_model.model.model.layers.1.mlp.experts.lora_A.weight"]),
                        adapter([])):
             with self.assertRaises(E.NotServed) as caught:
-                self.served("mixture", method="lora", quantize="4bit", **{**on, "path": folder})
+                self.served("mixture", method="lora", quantize="4bit", experts_four=True, path=folder)
             self.assertIn("leaves the experts alone", str(caught.exception))
 
     def test_a_rank_beyond_the_engines_room_is_said(self):
@@ -636,6 +633,18 @@ class QuantizeTests(EngineDoorCase):
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
         self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, s)
+        self.assertIs(json.loads(self.door.serving.spec_path.read_text())["experts_four"], True, "the door's decision, in the spec")
+        self.call("DELETE", "/serve")
+        # One whose experts tensor is beyond what bitsandbytes counts: the
+        # door does not read its experts at 4 bits, and says so to both
+        # processes (transformers serves it with its experts at 16 bits, as
+        # before).
+        catalog["models"][0].update(experts=256, expert_width=2048, hidden=4096)
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertIs(json.loads(self.door.serving.spec_path.read_text())["experts_four"], False)
+        self.assertTrue(s["engine"].startswith("transformers"), s)
         self.call("DELETE", "/serve")
         for k in ("model_type", "experts", "expert_width", "hidden"):
             catalog["models"][0].pop(k)

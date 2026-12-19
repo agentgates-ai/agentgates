@@ -163,7 +163,10 @@ def entry_for(spec: dict) -> dict:
         # room a mixture's experts need at 4 bits, and whether one layer's
         # tensor stays within what bitsandbytes counts.
         "expert_width": next((v for k in ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
-                              if isinstance(v := (config.get("text_config") or config).get(k), int) and v > 0), None),
+                              if isinstance(v := (config.get("text_config") or config).get(k), int) and v > 0), None)
+        if ("moe" in str(config.get("model_type", "")) or "moe" in str((config.get("text_config") or {}).get("model_type", ""))
+            or any(isinstance((config.get("text_config") or config).get(k), int) and (config.get("text_config") or config).get(k) > 1
+                   for k in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts"))) else None,
         "files": sorted(files, key=lambda f: f["name"]),
     }
 

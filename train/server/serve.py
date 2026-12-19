@@ -150,11 +150,10 @@ class Served:
             # A mixture whose experts the image reads at 4 bits
             # (trainer/fourbit.py): its experts made 4 bits as they load, as
             # the trainer made them, where transformers' 4 bits keep them at
-            # 16 (as for any other mixture, served so when asked).
-            # Read from the folder's own config.json: a config class's
-            # defaults can name experts a dense model has none of (Nemotron-H,
-            # the second model's review of Train your AI session 28).
-            if fourbit.mixture_at_4_bits(fourbit.read_config(weights)):
+            # 16 (as for any other mixture, served so when asked). The door
+            # decides it (door/serving.py, "experts_four"), from the base
+            # model's entry, as it plans training.
+            if spec.get("experts_four"):
                 fourbit.install()
                 four["experts_implementation"] = fourbit.EXPERTS
                 experts_four = True
