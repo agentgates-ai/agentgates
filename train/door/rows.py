@@ -262,9 +262,10 @@ def _opens_thinking(render) -> bool:
         return False
 
 
-def _without_empty_thinking(m: dict, render=None, hide: bool = True) -> dict:
+def _without_empty_thinking(m: dict, render=None, hide: bool | str = True) -> dict:
     """An answer whose words open with an empty thinking, without it: the
-    same answer as one that has none."""
+    same answer as one that has none. `hide`: the word a close in its words
+    is put as (_hidden_word; True for _CLOSE_HIDDEN), or False for none."""
     content = m.get("content")
     if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content or _thinking_of(m) is not None:
         return m
