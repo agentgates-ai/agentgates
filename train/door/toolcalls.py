@@ -998,6 +998,9 @@ _AS_BEFORE = contextvars.ContextVar("agentgates_calls_cut_as_before", default=Fa
 # Where the thinking's rule took a close that stood inside a call whose arguments hold it for the
 # thinking's end (what follows it reads as a call by itself): read_answer reads the rest as before.
 _CLOSE_HELD = contextvars.ContextVar("agentgates_close_held", default=None)
+# Gemma 4's quote-mark reading is off for a stretch read after one that was not
+# read whole (_block_cuts): it may stand inside the text of a call not read.
+_GEMMA_QUOTES_OFF = contextvars.ContextVar("agentgates_gemma_quotes_off", default=False)
 
 
 class _Pairs:
@@ -1405,7 +1408,7 @@ def _block_cuts(text: str, opener, closer: str, parse, whole=None):
     model made was cut at the shown one's close, the shown one then read
     as a call."""
     pairs = _Pairs(text, opener, closer)
-    pos, tries = 0, _OWN_CLOSE_TRIES
+    pos, tries, top = 0, _OWN_CLOSE_TRIES, True
     while True:
         at = pairs.first_open(pos)
         if at is None:
@@ -1415,13 +1418,31 @@ def _block_cuts(text: str, opener, closer: str, parse, whole=None):
         if first < 0:
             yield i, -1, None
             return
+        read = parse if top else (lambda body: _quotes_off(parse, body))
         own, got = pairs.own.get(i, -1), None
         if own > first and tries > 0:
-            got = parse(text[start:own]) if whole is None or whole(text[start:own]) else None
+            got = read(text[start:own]) if whole is None or whole(text[start:own]) else None
             tries -= not got
         j = own if got else first
         pos = j + len(closer)
-        yield i, pos, (got or parse(text[start:j])) or None
+        calls = (got or read(text[start:j])) or None
+        if calls is None or (own > first and j == first):
+            # A stretch that read as no call, or was cut at its first close
+            # where its own close stands further on: what follows may stand
+            # inside the text of a call not read (a call that value shows),
+            # and is read without Gemma 4's quote-mark reading, as every
+            # image before read it.
+            top = False
+        yield i, pos, calls
+
+
+def _quotes_off(parse, body: str):
+    """parse(body) without Gemma 4's quote-mark reading (_block_cuts)."""
+    token = _GEMMA_QUOTES_OFF.set(True)
+    try:
+        return parse(body)
+    finally:
+        _GEMMA_QUOTES_OFF.reset(token)
 
 
 def _blocks(text: str, opener, closer: str, parse, ended: bool, whole=None) -> tuple[str, list[dict], bool]:
@@ -1824,17 +1845,30 @@ def _gemma_calls(body: str, tools: list, level: int = 0, memo: dict | None = Non
         pass
     # Not a call with each text ended at its first quote mark, as every
     # image read one: a text may hold quote marks of its own.
-    if b.count(GEMMA_QUOTE) < 4 or _AS_BEFORE.get():
+    if b.count(GEMMA_QUOTE) < 4 or _AS_BEFORE.get() or _GEMMA_QUOTES_OFF.get():
         return None
     memo = {} if memo is None else memo
     try:
         for args, end in _gemma_values(b, k, [_GEMMA_ENDS]):
-            if isinstance(args, dict) and not b[end:].strip() and _gemma_whole(args, 0, level, memo):
+            if isinstance(args, dict) and not b[end:].strip() and _gemma_names(args) and _gemma_whole(args, 0, level, memo):
                 call = _call(name, args)
                 return [call] if call else None
     except RecursionError:
         pass
     return None
+
+
+def _gemma_names(value, depth: int = 0) -> bool:
+    """Every key of a value read with quote marks of a text's own is a name
+    (letters, digits, _ . -): a call written wrong was read so with words
+    for a key (a line before the first key, two commas)."""
+    if depth > 100:
+        return False
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and TOOL_NAME.fullmatch(k) and _gemma_names(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_gemma_names(v, depth + 1) for v in value)
+    return True
 
 
 def _gemma_whole(value, depth: int = 0, level: int = 0, memo: dict | None = None) -> bool:
@@ -1855,17 +1889,20 @@ def _gemma_whole(value, depth: int = 0, level: int = 0, memo: dict | None = None
 
 _GEMMA_MARK = re.compile("|".join(re.escape(m) for m in (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE)))
 _GEMMA_SHOWN_DEPTH = 4
-_GEMMA_ITEM_AFTER = re.compile(r"\s*[,}\]]")
-_GEMMA_KEY_BEFORE = re.compile(r"[^\s,:{}\[\]]+\s*:\s*$")
 
 
 def _gemma_shows(text: str, level: int, memo: dict) -> bool:
-    """A text read with quote marks of its own holds a call's marks only as whole calls it shows: each
-    opening of a call closed by its own close and what stands between them read as a call (calls shown four deep at
-    most; where no quote mark stands between an opening and its close, those are marks words name); outside them,
-    quote marks by twos. Words that name an opening, and a close further on, are no text of one
-    call (two calls whose values name an opening and a close were read as one, the second inside the first's text)."""
-    depth, start, outside = 0, -1, []
+    """A text read with quote marks of its own holds them, and a call's
+    marks, only inside whole calls it shows (the shape a GPU measured: a
+    file that shows a call): each opening of a call closed by its own close,
+    what stands between them read as a call where a quote mark stands there
+    (four deep at most; an opening and a close words name, with no quote
+    mark between them, are words), and no quote mark outside them. A quote
+    mark in a text's own words is never one: a call written wrong (a comma,
+    a colon or a key's value missing, junk between arguments, a list's
+    comma missing) was read with one text running over the arguments after
+    it, and no rule on what stands between two quote marks tells it apart."""
+    depth, start = 0, -1
     for m in _GEMMA_MARK.finditer(text):
         mark = m.group(0)
         if mark == GEMMA_CALL_OPEN:
@@ -1884,18 +1921,8 @@ def _gemma_shows(text: str, level: int, memo: dict) -> bool:
                     if not memo[inner]:
                         return False
         elif depth == 0:
-            outside.append(m)
-    if depth != 0 or len(outside) % 2:
-        return False
-    # Two quote marks outside the calls a text shows hold words, not the call's own syntax between two of its
-    # values: a comma after the first (the next argument), or a key and its colon before the second (a value's
-    # opening). A call written wrong (junk, a comma or a colon missing, a key with no value) was read with one
-    # text running over the arguments after it.
-    for k in range(0, len(outside), 2):
-        mid = text[outside[k].end():outside[k + 1].start()]
-        if _GEMMA_ITEM_AFTER.match(mid) or _GEMMA_KEY_BEFORE.search(mid):
             return False
-    return True
+    return depth == 0
 
 
 def read_gemma4(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
