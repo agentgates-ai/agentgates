@@ -1758,11 +1758,12 @@ def _gemma_items(s: str, i: int, whole: bool, held, left: list):
         items.reverse()
         if not whole:
             yield [v for _, v in items], i + 1
-        elif _gemma_twice_plain(items):
+        elif _gemma_twice_whole(items):
             # (A key written twice: the later one, as every image read it,
-            # where the earlier value holds none of Gemma 4's marks: a text
-            # cut at a quote mark of a call it shows takes that call's keys
-            # for its own, and holds a mark.)
+            # where every value written for it holds Gemma 4's marks only as
+            # whole calls it shows: a text cut at a quote mark of a call it
+            # shows takes that call's keys for its own, and holds that call's
+            # opening without its close.)
             yield dict(items), i + 1
         return
     if not whole:
@@ -1782,16 +1783,16 @@ def _gemma_items(s: str, i: int, whole: bool, held, left: list):
                 yield from _gemma_next(s, e, whole, (held, key, value), left)
 
 
-def _gemma_twice_plain(items) -> bool:
-    """Each key written more than once is written first with a value that holds none of Gemma 4's marks."""
-    seen = {}
-    for k, v in items:
-        if k in seen:
-            earlier = seen[k] if isinstance(seen[k], str) else json.dumps(seen[k], ensure_ascii=False)
-            if GEMMA_QUOTE in earlier or GEMMA_CALL_OPEN in earlier or GEMMA_CALL_CLOSE in earlier:
-                return False
-        seen[k] = v
-    return True
+def _gemma_twice_whole(items) -> bool:
+    """Every value written for a key written more than once holds Gemma 4's
+    marks only as whole calls it shows (_gemma_whole), the earlier ones as
+    the kept one: an earlier value that shows a call, or holds quote marks
+    in words, is a value (refused, the reading went on to one where a text
+    swallowed the next key), and one cut inside a call it shows is not."""
+    counts: dict = {}
+    for k, _ in items:
+        counts[k] = counts.get(k, 0) + 1
+    return all(_gemma_whole(v) for k, v in items if counts[k] > 1)
 
 
 def _gemma_next(s: str, i: int, whole: bool, held, left: list):
