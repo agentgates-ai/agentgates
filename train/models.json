@@ -158,6 +158,7 @@
    "about": "A mixture of experts with 3 billion active parameters: strong for its speed.",
    "moe": true,
    "experts": 128,
+   "expert_width": 768,
    "files": [
     {
      "name": "LICENSE",
@@ -692,6 +693,7 @@
    "about": "A mixture of experts with 3 billion active parameters, from 2026.",
    "moe": true,
    "experts": 256,
+   "expert_width": 512,
    "files": [
     {
      "name": "LICENSE",

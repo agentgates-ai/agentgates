@@ -33,6 +33,18 @@ DOUBLE_QUANT = True
 EXPERTS = "agentgates_nf4"
 # A layer's experts held as one tensor, by transformers' names.
 EXPERT_PARAMS = ("gate_up_proj", "up_proj", "down_proj")
+# bitsandbytes' GPU calls count a tensor's values in a 32-bit integer
+# (backends/cuda/ops.py of 0.50.2); the door plans 4 bits for no mixture
+# whose experts tensor holds more (door/hub.py FOUR_BIT_MAX_VALUES).
+MAX_VALUES = 2**31 - 1
+# Linear layers that choose or weigh experts, kept at 16 bits beside the
+# 4-bit experts: vLLM builds them at 16 bits under bitsandbytes, so the
+# trainer, transformers' serving and the engine compute with the same values
+# (the second model's review of Train your AI session 28, finding 6:
+# Qwen3.5's shared_expert_gate, Gemma 4's router.proj, a router written as
+# one linear layer). Matched as transformers matches modules it does not
+# convert (a module name's end, or a pattern from its start).
+KEEP_16 = ("shared_expert_gate", "router.proj", "mlp.gate", "router")
 
 
 # The keys a model's config names its routed experts by (door/hub.py's).
@@ -54,16 +66,29 @@ def is_mixture_config(text_config) -> bool:
 
 
 def mixture_at_4_bits(config: dict) -> bool:
-    """Whether a model (its config.json as a dict) is a mixture whose
-    experts the image reads at 4 bits: its model type, or its text part's,
-    in architectures.json's `fourBitExperts`."""
+    """Whether a model (its own config.json as a dict, as its folder holds
+    it: a config class's defaults can name experts a dense model has none
+    of) is a mixture whose experts the image reads at 4 bits: its model type
+    in architectures.json's `fourBitExperts`, the door's own rule
+    (door/hub.py experts_at_4_bits)."""
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     if not is_mixture_config(text):
         return False
     from door import hub
 
-    listed = set(hub.architectures().get("fourBitExperts", ()))
-    return bool({str(config.get("model_type")), str(text.get("model_type"))} & listed)
+    return str(config.get("model_type")) in set(hub.architectures().get("fourBitExperts", ()))
+
+
+def read_config(folder) -> dict:
+    """A model folder's own config.json ({} where it holds none)."""
+    import json
+    from pathlib import Path
+
+    try:
+        config = json.loads((Path(folder) / "config.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
 
 
 def is_expert_param(module, name: str) -> bool:
@@ -87,8 +112,15 @@ def quantize(tensor):
     import bitsandbytes as bnb
     import torch
 
+    too_large(tensor.numel())
     return bnb.functional.quantize_4bit(tensor.contiguous(), blocksize=BLOCKSIZE, compress_statistics=DOUBLE_QUANT,
                                         quant_type=QUANT_TYPE, quant_storage=torch.uint8)
+
+
+def too_large(values: int) -> None:
+    """Refuses, in words, a tensor bitsandbytes cannot count."""
+    if values > MAX_VALUES:
+        raise ValueError(f"an experts tensor of {values:,} values: bitsandbytes counts at most {MAX_VALUES:,} in one call")
 
 
 def fused_experts(one_by_one: dict, experts: int) -> dict:
@@ -124,6 +156,7 @@ def dequantized(p, dtype):
         return p
     from bitsandbytes.functional import dequantize_4bit
 
+    too_large(int(p.data.numel()) * 2)
     return dequantize_4bit(p.data, p.quant_state).to(dtype)
 
 
@@ -192,6 +225,7 @@ def install() -> None:
             raise ValueError("a mixture's experts are read at 4 bits as NF4 with its scales quantized again, as the trainer's")
         for param_name, value in experts.items():
             value = value[0] if isinstance(value, list) else value
+            too_large(value.numel())
             module, _ = get_module_from_name(model, param_name)
             # Params4bit makes it 4 bits as it moves to its device: the same
             # call as `quantize` (blocks of 64, NF4, scales quantized again).
@@ -200,7 +234,18 @@ def install() -> None:
             module._is_hf_initialized = True
         return result
 
+    # The layers that choose or weigh experts stay at 16 bits, beside the
+    # modules transformers keeps so by itself (its own list, extended).
+    keep = q4.Bnb4BitHfQuantizer.get_modules_to_not_convert
+
+    def get_modules_to_not_convert(model, skip_modules=None, keep_in_fp32_modules=None, add_default_skips=False):
+        found = list(keep(model, skip_modules, keep_in_fp32_modules, add_default_skips))
+        if any(hasattr(m, "has_gate") and hasattr(m, "is_transposed") for m in model.modules()):
+            found = sorted(set(found) | set(KEEP_16))
+        return found
+
     q4.Bnb4BitHfQuantizer.param_needs_quantization = param_needs_quantization
+    q4.Bnb4BitHfQuantizer.get_modules_to_not_convert = staticmethod(get_modules_to_not_convert)
     tbnb.Bnb4bitQuantize.convert = convert_with_experts
     ALL_EXPERTS_FUNCTIONS.register(EXPERTS, experts_forward)
     _INSTALLED = True

@@ -73,15 +73,20 @@ def loader_class():
             # Each experts tensor made 4 bits, by its name in the files: the
             # experts layer it goes to, which tensor it is, and its state.
             self.expert_states: dict = {}
-            # The model's experts layers, by name, and how many experts each.
+            # The model's experts layers, by name, how many experts each, and
+            # whether each expert has a gate beside its up.
             self.expert_layers: list[str] = []
             self.experts = 0
+            self.gated = True
             # Experts given one at a time, by layer, until the layer is whole.
             self.one_by_one: dict = {}
 
         def _initialize_loader_state(self, model, model_config) -> None:
             super()._initialize_loader_state(model, model_config)
-            self.expert_layers = [name for name, module in model.named_modules() if isinstance(module, RoutedExperts)]
+            layers = [(name, module) for name, module in model.named_modules() if isinstance(module, RoutedExperts)]
+            self.expert_layers = [name for name, _ in layers]
+            # Gated experts (a gate and an up each) unless vLLM says not.
+            self.gated = all(getattr(getattr(module, "moe_config", None), "is_act_and_mul", True) for _, module in layers)
             text = getattr(model_config, "hf_text_config", None) or model_config.hf_config
             self.experts = next((int(getattr(text, k)) for k in fourbit.EXPERT_KEYS if isinstance(getattr(text, k, None), int) and getattr(text, k) > 1), 0)
             # One expert's weights are this loader's to make 4 bits, never
@@ -127,9 +132,7 @@ def loader_class():
                     # expert is in, then 4 bits as the trainer makes them.
                     layer = self.one_by_one.setdefault(one.group("layer"), {})
                     layer[(one.group("proj"), int(one.group("expert")))] = weight.to(torch.bfloat16)
-                    count = sum(1 for p, _ in layer if p in ("up_proj", "down_proj"))
-                    projections = 3 if any(p == "gate_proj" for p, _ in layer) else 2
-                    if count == 2 * self.experts and len(layer) == projections * self.experts:
+                    if len(layer) == (3 if self.gated else 2) * self.experts:
                         whole = fourbit.fused_experts(self.one_by_one.pop(one.group("layer")), self.experts)
                         for proj, tensor in whole.items():
                             name = f"{one.group('layer')}.{proj}"

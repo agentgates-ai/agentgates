@@ -178,9 +178,19 @@ class HubTests(unittest.TestCase):
         # tensor a projection, the adapter leaves them alone). Qwen3.6
         # 35B-A3B on one 48 GB card; not Qwen3 30B-A3B, whose adapter trains
         # its experts, nor gpt-oss, whose experts lie transposed.
-        qwen36 = {**entry(35), "moe": True, "model_type": "qwen3_5_moe"}
+        # Its plan counts one layer's experts read back to 16 bits twice over
+        # (3 x 256 x 512 x 2048 values, 4 bytes each: 3.2 GB) beside the
+        # weights at 4 bits (the review of session 28, finding 5).
+        qwen36 = {**entry(35), "moe": True, "model_type": "qwen3_5_moe", "experts": 256, "expert_width": 512, "hidden": 2048}
         self.assertIsNone(hub.four_bit_problem(qwen36))
-        self.assertEqual({k: v for k, v in hub.plan_for(qwen36, [48]).items() if k != "tokens"}, {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 26.2})
+        self.assertEqual({k: v for k, v in hub.plan_for(qwen36, [48]).items() if k != "tokens"}, {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 29.5})
+        # One layer's experts tensor beyond what bitsandbytes counts (a 32-bit
+        # number of values): refused before money (finding 1). A mixture whose
+        # config does not say how large its experts are: refused too.
+        mimo = {**entry(310), "moe": True, "model_type": "mimo_v2_flash", "experts": 256, "expert_width": 2048, "hidden": 4096}
+        self.assertIn("4,294,967,296 values in one tensor", hub.four_bit_problem(mimo))
+        self.assertIsNone(hub.plan_for(mimo, [268]))
+        self.assertIn("how large its experts are", hub.four_bit_problem({**entry(35), "moe": True, "model_type": "qwen3_5_moe"}))
         for kind in ("qwen3_moe", "gpt_oss", "glm4_moe", "mixtral"):
             self.assertNotIn(kind, hub.architectures()["fourBitExperts"])
             self.assertIn("experts", hub.four_bit_problem({**entry(30), "moe": True, "model_type": kind}))

@@ -59,10 +59,19 @@ LAYERS_HELD = 2
 LAYERS_HELD_GATHERED = 12
 # An adapter on weights read at 4 bits (NF4 with its scales, the embeddings
 # and the output layer kept at 16 bits): about 0.6 bytes a parameter, with
-# the same room as at full width. Dense models alone: a mixture of experts
-# keeps its experts' weights at full width there. Train your AI session 21;
-# the first run of each size on its card is what proves it.
+# the same room as at full width. Dense models, and from train 0.19.0 the
+# mixtures of experts whose experts the image reads at 4 bits too
+# (fourBitExperts). Train your AI session 21; the first run of each size on
+# its card is what proves it.
 FOUR_BIT_BYTES = 0.6
+# bitsandbytes' GPU calls count a tensor's values in a 32-bit integer
+# (backends/cuda/ops.py of 0.50.2): a mixture's experts tensor, made 4 bits
+# whole, holds at most this many (the second model's review of Train your
+# AI session 28, finding 1).
+FOUR_BIT_MAX_VALUES = 2**31 - 1
+# Where a config names the width of one expert: its own key for it, else
+# the model's intermediate size (Mixtral's way).
+EXPERT_WIDTH_KEYS = ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
 BITS = (4, 16)
 # Beside its weights read at 4 bits, a GPU holds a row of at least this many
 # tokens, or the model is not said to fit it at 4 bits: proof 2b (session 21,
@@ -186,6 +195,17 @@ def experts_of(config: dict) -> int | None:
     return None
 
 
+def expert_width_of(config: dict) -> int | None:
+    """One expert's width (the rows of its gate, or of its up), for a
+    mixture of experts; None when its config names none."""
+    t = text_config(config)
+    for key in EXPERT_WIDTH_KEYS:
+        value = t.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
 def is_moe(config: dict) -> bool:
     t = text_config(config)
     if experts_of(config):
@@ -267,7 +287,8 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "layers": t.get("num_hidden_layers") if isinstance(t.get("num_hidden_layers"), int) else None,
         "vocab": t.get("vocab_size") if isinstance(t.get("vocab_size"), int) else None,
         "hidden": t.get("hidden_size") if isinstance(t.get("hidden_size"), int) else None,
-        "quantized": quant, "moe": is_moe(config), "experts": experts_of(config), "listed": False, **support,
+        "quantized": quant, "moe": is_moe(config), "experts": experts_of(config),
+        "expert_width": expert_width_of(config) if is_moe(config) else None, "listed": False, **support,
         "files": sorted(files, key=lambda f: f["name"]),
     }
 
@@ -307,12 +328,29 @@ def experts_at_4_bits(entry: dict) -> bool:
     return bool(entry.get("moe")) and entry.get("model_type") in architectures().get("fourBitExperts", ())
 
 
+def experts_layer_values(entry: dict) -> int | None:
+    """How many values one layer's experts hold (gate, up and down), or
+    None when the entry does not say its experts, their width and the
+    model's width."""
+    sizes = (entry.get("experts"), entry.get("expert_width"), entry.get("hidden"))
+    if all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in sizes):
+        return 3 * sizes[0] * sizes[1] * sizes[2]
+    return None
+
+
 def four_bit_problem(entry: dict) -> str | None:
     """Why an adapter on this model cannot train on its weights read at 4
     bits, or None."""
     if entry.get("moe") and not experts_at_4_bits(entry):
         why = architectures().get("notFourBit", {}).get(entry.get("model_type") or "")
         return why or "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
+    if entry.get("moe"):
+        values = experts_layer_values(entry)
+        if values is None:
+            return "its config does not say how large its experts are, so the room they need at 4 bits is not known"
+        if values * 2 // 3 > FOUR_BIT_MAX_VALUES:
+            return (f"one layer's experts hold {values * 2 // 3:,} values in one tensor, more than the 4-bit code takes at once "
+                    f"({FOUR_BIT_MAX_VALUES:,})")
     if entry.get("quantized"):
         return f"its weights are kept as {entry['quantized']}, which is read at full width, not at 4 bits"
     return None
@@ -333,14 +371,26 @@ def token_bytes(entry: dict) -> int:
     return 12 * vocab + 4 * hidden * layers
 
 
+def four_bit_need(entry: dict) -> float:
+    """The GPU memory an adapter at 4 bits needs beside its rows: the
+    weights at 4 bits with a quarter more, and for a mixture one layer's
+    experts read back to 16 bits twice over (the layer computing, and its
+    copy for the backward pass; the second model's review of Train your AI
+    session 28, finding 5)."""
+    need = four_bit_bytes(entry) * LORA_ROOM
+    if entry.get("moe"):
+        need += 2 * 2 * (experts_layer_values(entry) or 0)
+    return need
+
+
 def four_bit_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     """An adapter on the weights read at 4 bits, on one GPU (the first of a
     machine's), or None when it does not fit with room for a row of
-    FOUR_BIT_MIN_TOKENS, or the model is not dense. `tokens`: about the
-    longest row the GPU holds beside the weights."""
+    FOUR_BIT_MIN_TOKENS, or the model does not train at 4 bits. `tokens`:
+    about the longest row the GPU holds beside the weights."""
     if not gpus_gb or four_bit_problem(entry):
         return None
-    need = four_bit_bytes(entry) * LORA_ROOM
+    need = four_bit_need(entry)
     tokens = int((gpus_gb[0] * 1e9 - need) // token_bytes(entry))
     if tokens < FOUR_BIT_MIN_TOKENS:
         return None

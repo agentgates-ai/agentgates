@@ -64,7 +64,8 @@ END_STATES = ("done", "failed", "stopped")
 SETTINGS = {
     "method": ("choice", ("lora", "full")),
     # The base weights read at 4 bits for an adapter (16: never; absent: when
-    # nothing at full width fits the machine). Dense models alone.
+    # nothing at full width fits the machine). Dense models, and the
+    # mixtures of experts in architectures.json's fourBitExperts.
     "bits": ("choice", (4, 16)),
     "epochs": ("float", 0.01, 100.0),
     "max_steps": ("int", 1, 10_000_000),
@@ -344,6 +345,13 @@ class Jobs:
             self._room_for(base, entry, settings)
         if parallel and parallel.get("bits") == 4 and parallel.get("tokens"):
             self._rows_fit(base, goal, settings, int(parallel["tokens"]))
+        if parallel and parallel.get("bits") == 4 and entry is not None and entry.get("moe") and settings.get("gradient_checkpointing") is False:
+            # Each layer's experts are read back to 16 bits as it computes;
+            # without its activations worked out again on the way back, every
+            # layer would keep its copy (the second model's review of Train
+            # your AI session 28, finding 2).
+            raise JobError(f'{base} trains at 4 bits with its activations worked out again on the way back: leave out "gradient_checkpointing", or true',
+                           code="bad_setting")
         if start_from and start_from.get("method") == "lora" and settings.get("method") == "full" and goal != "code":
             raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
         return {
@@ -390,7 +398,7 @@ class Jobs:
             return plan
         need = hub.train_bytes(entry) * (hub.FULL_ROOM if method == "full" else hub.LORA_ROOM) / 1e9
         # At 4 bits: the weights, their room, and a row of FOUR_BIT_MIN_TOKENS.
-        need4 = (hub.four_bit_bytes(entry) * hub.LORA_ROOM + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
+        need4 = (hub.four_bit_need(entry) + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
         if bits == 4:
             raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens, more than this machine's GPU holds ({sizes[0]:.0f} GB): "

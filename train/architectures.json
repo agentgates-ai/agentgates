@@ -707,12 +707,12 @@
   "zaya"
  ],
  "notFourBit": {
-  "qwen4_exp": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it",
-  "qwen4_exp_text": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it",
-  "qwen4_exp_vision": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it",
-  "qwen4_moe": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it",
-  "qwen4_moe_text": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it",
-  "qwen4_moe_vision": "its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): the 4-bit estimate would plan a machine that cannot hold it"
+  "qwen4_exp": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
+  "qwen4_exp_text": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
+  "qwen4_exp_vision": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
+  "qwen4_moe": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
+  "qwen4_moe_text": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
+  "qwen4_moe_vision": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it"
  },
  "serves": {
   "AXK1ForCausalLM": {

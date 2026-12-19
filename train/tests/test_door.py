@@ -1437,6 +1437,20 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs/check", spec)
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
         self.assertNotIn("4 bits", body["error"])
+        # A mixture whose experts the image reads at 4 bits (session 28):
+        # planned so. Its activations are worked out again on the way back,
+        # each layer's experts being read back to 16 bits as it computes: a
+        # job that turns that off is refused before money (the review's
+        # finding 2).
+        catalog["models"][0].update(model_type="qwen3_5_moe", experts=8, expert_width=64, hidden=128)
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"]["bits"], 4)
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4, "gradient_checkpointing": False}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+        self.assertIn('"gradient_checkpointing"', body["error"])
+        for k in ("model_type", "experts", "expert_width", "hidden"):
+            catalog["models"][0].pop(k)
         # Asked where full width fits (its list's H200): 4 bits on one GPU,
         # and the trainer is told so.
         catalog["models"][0]["moe"] = False

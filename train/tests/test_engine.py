@@ -391,20 +391,37 @@ class ServedTests(unittest.TestCase):
         # Session 28: vLLM wraps a mixture's experts for adapters, and its
         # wrapper takes no 4-bit layer ("Old-style modular kernel not
         # supported"); the adapter's own layers are named instead, so the
-        # experts it leaves alone stay as the image's loader made them.
-        folder = Path(tempfile.mkdtemp())
-        (folder / "adapter_config.json").write_text(json.dumps({"r": 16, "target_modules": ["q_proj", "in_proj_qkv", "gate_proj", "q_proj"]}))
-        s = self.served("mixture", method="lora", path=str(folder), quantize="4bit")
+        # experts it leaves alone stay as the image's loader made them. The
+        # names come from the weights the adapter holds, by their last part:
+        # PEFT's own list can end a name with a dotted part vLLM does not
+        # match, and vLLM drops a layer's weights it did not wrap (the
+        # review's finding 4).
+        def adapter(keys, **cfg) -> str:
+            folder = Path(tempfile.mkdtemp())
+            (folder / "adapter_config.json").write_text(json.dumps({"r": 16, "target_modules": ["self_attn.q_proj", "mlp.gate_proj"], **cfg}))
+            header = json.dumps({k: {"dtype": "F32", "shape": [1, 1], "data_offsets": [0, 4]} for k in keys}).encode()
+            (folder / "adapter_model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"\0" * 4)
+            return str(folder)
+        weights = Path(tempfile.mkdtemp())
+        (weights / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 8}}))
+        dense = Path(tempfile.mkdtemp())
+        (dense / "config.json").write_text(json.dumps({"model_type": "nemotron_h"}))
+        keys = ["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                "base_model.model.model.layers.1.linear_attn.in_proj_qkv.lora_A.weight", "base_model.model.model.layers.1.mlp.shared_expert.gate_proj.lora_B.weight"]
+        on = {"path": "", "base": {"id": "toy-1b", "path": str(weights)}}
+        s = self.served("mixture", method="lora", quantize="4bit", **{**on, "path": adapter(keys)})
         self.assertEqual((s.engine.args.quantization, s.engine.args.lora_target_modules), ("bitsandbytes", ["gate_proj", "in_proj_qkv", "q_proj"]))
-        # At full width, or on a dense model, nothing is named, as before.
-        self.assertIsNone(self.served("mixture", method="lora", path=str(folder)).engine.args.lora_target_modules)
-        self.assertIsNone(self.served(method="lora", path=str(folder), quantize="4bit").engine.args.lora_target_modules)
-        # An adapter that names its layers by a pattern, or trains the
-        # experts themselves: not the engine's on 4-bit experts.
-        for cfg in ({"r": 16, "target_modules": "all-linear"}, {"r": 16, "target_modules": ["q_proj"], "target_parameters": ["experts.gate_up_proj"]}):
-            (folder / "adapter_config.json").write_text(json.dumps(cfg))
+        # At full width, or on a dense model, nothing is named, as before:
+        # a dense model whose config class names experts by default
+        # (Nemotron-H) is read from its own config.json (finding 3).
+        self.assertIsNone(self.served("mixture", method="lora", **{**on, "path": adapter(keys)}).engine.args.lora_target_modules)
+        self.assertIsNone(self.served("mixture", method="lora", quantize="4bit", path=adapter(keys), base={"id": "toy-1b", "path": str(dense)}).engine.args.lora_target_modules)
+        # An adapter that trains the experts themselves, or holds no layer's
+        # weights: not the engine's on 4-bit experts.
+        for folder in (adapter(keys, target_parameters=["experts.gate_up_proj"]), adapter(keys[:1] + ["base_model.model.model.layers.1.mlp.experts.lora_A.weight"]),
+                       adapter([])):
             with self.assertRaises(E.NotServed) as caught:
-                self.served("mixture", method="lora", path=str(folder), quantize="4bit")
+                self.served("mixture", method="lora", quantize="4bit", **{**on, "path": folder})
             self.assertIn("leaves the experts alone", str(caught.exception))
 
     def test_a_rank_beyond_the_engines_room_is_said(self):
@@ -613,14 +630,15 @@ class QuantizeTests(EngineDoorCase):
         # A mixture whose experts the image reads at 4 bits (its type in
         # architectures.json's fourBitExperts, session 28): the engine's,
         # many chats at once.
-        catalog["models"][0]["model_type"] = "qwen3_5_moe"
+        catalog["models"][0].update(model_type="qwen3_5_moe", experts=8, expert_width=64, hidden=128)
         self.door.models.catalog = catalog
         status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
         self.assertEqual(status, 202, body)
         s = self.wait_serving()
         self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, s)
         self.call("DELETE", "/serve")
-        catalog["models"][0].pop("model_type")
+        for k in ("model_type", "experts", "expert_width", "hidden"):
+            catalog["models"][0].pop(k)
         # A dense model one GPU does not hold at 4 bits: transformers', which
         # reads it across the GPUs.
         catalog["models"][0]["moe"] = False
@@ -657,7 +675,7 @@ class QuantizeTests(EngineDoorCase):
         s = self.wait_serving()
         self.assertIsNone(s.get("bits"), s)
         self.call("DELETE", "/serve")
-        catalog["models"][0]["model_type"] = "qwen3_5_moe"
+        catalog["models"][0].update(model_type="qwen3_5_moe", experts=8, expert_width=64, hidden=128)
         self.post("/serve", {"model": "toy-1b"})
         s = self.wait_serving()
         self.assertEqual((s["state"], s.get("bits")), ("ready", 4), s)

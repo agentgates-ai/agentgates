@@ -78,17 +78,22 @@ def main() -> int:
         return 1
 
     fourbit.install()
-    # The trainer's settings, but for the shared experts' gate (one output,
-    # which bitsandbytes' CPU path does not take) kept at 16 bits here, on
-    # CPU alone, beside the head as the trainer keeps it.
-    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16,
-                           llm_int8_skip_modules=["shared_expert_gate", "lm_head"])
+    # The trainer's own settings (trainer/run.py): the shared experts' gate
+    # stays at 16 bits by fourbit.KEEP_16, as vLLM keeps it.
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
     for folder, layout in ((one_folder, "one expert at a time"), (fused_folder, "one tensor a projection")):
         four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
         held, at4 = fourbit.experts_held_at_4_bits(four)
         out[layout]["experts"] = {"held": held, "at4Bits": at4}
         if held != 2 * config.num_hidden_layers or at4 != held:
             problems.append(f"{layout}: {at4} of {held} experts tensors at 4 bits")
+        # The layers that weigh experts stay at 16 bits (vLLM's way); the
+        # attention and the shared experts' own layers are 4 bits.
+        gate = four.model.layers[0].mlp.shared_expert_gate
+        shared = four.model.layers[0].mlp.shared_expert.up_proj
+        out[layout]["kinds"] = {"shared_expert_gate": type(gate).__name__, "shared_expert.up_proj": type(shared).__name__}
+        if type(gate).__name__ != "Linear" or gate.weight.dtype != torch.bfloat16 or type(shared).__name__ != "Linear4bit":
+            problems.append(f"{layout}: shared_expert_gate is {type(gate).__name__}, shared_expert.up_proj {type(shared).__name__}")
         files = {}
         for f in folder.glob("*.safetensors"):
             files.update(load_file(str(f)))
@@ -149,12 +154,13 @@ def adapter_trains(four, config, out: dict) -> list[str]:
     """4: the trainer's adapter leaves the experts alone and trains; the
     experts stay at 4 bits."""
     import torch
-    from peft import get_peft_model, prepare_model_for_kbit_training
+    from peft import get_peft_model
 
     problems = []
 
-    model = prepare_model_for_kbit_training(four, use_gradient_checkpointing=False)
-    model = get_peft_model(model, adapter.lora_config(8, 16))
+    # As TRL 1.19 trains it: the adapter on the 4-bit model as loaded, every
+    # other weight left at 16 bits (no 32-bit preparation).
+    model = get_peft_model(four, adapter.lora_config(8, 16))
     adapted = sorted({n.split(".lora_")[0] for n, _ in model.named_parameters() if ".lora_" in n})
     if any(".experts" in n for n in adapted) or any(getattr(c, "target_parameters", None) for c in model.peft_config.values()):
         problems.append("the adapter trains the experts")

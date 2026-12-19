@@ -765,9 +765,16 @@ def main(job_path: str) -> None:
     # transformers' 4 bits would keep them at 16. The door plans 4 bits for
     # a mixture only where architectures.json lists its type.
     experts_four = False
-    if bits == 4 and fourbit.mixture_at_4_bits(json.loads(Path(job["base"]["path"], "config.json").read_text("utf-8"))):
+    if bits == 4 and fourbit.mixture_at_4_bits(fourbit.read_config(job["base"]["path"])):
         fourbit.install()
         experts_four = True
+        # Each layer's experts are read back to 16 bits as it computes:
+        # its activations are worked out again on the way back, so no layer
+        # keeps its copy for the backward pass (the door refuses a job that
+        # turns this off; the second model's review of session 28).
+        if cuda and s.get("gradient_checkpointing") is False:
+            raise SystemExit("a mixture at 4 bits trains with its activations worked out again on the way back")
+        s["gradient_checkpointing"] = True
     # "shard": the model spread across every GPU as it loads (FSDP2, each
     # process reading only its own share of the model's files, spread.py),
     # its activations worked out again on the way back as on one GPU.

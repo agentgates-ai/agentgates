@@ -291,11 +291,9 @@ def peft_leaves_alone(tf: Path, peft: Path, types: set[str]) -> set[str]:
 
 # Model types whose experts would read at 4 bits but which are not trained
 # so, and why (Train your AI session 28): Qwen4's n-gram table is an
-# embedding, which 4 bits leave at full width and the trainer holds at 32
-# bits, so the 4-bit estimate (0.6 bytes a parameter) would plan a machine
-# that cannot hold it.
-QWEN4_TABLE_4BIT = ("its n-gram table is an embedding, which 4 bits leave at full width (the trainer holds it at 32 bits): "
-                    "the 4-bit estimate would plan a machine that cannot hold it")
+# embedding, which 4 bits leave at 16 bits, so the 4-bit estimate (0.6 bytes
+# a parameter) would plan a machine that cannot hold it.
+QWEN4_TABLE_4BIT = "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it"
 NOT_FOUR_BIT = {t: QWEN4_TABLE_4BIT for t in ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_vision", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")}
 
 # What trainer/fourbit.py and server/fourbit_engine.py read at 4 bits: an

@@ -196,15 +196,38 @@ def adapter_has_fused_experts(folder: Path) -> bool:
     return False
 
 
+def adapter_layer_names(folder: Path) -> set[str]:
+    """The last name of every layer an adapter holds weights for, read from
+    its safetensors headers alone (`...self_attn.q_proj.lora_A.weight` names
+    q_proj)."""
+    names: set[str] = set()
+    for f in sorted(folder.glob("adapter_model*.safetensors")):
+        try:
+            with f.open("rb") as h:
+                n = int.from_bytes(h.read(8), "little")
+                if not 0 < n < 1 << 28:
+                    continue
+                header = json.loads(h.read(n))
+        except (OSError, ValueError):
+            continue
+        for key in header:
+            if ".lora_A." in key or ".lora_B." in key:
+                names.add(key.split(".lora_", 1)[0].rsplit(".", 1)[-1])
+    return names
+
+
 def adapter_targets(folder: Path) -> list[str] | None:
-    """The layers an adapter trained, by name, from its adapter_config.json:
-    None where it names them by a pattern, or trains a mixture's experts
-    themselves (its target parameters)."""
+    """The layers an adapter trained, by the last part of their names, read
+    from the weights it holds (PEFT's own list in adapter_config.json can
+    name a layer by a longer, dotted ending that vLLM does not match, and
+    vLLM drops the weights of a layer it did not wrap without a word: the
+    second model's review of Train your AI session 28, finding 4). None
+    where it holds none, or trains a mixture's experts themselves."""
     cfg = json.loads((folder / "adapter_config.json").read_text("utf-8"))
-    targets = cfg.get("target_modules")
-    if cfg.get("target_parameters") or not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t for t in targets):
+    names = adapter_layer_names(folder)
+    if cfg.get("target_parameters") or not names or any(n == "experts" or n.isdigit() for n in names):
         return None
-    return sorted(set(targets))
+    return sorted(names)
 
 
 def room_for(rank: int) -> int:
@@ -245,7 +268,10 @@ class Served:
         config = AutoConfig.from_pretrained(weights, trust_remote_code=False)
         text = getattr(config, "text_config", None) or config
         self.multimodal = getattr(config, "vision_config", None) is not None
-        self.mixture = fourbit.is_mixture_config(text)
+        # A mixture whose experts the image reads at 4 bits, from the
+        # folder's own config.json (a config class's defaults can name
+        # experts a dense model has none of: Nemotron-H).
+        self.mixture = fourbit.mixture_at_4_bits(fourbit.read_config(weights))
         self.model_context = int(getattr(text, "max_position_embeddings", 0) or DEFAULT_CONTEXT)
         asked = spec.get("context")
         self.context = min(int(asked), self.model_context) if asked else min(DEFAULT_CONTEXT, self.model_context)
