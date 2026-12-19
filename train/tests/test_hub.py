@@ -204,7 +204,7 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for(entry(40), [24]))
         self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)
 
-    def test_the_door_alone_decides_a_mixtures_experts_at_4_bits_and_the_list_reads_a_mixture_as_the_door_does(self):
+    def test_the_door_alone_decides_a_mixtures_experts_at_4_bits(self):
         # One decision, the door's, from the base model's entry: the job
         # carries it to the trainer, the serving spec to both serving
         # processes (the second model's review of Train your AI session 28,
@@ -218,12 +218,20 @@ class HubTests(unittest.TestCase):
         self.assertFalse(hub.experts_four({**qwen36, "expert_width": None}))
         self.assertFalse(hub.experts_four({**qwen36, "model_type": "mimo_v2_flash", "expert_width": 2048, "hidden": 4096}))
         # A mixture whose type's name lacks "moe" and whose config writes its
-        # count of experts as 128.0: a mixture to the door, and to the list
-        # built by scripts/catalog.py, which takes the door's rules.
+        # count of experts as 128.0: a mixture to the door.
         gemma = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
                  "text_config": {"model_type": "gemma4_text", "num_experts": 128.0, "moe_intermediate_size": 704, "hidden_size": 2816,
                                  "num_hidden_layers": 30, "vocab_size": 262144}}
         self.assertEqual((hub.is_moe(gemma), hub.experts_of(gemma), hub.expert_width_of(gemma)), (True, 128, 704))
+
+    @unittest.skipUnless((Path(__file__).resolve().parent.parent / "scripts" / "catalog.py").is_file(), "the image holds no list builder (scripts/)")
+    def test_the_list_reads_a_mixture_as_the_door_does(self):
+        # scripts/catalog.py takes the door's rules for a mixture (Train your
+        # AI session 29): a type whose name lacks "moe", its count of experts
+        # written 128.0.
+        gemma = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+                 "text_config": {"model_type": "gemma4_text", "num_experts": 128.0, "moe_intermediate_size": 704, "hidden_size": 2816,
+                                 "num_hidden_layers": 30, "vocab_size": 262144}}
         import importlib.util
 
         loaded = importlib.util.spec_from_file_location("catalog_under_test", Path(__file__).resolve().parent.parent / "scripts" / "catalog.py")
