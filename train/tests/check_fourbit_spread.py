@@ -39,7 +39,9 @@ and glm5 on four too (one expert each), it passes when:
    4-bit linear layer, and answers exactly as the reference;
 6. the serving process's placement across GPUs (trainer/fourbit.py
    alone_device_map, on no device here) counts the experts at 4 bits: the
-   model goes on two GPUs that hold 75% of it each, on none that hold 10%.
+   model goes on two GPUs that hold 75% of it each, on none that hold 10%;
+7. transformers' reserve of each GPU's memory before loading counts the
+   experts at 4 bits (fourbit.count_experts_at_four_bits).
 """
 
 from __future__ import annotations
@@ -282,6 +284,40 @@ def placement(folder: Path) -> dict:
     return out
 
 
+def warmup_count(folder: Path) -> dict:
+    """7: transformers' reserve of a GPU's memory before loading
+    (modeling_utils.get_total_byte_count) counts the experts at 4 bits once
+    fourbit.count_experts_at_four_bits is on, every other weight as before
+    (the GPU proof's first run: 20.88 GiB a card reserved at 16 bits)."""
+    import torch
+    import transformers
+    from transformers import AutoConfig, modeling_utils
+
+    import fourbit
+
+    cfg = AutoConfig.from_pretrained(str(folder), trust_remote_code=False)
+    cls = getattr(transformers, cfg.architectures[0])
+    with torch.device("meta"):
+        model = cls(cfg).to(torch.bfloat16)
+    where = {n: torch.device("cuda", 0) for n, _ in model.named_parameters()}
+    # What counting the experts at 4 bits takes off: each experts tensor's
+    # 16 bits, less its 4-bit size.
+    less = 0
+    for module in model.modules():
+        for name, p in module.named_parameters(recurse=False):
+            if fourbit.is_expert_param(module, name):
+                less += p.numel() * p.element_size() - int(p.numel() * fourbit.BLOCK_BYTES)
+    saved = fourbit._WARMUP_FOUR
+    try:
+        fourbit._WARMUP_FOUR = False
+        before = sum(modeling_utils.get_total_byte_count(model, where, None).values())
+        fourbit.count_experts_at_four_bits()
+        after = sum(modeling_utils.get_total_byte_count(model, where, None).values())
+    finally:
+        fourbit._WARMUP_FOUR = saved
+    return {"before": before, "after": after, "less": less, "ok": less > 0 and before - after == less}
+
+
 def spread_load(folder: Path, work: Path, processes: int) -> dict:
     out = work / f"four-{folder.name}-{processes}.safetensors"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
@@ -375,7 +411,8 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
     ok = said["exactReadBack"] and said["experts"] > 0
     result["served"] = serve_load(folder, work, whole)
     result["placement"] = placement(folder)
-    ok = ok and result["served"]["ok"] and result["placement"]["ok"]
+    result["warmup"] = warmup_count(folder)
+    ok = ok and result["served"]["ok"] and result["placement"]["ok"] and result["warmup"]["ok"]
     for processes in runs:
         s = spread_load(folder, work, processes)
         key = f"on{processes}"

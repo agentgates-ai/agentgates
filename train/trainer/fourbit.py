@@ -218,6 +218,7 @@ def install_alone(fmt: str) -> None:
     if fmt not in FORMATS:
         raise ValueError(f"no format {fmt!r} to make experts 4 bits in: {', '.join(FORMATS)}")
     _ALONE = fmt
+    count_experts_at_four_bits()
     if _ALONE_INSTALLED:
         return
     from transformers import core_model_loading as loading
@@ -237,6 +238,51 @@ def install_alone(fmt: str) -> None:
 
     loading.set_param_for_module = set_param_for_module
     _ALONE_INSTALLED = True
+
+
+# Whether transformers' reserve of each GPU's memory before loading counts a
+# mixture's experts at 4 bits (count_experts_at_four_bits).
+_WARMUP_FOUR = False
+_WARMUP_INSTALLED = False
+
+
+def count_experts_at_four_bits() -> None:
+    """transformers reserves each GPU's memory ahead of loading, from the
+    sizes of the weights that go there (modeling_utils
+    caching_allocator_warmup). Where a mixture's experts are made 4 bits as
+    they are set (spread across GPUs, or served "experts alone"), no 4-bit
+    config tells it so, and it reserved them at 16 bits: 20.88 GiB a card of
+    Qwen3.6 35B-A3B's share on two 24 GB cards, more than each had free (the
+    proof of Train your AI session 30, run 1). Here each experts tensor is
+    counted at its 4-bit size (BLOCK_BYTES a value). Once a process."""
+    global _WARMUP_FOUR, _WARMUP_INSTALLED
+    _WARMUP_FOUR = True
+    if _WARMUP_INSTALLED:
+        return
+    from transformers import modeling_utils
+
+    plain = modeling_utils.get_total_byte_count
+
+    def get_total_byte_count(model, accelerator_device_map, hf_quantizer=None):
+        counts = plain(model, accelerator_device_map, hf_quantizer)
+        if not _WARMUP_FOUR:
+            return counts
+        for name, device in accelerator_device_map.items():
+            module_path, _, pname = name.rpartition(".")
+            try:
+                module = model.get_submodule(module_path) if module_path else model
+            except AttributeError:
+                continue
+            if not is_expert_param(module, pname):
+                continue
+            p = module._parameters[pname]
+            local = p._local_tensor if hasattr(p, "_local_tensor") else p
+            counted = hf_quantizer.param_element_size(model, name, p) if hf_quantizer is not None else p.element_size()
+            counts[device] += int(local.numel() * BLOCK_BYTES) - int(local.numel() * counted)
+        return counts
+
+    modeling_utils.get_total_byte_count = get_total_byte_count
+    _WARMUP_INSTALLED = True
 
 
 def alone_device_map(model_path, gpu_bytes: list[int]) -> dict:

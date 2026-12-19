@@ -353,6 +353,10 @@ def install(model_path, experts_four: bool = False) -> None:
     global _BLOCK, _INSTALLED, _EXPERTS_FOUR
     _BLOCK = block_of(model_path)
     _EXPERTS_FOUR = bool(experts_four)
+    if _EXPERTS_FOUR:
+        # transformers' reserve of each GPU's memory before loading counts
+        # the experts at 4 bits, as they are held (fourbit.py).
+        _fourbit().count_experts_at_four_bits()
     if _INSTALLED:
         return
     import torch
