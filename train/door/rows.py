@@ -270,7 +270,71 @@ def _without_empty_thinking(m: dict) -> dict:
         return m
     if content.split(THINK_CLOSE)[0].strip() not in ("", THINK_OPEN):
         return m  # words before it: not an answer that opens with an empty thinking
-    return {**m, "content": content.split(THINK_CLOSE, 1)[-1].lstrip("\n")}
+    # (What follows an empty thinking is the answer's words, a close they
+    # name too: it was read as a second thinking.)
+    return {**m, "content": content.split(THINK_CLOSE, 1)[-1].lstrip("\n").replace(THINK_CLOSE, _CLOSE_HIDDEN)}
+
+
+# The text of a thinking's close in an answer's own words, as a word no row
+# holds and no chat template changes: put for the template to write, and put
+# back in what it wrote (_answer).
+_CLOSE_HIDDEN = "AGENTGATESCLOSEHIDDEN"
+
+
+def _thinking_once(m: dict) -> dict:
+    """An answer that gives one thinking twice, in "reasoning_content" and
+    again at the start of its words (some exports write both): the words
+    without that copy. It was learned twice, one after the other. A
+    thinking in the words that is another text than the field's is left:
+    nothing says it is a copy."""
+    content, apart = m.get("content"), m.get("reasoning_content")
+    if m.get("role") != "assistant" or not isinstance(content, str) or not isinstance(apart, str) or not apart.strip():
+        return m
+    if not content.lstrip().startswith(THINK_OPEN) or THINK_CLOSE not in content:
+        return m
+    head, rest = content.split(THINK_CLOSE, 1)
+    if head.split(THINK_OPEN, 1)[-1].strip() != apart.strip():
+        return m
+    return {**m, "content": rest.lstrip("\n")}
+
+
+def _thinking_first(m: dict) -> dict:
+    """An answer whose words stand before the thinking it opens itself
+    ("Let me see. <think>...</think>I wait."): its thinking first, then
+    all its words (words_around), the shape every template that writes an
+    answer's thinking writes, and the one the door gives such an answer
+    back in. The words before the opening were left out of the answer
+    learned wherever a template writes the thinking itself or cuts an
+    answer at a close."""
+    content = m.get("content")
+    if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content:
+        return m
+    if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip():
+        return m
+    head, rest = content.split(THINK_CLOSE, 1)
+    lead, opening, inner = head.partition(THINK_OPEN)
+    if not opening or not lead.strip() or not inner.strip():
+        return m  # (an empty thinking after words is no thinking: the row as it is)
+    return {**m, "content": THINK_OPEN + inner + THINK_CLOSE + "\n\n" + words_around(lead, rest)}
+
+
+def _words_closes_hidden(m: dict) -> dict:
+    """An answer whose own words, after its thinking, hold the text of a
+    thinking's close (a file's words, a prompt about these marks): each
+    such close put as _CLOSE_HIDDEN for the template to write. A template
+    that cuts an answer at its last close (DeepSeek R1's, R1 0528's, R1's
+    distills') wrote none of the words before it, and the answer was
+    learned without them. The model itself writes its words whole, and the
+    door reads them whole: the first close ends a thinking."""
+    content = m.get("content")
+    if m.get("role") != "assistant" or not isinstance(content, str) or THINK_CLOSE not in content:
+        return m
+    if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip():
+        head, words = "", content
+    else:
+        at = content.index(THINK_CLOSE) + len(THINK_CLOSE)
+        head, words = content[:at], content[at:]
+    return {**m, "content": head + words.replace(THINK_CLOSE, _CLOSE_HIDDEN)} if THINK_CLOSE in words else m
 
 
 def _reasoning_into_words(m: dict) -> dict:
@@ -299,6 +363,14 @@ def _reasoning_apart(m: dict) -> dict:
             "content": content.split(THINK_CLOSE, 1)[1].lstrip("\n")}
 
 
+def words_around(before: str, after: str) -> str:
+    """An answer's words where some stand before its thinking and some
+    after it: both, a blank line between them. The door's reader gives an
+    answer's words back so (toolcalls.read_answer), and an earlier answer
+    of a row is read the same way (as_given_back)."""
+    return "\n\n".join(part for part in (before.strip(), after.strip()) if part)
+
+
 def as_given_back(m, render=None):
     """An earlier answer as the door itself gives one back, and as its
     caller sends it on in the next chat: its words in "content", without
@@ -308,20 +380,29 @@ def as_given_back(m, render=None):
     and V4, Llama 3's, Mistral's) then wrote that thinking into every later
     answer's prompt, where the serving process is given none.
 
-    Cut as the door's reader cuts an answer (toolcalls._split): the
-    thinking between the opening and its first close, the words all that
-    follows that close; an empty thinking is none; an opening with no
-    close is a thinking to the answer's end, and no words (the answer's
-    words, on a prompt that itself opens the thinking). How the model's
-    answers are read is on its writer (`render.reads_think_tags`, set by
-    toolcalls.reader_for: True; "start" for marks of its own, Mistral's
-    and Gemma 4's; False for gpt-oss's channels). Where it is not True, an
-    answer is cut only if it begins with <think> or the model's template
-    writes an answer's thinking itself (it then learned that answer with
-    its thinking apart); any other is left as the row has it, as such a
-    model learned it and as the door gives it back."""
+    Cut as the door's reader cuts the answer the model learned for it
+    (_answer; toolcalls._split): the thinking between the opening and its
+    first close, the words all that follows that close, and before them
+    the words that stand before the answer's own opening (words_around:
+    such an answer is learned with its thinking first, _thinking_first);
+    an empty thinking is none; an opening with no close is a thinking to
+    the answer's end, and no words (the answer's words, on a prompt that
+    itself opens the thinking). A thinking given twice, in
+    "reasoning_content" and again at the start of the words, is given once
+    (_thinking_once).
+
+    How the model's answers are read is on its writer
+    (`render.reads_think_tags`, set by toolcalls.reader_for: True; "start"
+    for marks of its own, Mistral's and Gemma 4's, which read <think> where
+    an answer begins with it, as every answer that carries a thinking is
+    learned; False for gpt-oss's channels). Where it is False, an answer is
+    cut only if it begins with <think> or the model's template writes an
+    answer's thinking itself (it then learned that answer with its
+    thinking apart); any other is left as the row has it, as such a model
+    learned it and as the door gives it back."""
     if not isinstance(m, dict) or m.get("role") != "assistant":
         return m
+    m = _thinking_once(m)
     content, apart = m.get("content"), m.get("reasoning_content")
     if not isinstance(content, str):
         return m
@@ -330,9 +411,10 @@ def as_given_back(m, render=None):
     given = isinstance(apart, str) and bool(apart.strip())
     words, thinking = content.strip(), None
     if not given and THINK_CLOSE in content:
-        if leads or reads is True or _writes_reasoning(render, bool(m.get("tool_calls"))):
-            head, rest = content.split(THINK_CLOSE, 1)
-            words, thinking = rest.strip(), head.split(THINK_OPEN, 1)[-1].strip()
+        head, rest = content.split(THINK_CLOSE, 1)
+        lead, opening, inner = head.partition(THINK_OPEN)
+        if leads or reads in (True, "start") or _writes_reasoning(render, bool(m.get("tool_calls"))):
+            words, thinking = words_around(lead if opening else "", rest), (inner if opening else head).strip()
     elif not given and leads and reads in (True, "start"):
         # An opening never closed: its thinking, to the end. Not on a
         # prompt that itself opens the thinking (DeepSeek R1's, its
@@ -422,20 +504,40 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     template that writes none of that turn's words): the row's thinking
     goes back in front of the answer between <think> and </think>; the
     example is marked ("thinking_in_front"), so the trainer says so.
-    Before, such a row trained without its thinking.
+    Before, such a row trained without its thinking. One that writes an
+    answer's words as they are, where the row's thinking stands in its
+    words with a close and no opening (as a model whose prompt opens the
+    thinking writes one) and the prompt opens none: the opening goes in
+    front, so the answer is read back as a thinking and words by every
+    reader that reads those marks (Ministral 3's and Mistral 7B v0.3's
+    read them only where an answer begins with <think>, and gave such an
+    answer back whole as words); marked ("thinking_opened").
+
+    The row's own words are learned whole: a close of a thinking they name
+    after the answer's thinking is hidden from the template and put back in
+    what it wrote (_words_closes_hidden), words that stand before the
+    thinking's opening are learned after it (_thinking_first), and one
+    thinking given twice is learned once (_thinking_once).
 
     The chat before the answer is read as its caller sends it when the
     model is served: each earlier answer's thinking apart from its words
     (as_given_back)."""
     before = [as_given_back(m, render) for m in before]
-    after = [_without_empty_thinking(m) for m in after]
+    after = [_words_closes_hidden(_thinking_first(_thinking_once(_without_empty_thinking(m)))) if isinstance(m, dict) else m for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
+    # The answers whose thinking stays in their words, with no opening
+    # before it (the row's own text, for a template that writes it as it
+    # is).
+    unopened = []
     if thinking:
         # Its thinking where the template reads it: in reasoning_content for
         # a template that writes it (Qwen3.5 and on read none from an
         # answer's words), else in its words (it would drop the field).
-        after = [_reasoning_apart(m) if _writes_reasoning(render, bool(isinstance(m, dict) and m.get("tool_calls"))) else _reasoning_into_words(m) for m in after]
+        apart = [_writes_reasoning(render, bool(isinstance(m, dict) and m.get("tool_calls"))) for m in after]
+        unopened = [not a and isinstance(m, dict) and not (isinstance(m.get("reasoning_content"), str) and m["reasoning_content"].strip()) and _thinking_of(m) is not None
+                    and THINK_OPEN not in m["content"].split(THINK_CLOSE)[0] for m, a in zip(after, apart)]
+        after = [_reasoning_apart(m) if a else _reasoning_into_words(m) for m, a in zip(after, apart)]
     write = (lambda m, t, g: render(m, t, g, True)) if thinking else render
     example = _written(before, after, tools, write, n)
     unwritten = _calls_unwritten(before, after, tools, write, render, n, example["completion"])
@@ -478,7 +580,13 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         # one (none of the families read does): the example holds the
         # answer without the row's thinking. Marked, so the trainer says so.
         out["thinking_unwritten"] = True
-    out["completion"] = answer
+    elif unopened and unopened[0] and thought and not opens and getattr(render, "reads_think_tags", True) in (True, "start") \
+            and answer.lstrip().startswith(after[0]["content"].lstrip().split(THINK_CLOSE)[0] + THINK_CLOSE):
+        # The template wrote the row's thinking and its close as the row
+        # has them, with no opening: the opening goes in front.
+        answer = THINK_OPEN + answer.lstrip()
+        out["thinking_opened"] = True
+    out["completion"] = answer.replace(_CLOSE_HIDDEN, THINK_CLOSE)
     return out
 
 
@@ -748,7 +856,7 @@ def preference_examples(rows, render, left_out: list | None = None) -> list[dict
             left_out.append(n)
             continue
         out.append({"prompt": a["prompt"], "chosen": a["completion"], "rejected": b["completion"],
-                    **{mark: True for mark in ("thinking_in_front", "thinking_unwritten") if a.get(mark) or b.get(mark)}})
+                    **{mark: True for mark in ("thinking_in_front", "thinking_unwritten", "thinking_opened") if a.get(mark) or b.get(mark)}})
     return out
 
 

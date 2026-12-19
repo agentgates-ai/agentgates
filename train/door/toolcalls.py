@@ -258,7 +258,7 @@ def _args_text(args: dict) -> str:
         return json.dumps({"arguments": str(args)}, ensure_ascii=False)
 
 
-def template_messages(messages: list[dict], text_args: bool = False) -> list[dict]:
+def template_messages(messages: list[dict], text_args: bool = False, one_text: bool = False) -> list[dict]:
     """The messages as the models' chat templates read them: an assistant's
     call arguments as an object (Qwen3.6 and Qwen3.8 walk them as one), each
     call's id and each tool answer's as nine letters and digits, the same id
@@ -275,7 +275,14 @@ def template_messages(messages: list[dict], text_args: bool = False) -> list[dic
     template that joins them as text (DeepSeek's: an object stops them);
     found from the template itself (call_shape). No message goes with a
     field whose value is null: transformers drops such a field before the
-    template reads the chat."""
+    template reads the chat.
+
+    `one_text`: a turn of calls that holds both a thinking and words goes
+    with one text, its thinking and then its words, as its thinking; for a
+    template that takes one text beside a turn's calls and refuses two
+    (gpt-oss's: it writes either as the turn's analysis, and stopped a chat
+    whose earlier turn held both, which is how the door itself gives such
+    an answer back); found from the template itself (one_text_beside_calls)."""
     out = []
     given: list[str] = []
     for n, m in enumerate(messages):
@@ -315,6 +322,8 @@ def template_messages(messages: list[dict], text_args: bool = False) -> list[dic
             given = [c["id"] for c in calls if c["id"] not in named]
         if isinstance(m.get("reasoning_content"), str):
             item["reasoning_content"] = m["reasoning_content"]
+            if one_text and item.get("tool_calls") and item["content"].strip() and item["reasoning_content"].strip():
+                item["reasoning_content"], item["content"] = item["reasoning_content"].rstrip() + "\n\n" + item["content"].strip(), ""
         tid = id_text(m.get("tool_call_id"))
         if tid:
             item["tool_call_id"] = call_id9(tid)
@@ -642,22 +651,30 @@ def _close_after_a_bracket(text: str, at: int, close: str, form, tools: list) ->
 
 
 def split_thinking(text: str, opened: bool, form=None, tools: list | None = None, closed: bool = False) -> tuple[str | None, str]:
-    """(its thinking, the rest), read by the form's own marks for a
-    thinking (_split). A form whose marks are others than <think> and
-    </think> (Mistral's [THINK], Gemma 4's thought channel), where it finds
-    no thinking and the answer begins with <think>: read by those. A model
-    whose chat template writes no thinking at all (Mistral 7B v0.3's,
-    Ministral 3's) learns a row's thinking between them
-    (rows._reasoning_into_words), and it came back in the answer's words."""
+    """(its thinking, the rest): thinking_parts' first two."""
+    return thinking_parts(text, opened, form, tools, closed)[:2]
+
+
+def thinking_parts(text: str, opened: bool, form=None, tools: list | None = None, closed: bool = False) -> tuple[str | None, str, str]:
+    """(its thinking, the rest, the words before the thinking), read by the
+    form's own marks for a thinking (_split). A form whose marks are others
+    than <think> and </think> (Mistral's [THINK], Gemma 4's thought
+    channel), where it finds no thinking and the answer begins with
+    <think>: read by those. A model whose chat template writes no thinking
+    at all (Mistral 7B v0.3's, Ministral 3's) learns a row's thinking
+    between them (rows._answer), and it came back in the answer's words."""
     form = FORMS["qwen"] if form is None else form
-    thinking, rest = _split(text, opened, form.think, form, tools or [], closed)
+    thinking, rest, before = _split(text, opened, form.think, form, tools or [], closed)
     if thinking is None and form.think != _THINK_MARKS and rest == text and text.lstrip().startswith(THINK_OPEN):
         return _split(text, False, _THINK_MARKS, form, tools or [], False)
-    return thinking, rest
+    return thinking, rest, before
 
 
-def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: bool) -> tuple[str | None, str]:
-    """(its thinking, the rest). `opened`: the chat template began the
+def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: bool) -> tuple[str | None, str, str]:
+    """(its thinking, the rest, the words before the thinking: what the
+    model wrote before a thinking it opened itself, which is no thinking
+    and was dropped; none where the prompt opened the thinking, since what
+    stands before a second opening there is thinking). `opened`: the chat template began the
     answer with the thinking's opening (<think>), so the model's text starts
     inside its thinking. `closed`: the template ended the prompt with the
     thinking's close (thinking off on Qwen3's and DeepSeek V3.1's), so the
@@ -690,16 +707,16 @@ def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: boo
             at = _thinking_close(text, at, close, form, tools, begun)
     if at >= 0:
         head, rest = text[:at], text[at + len(close):]
-        head = head.split(start, 1)[-1]
-        return head.strip() or None, rest.lstrip("\n")
+        before, opening, inner = head.partition(start)
+        return (inner if opening else head).strip() or None, rest.lstrip("\n"), before if opening and not opened else ""
     stripped = text.lstrip()
     if opened or stripped.startswith(start):
         inner = stripped[len(start):] if stripped.startswith(start) else text
         cut = _first_call(inner, form.opens)
         if cut >= 0:
-            return inner[:cut].strip() or None, inner[cut:]
-        return inner.strip() or None, ""
-    return None, text
+            return inner[:cut].strip() or None, inner[cut:], ""
+        return inner.strip() or None, "", ""
+    return None, text, ""
 
 
 def _schema_of(tools: list, name: str, parameter: str) -> dict | None:
@@ -2005,8 +2022,12 @@ def read_answer(text: str, tools: list, opened: bool = False, form: str | None =
     f = NO_FORM if form is None else FORMS.get(form) or FORMS["qwen"]
     if f.answer is not None:
         return f.answer(text, tools, opened, ended)
-    thinking, rest = split_thinking(text, opened, f, tools, closed)
+    thinking, rest, before = thinking_parts(text, opened, f, tools, closed)
     content, calls, unfinished = f.read(rest, tools, ended) if tools else (rest.strip(), [], False)
+    if before.strip():
+        # Words the model wrote before a thinking it opened itself: its
+        # words too, before those after the thinking (they were dropped).
+        content = R.words_around(before, content)
     return {"content": content, "tool_calls": calls, "reasoning": thinking, "unfinished": unfinished,
             "cut_in_thinking": opened and f.think[1] not in text and _first_call(text, f.opens) < 0}
 
@@ -2044,26 +2065,105 @@ def call_shape(tokenizer) -> bool:
     return False
 
 
+def one_text_beside_calls(tokenizer, text_args: bool = False) -> bool:
+    """Whether this tokenizer's chat template takes one text beside a
+    turn's calls and refuses two (template_messages' one_text), found from
+    the template itself: it refuses the probe call's turn written with a
+    thinking and words both, and writes it with either alone. Never
+    raises."""
+    def written(**fields) -> bool:
+        turn = {**PROBE[1], **fields}
+        try:
+            return isinstance(tokenizer.apply_chat_template(template_messages([PROBE[0], turn], text_args), tools=PROBE_TOOLS, add_generation_prompt=False,
+                                                            tokenize=False, enable_thinking=False), str)
+        except Exception:  # noqa: BLE001 - its refusal
+            return False
+
+    return not written(content="Wait.", reasoning_content="Funding is high.") and written(content="Wait.") and written(content="", reasoning_content="Funding is high.")
+
+
+# How a chat template is asked to think (think_switch): under the two names
+# every chat asked to think is written with, or by an effort it names.
+BY_NAME, BY_EFFORT = "enable_thinking or thinking", "reasoning_effort"
+
+
+def think_switch(tokenizer) -> str | None:
+    """How this tokenizer's chat template is asked to think, found from the
+    template itself with one user's turn written three ways.
+
+    BY_NAME: the prompt of a chat asked under enable_thinking and thinking
+    (both at once, as every chat asked to think is written) is another
+    prompt than the one not asked: one of the two is its switch.
+
+    BY_EFFORT: neither name changes its prompt, and it names an effort
+    whose default is none and which it takes as high: written with nothing
+    said, its prompt holds none exactly where, written with
+    reasoning_effort "high", it holds high (Mistral Small 4's writes
+    [MODEL_SETTINGS]{"reasoning_effort": "none"} before the first user's
+    turn, and refuses any effort but none and high). Before, "thinking":
+    true did nothing on it: a chat asked to think was written with none.
+
+    None: no switch found. A template that names an effort another way is
+    left as it writes it by default: GLM-5's (low and high, and max when
+    nothing is said: "high" would lower it), gpt-oss's (medium), Qwen3.5's
+    and on (low, medium, xhigh under enable_thinking: "high" stops it);
+    each of the 36 templates read as text on 2026-12-18. So the effort is
+    never said to a template that was not found to take it so. Never
+    raises."""
+    def prompt(**said):
+        try:
+            text = tokenizer.apply_chat_template(template_messages(PROBE[:1]), tools=None, add_generation_prompt=True, tokenize=False, **said)
+        except Exception:  # noqa: BLE001 - not a name, or not a value, this template takes
+            return None
+        return text if isinstance(text, str) else None
+
+    for _ in range(2):
+        off = prompt(enable_thinking=False)
+        asked = prompt(enable_thinking=True, thinking=True)
+        high = prompt(enable_thinking=True, thinking=True, reasoning_effort="high") if asked == off else None
+        # (A template may write the day into its prompt: one that changed
+        # between two of these is written again.)
+        if off == prompt(enable_thinking=False):
+            break
+    if off is None or asked is None:
+        return None
+    if asked != off:
+        return BY_NAME
+    if high is None or high == off:
+        return None
+    start = next((i for i, (a, b) in enumerate(zip(off, high)) if a != b), min(len(off), len(high)))
+    end = next((i for i, (a, b) in enumerate(zip(reversed(off[start:]), reversed(high[start:]))) if a != b), min(len(off), len(high)) - start)
+    return BY_EFFORT if (off[start:len(off) - end], high[start:len(high) - end]) == ("none", "high") else None
+
+
 def template_render(tokenizer):
     """The chat as the serving process and the trainer write it with a
     tokenizer's own chat template (rows' render): its messages as this
     template reads them (template_messages, a call's arguments the way
-    call_shape finds, once, here), thinking off unless asked. What it found
-    is kept on the function (text_args).
+    call_shape finds and a turn's two texts the way one_text_beside_calls
+    finds, once, here), thinking off unless asked. What it found is kept on
+    the function (text_args, one_text, think_switch).
 
     A chat asked to think is asked under both names templates give that
     switch: enable_thinking (Qwen's, GLM's, Gemma 4's and others') and
     thinking (DeepSeek V3.1's and V3.2 Exp's, the only two of the families
     read on 2026-12-18 that take it; before, "thinking": true did nothing
-    on them). A chat not asked to think is written exactly as before:
-    enable_thinking false, and no second name."""
+    on them); and with reasoning_effort "high" where the template is found
+    to take its switch so (think_switch: Mistral Small 4's). A chat not
+    asked to think is written exactly as before: enable_thinking false, and
+    no other name."""
     text_args = call_shape(tokenizer)
+    one_text = one_text_beside_calls(tokenizer, text_args)
+    switch = think_switch(tokenizer)
+    asked = {"thinking": True, **({"reasoning_effort": "high"} if switch == BY_EFFORT else {})}
 
     def render(messages, tools, add_generation_prompt: bool, thinking: bool = False) -> str:
-        return tokenizer.apply_chat_template(template_messages(messages, text_args), tools=tools, add_generation_prompt=add_generation_prompt,
-                                             tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking else {}))
+        return tokenizer.apply_chat_template(template_messages(messages, text_args, one_text), tools=tools, add_generation_prompt=add_generation_prompt,
+                                             tokenize=False, enable_thinking=thinking, **(asked if thinking else {}))
 
     render.text_args = text_args
+    render.one_text = one_text
+    render.think_switch = switch
     return render
 
 

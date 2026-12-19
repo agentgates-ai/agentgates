@@ -271,6 +271,12 @@ GPU_WORDS = "the most this GPU holds at 4 bits beside the weights: a machine wit
 PLAIN_ROWS = "rows of a prompt and a completion, or of text,"
 
 
+# What the trainer says of an answer whose thinking a row holds with a close
+# and no opening (rows._answer marks it "thinking_opened").
+THINKING_OPENED = ("with no <think> before it, on a chat template that writes an answer's words as they are: each is learned with <think> "
+                   "before it, so the served answer is read back as its thinking and its words")
+
+
 def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = None, what: str = "train on",
                  cut_words: str = MAX_LENGTH_WORDS, hold_words: str = MAX_LENGTH_WORDS, where: list | None = None,
                  plain_cut: int | None = None, plain_hold: int | None = None) -> tuple[list[dict], dict]:
@@ -304,7 +310,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
     # Answers whose thinking goes back in front of them (a template that
     # cuts it out, its prompt opening none), and answers that train without
     # theirs (a template that writes a thinking of its own in its place).
-    in_front = unthought = 0
+    in_front = unthought = unopened = 0
     # Rows whose text the tokenizer does not take (half of a pair of two
     # code units, as "\ud83d" alone in a row's JSON): left out and said,
     # where one stopped the whole paid job.
@@ -338,6 +344,8 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
             raise chat_template_error(R.RowError(f"{len(refused)} answers the base model's chat template does not write, none left to train on; the first, {where[at[n - 1]] if where else f'row {at[n - 1] + 1}'}: {words}"))
         in_front = sum(1 for e, _ in written if e.get("thinking_in_front"))
         unthought = sum(1 for e, _ in written if e.get("thinking_unwritten"))
+        # Answers whose thinking the row holds with a close and no opening.
+        unopened = sum(1 for e, _ in written if e.get("thinking_opened"))
         examples += [(*made, chat) for made, chat in ((tokens(served_example, e["prompt"], e["completion"]), chat) for e, chat in written) if made]
         if what == "train on" and any(R.has_tools(r) for r in chats):
             # The calls it learns, as the serving process will read them:
@@ -389,6 +397,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
         + (f" ({thinking} rows carry their thinking, trained as the model writes it when asked to think: \"thinking\": true when it is served, or every time for a model with no thinking switch)" if thinking and not plain else "")
         + (f"; {in_front} answers carry their thinking on a chat template that cuts it out of an answer and whose prompt opens none: each is learned with its thinking in front of it, between <think> and </think>" if in_front else "")
         + (f"; {unthought} answers train without their thinking: this model's chat template writes a thinking of its own in its place" if unthought else "")
+        + (f"; {unopened} answers hold their thinking " + THINKING_OPENED if unopened else "")
         + (f"; {len(refused)} answers the template does not write were left out, their chats' other answers kept: {reasons} (the first, {where[at[refused[0][0] - 1]] if where else f'row {at[refused[0][0] - 1] + 1}'})" if refused else "")
         + ("; the kept answers of those chats are read after a chat this template writes without the calls, as it writes it when the model is served" if any(R.NO_CALLS in words or R.NOT_EVERY_CALL in words for _, words in refused) else "")
         + (f"; {len(untaken)} rows were left out because the tokenizer does not take their text (the first: {untaken[0]})" if untaken else "")
@@ -410,7 +419,7 @@ def imitate_rows(rows: list[dict], path: str, cut_at: int, hold: int | None = No
                                                          + ([f"{filled[1]} {PLAIN_ROWS} whose prompt alone fills {plain_cut} tokens ({cut_words})"] if filled[1] else [])))
     return kept, {"rows": len(rows), "examples": len(examples), "text_rows": len(texts), "unanswered": unanswered, "thinking": thinking, "refused": len(refused),
                   **({"thinking_in_front": in_front} if in_front else {}), **({"thinking_unwritten": unthought} if unthought else {}),
-                  **({"untaken": len(untaken)} if untaken else {}),
+                  **({"thinking_opened": unopened} if unopened else {}), **({"untaken": len(untaken)} if untaken else {}),
                   "left_out": sum(held) + sum(filled), "cut": sum(cut), "longest_tokens": longest,
                   "written": "plain text" if plain else written_by(render),
                   **({"calls": calls.form, "tools_listed": calls.tools_listed} if calls is not None else {})}
@@ -426,7 +435,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     prompt alone fills `limit` tokens is left out (TRL's rule)."""
     tok, render = chat_writer(path)
     pairs = []
-    in_front = unthought = 0
+    in_front = unthought = unopened = 0
     # Rows that cannot be a pair (the same answer twice, an answer that does
     # not begin with the assistant's words): left out and said.
     unpaired: list[int] = []
@@ -449,6 +458,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
             made = R.preference_examples(rows, render, unpaired)
             in_front = sum(1 for p in made if p.get("thinking_in_front"))
             unthought = sum(1 for p in made if p.get("thinking_unwritten"))
+            unopened = sum(1 for p in made if p.get("thinking_opened"))
             pairs = [(p["prompt"], p["chosen"], p["rejected"], True) for p in made]
         except Exception as err:  # noqa: BLE001 - the template's own words go to the job's log
             raise chat_template_error(err)
@@ -474,6 +484,7 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     say(f"{len(rows)} pairs to {what}" + (f", each read after its prompt written by {whose_template(render)} as it is served" if render else "")
         + (f"; {in_front} pairs hold an answer with its thinking on a chat template that cuts it out and whose prompt opens none: it is learned in front of that answer, between <think> and </think>" if in_front else "")
         + (f"; {unthought} pairs train without an answer's thinking: this model's chat template writes a thinking of its own in its place" if unthought else "")
+        + (f"; {unopened} pairs hold an answer's thinking " + THINKING_OPENED if unopened else "")
         + (f"; {len(unpaired)} rows that cannot be a pair were left out (the same answer twice, an answer that does not begin with the assistant's words, or a pair the model's chat template does not write: its own refusal, or tool calls of an answer it leaves out; the first, {where[unpaired[0] - 1] if where else f'row {unpaired[0]}'})" if unpaired else "")
         + (f"; {over} whose prompt alone fills {limit} tokens were left out (\"max_length\" in the settings raises it)" if over else "")
         + (f"; {len(untaken)} pairs were left out because the tokenizer does not take their text (the first: {untaken[0]})" if untaken else ""))
@@ -486,7 +497,8 @@ def preference_rows(rows: list[dict], path: str, limit: int, what: str = "train 
     if not out:
         raise SystemExit(f"no pair's prompt fits {limit} tokens: raise \"max_length\" in the settings")
     return out, {"pairs": len(rows), "unpaired": len(unpaired), "left_out": over, **({"thinking_in_front": in_front} if in_front else {}),
-                 **({"thinking_unwritten": unthought} if unthought else {}), "written": written_by(render) if render else "plain text"}
+                 **({"thinking_unwritten": unthought} if unthought else {}), **({"thinking_opened": unopened} if unopened else {}),
+                 "written": written_by(render) if render else "plain text"}
 
 
 def served_dpo_trainer():
@@ -613,12 +625,13 @@ def reward_rows(rows: list[dict], as_chat: bool = True, render=None) -> list[dic
     return out
 
 
-def served_grpo_trainer(text_args: bool = False, template: str | None = None):
+def served_grpo_trainer(text_args: bool = False, template: str | None = None, one_text: bool = False):
     """TRL's GRPO trainer, a prompt given as messages written as the door
     writes a chat when the model is served (toolcalls.template_messages: a
     call's arguments the way the model's template takes them, `text_args`
-    as toolcalls.call_shape finds it; ids of nine characters; no field
-    whose value is null). TRL hands a template the row's messages as the
+    as toolcalls.call_shape finds it, a turn's thinking and words as one
+    text where `one_text`, as toolcalls.one_text_beside_calls finds it; ids
+    of nine characters; no field whose value is null). TRL hands a template the row's messages as the
     table holds them: a call's arguments reached it as text whatever it
     takes, and a template that reads them as an object wrote a call with
     none.
@@ -633,7 +646,7 @@ def served_grpo_trainer(text_args: bool = False, template: str | None = None):
 
     class ServedGRPOTrainer(GRPOTrainer):
         def _tokenize_prompts(self, prompts: list):
-            prompts = [T.template_messages(p, text_args) if isinstance(p, list) else p for p in prompts]
+            prompts = [T.template_messages(p, text_args, one_text) if isinstance(p, list) else p for p in prompts]
             if template is None:
                 return super()._tokenize_prompts(prompts)
             tok = self.processing_class
@@ -757,7 +770,7 @@ def main(job_path: str) -> None:
     # served: a model trained in full goes on with its own, if it kept them.
     chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
         Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
-    reward_tok, reward_ours, reward_text_args, reward_template = None, None, False, None
+    reward_tok, reward_ours, reward_text_args, reward_template, reward_one_text = None, None, False, None, False
     if goal == "reward":
         as_chat, reward_tok, reward_ours = reward_writer(chat_path)
         # The model's chat writer, as it is served: how its template takes
@@ -771,6 +784,7 @@ def main(job_path: str) -> None:
             say(f"the base model: {T.carried_words(reward_ours)}")
         if as_chat:
             reward_text_args = bool(getattr(reward_render, "text_args", False))
+            reward_one_text = bool(getattr(reward_render, "one_text", False))
             whose = "Agentgates' own chat template for it" if reward_ours else "the model's own template"
             say(f"each prompt is asked as the user's turn, written by {whose} as it is served (thinking off)")
     rows_record = None
@@ -934,7 +948,7 @@ def main(job_path: str) -> None:
     else:
         from trl import GRPOConfig
 
-        GRPOTrainer = served_grpo_trainer(reward_text_args, reward_template)
+        GRPOTrainer = served_grpo_trainer(reward_text_args, reward_template, reward_one_text)
         generations = int(s["generations"])
         batch = int(s["batch_size"])
         if batch % generations:

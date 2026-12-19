@@ -807,9 +807,12 @@ class ServedRowTests(unittest.TestCase):
         self.assertEqual((got["content"], got["reasoning_content"]), ("The mark </think> ends it.", "The funding is high."))
         # The space around its words goes, as the door gives them back.
         self.assertEqual(later_prompt("<think>\nwhy\n</think> \n I wait. \n"), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
-        # Words before the model's own opening: the door's reader gives
-        # back the words after the close alone, so that is what follows.
-        self.assertEqual(later_prompt("Sure.\n<think>\n\n</think>\n\nb"), "<|user|>a<|assistant|>b<|end|><|user|>c<|assistant|>")
+        # Words before the model's own opening are its words, as the
+        # door's reader gives them back since Train your AI session 27
+        # (it gave back the words after the close alone).
+        self.assertEqual(later_prompt("Sure.\n<think>\n\n</think>\n\nb"), "<|user|>a<|assistant|>Sure.\n\nb<|end|><|user|>c<|assistant|>")
+        got = handed("Sure.\n<think>\nThe funding is high.\n</think>\n\nI wait.")
+        self.assertEqual((got["content"], got["reasoning_content"]), ("Sure.\n\nI wait.", "The funding is high."))
         # A model whose answers are read by other marks than <think>
         # (Mistral's, Gemma 4's; found by toolcalls.reader_for and kept on
         # the writer) and whose template writes no thinking of its own: the
@@ -820,9 +823,24 @@ class ServedRowTests(unittest.TestCase):
             return whole(messages, tools, add_generation_prompt, thinking)
 
         marks.reads_think_tags = "start"
-        for words in ("The mark </think> ends a thinking.", "The funding is high.</think>I wait.", "Let me see. <think>The funding is high.</think>I wait."):
-            self.assertEqual(later_prompt(words, marks), f"<|user|>a<|assistant|>{words}<|end|><|user|>c<|assistant|>", words)
         self.assertEqual(later_prompt("<think>\nThe funding is high.\n</think>\n\nI wait.", marks), "<|user|>a<|assistant|>I wait.<|end|><|user|>c<|assistant|>")
+        # Since Train your AI session 27 every answer that carries a
+        # thinking is learned with <think> at its start on these models
+        # too (rows._answer: a thinking with a close and no opening gets
+        # the opening; words before an opening are learned after the
+        # thinking), so the door gives each back cut, and that is what a
+        # later answer reads. (They were left whole, as these models
+        # learned them then.)
+        for words, after in (("The funding is high.</think>I wait.", "I wait."), ("The mark </think> ends a thinking.", "ends a thinking."),
+                             ("Let me see. <think>The funding is high.</think>I wait.", "Let me see.\n\nI wait.")):
+            self.assertEqual(later_prompt(words, marks), f"<|user|>a<|assistant|>{after}<|end|><|user|>c<|assistant|>", words)
+        # Where a thinking is never read between those marks (gpt-oss's
+        # channels) and the template writes none itself, such an answer is
+        # left as the row has it.
+        marks.reads_think_tags = False
+        for words in ("The funding is high.</think>I wait.", "Let me see. <think>The funding is high.</think>I wait."):
+            self.assertEqual(later_prompt(words, marks), f"<|user|>a<|assistant|>{words}<|end|><|user|>c<|assistant|>", words)
+        marks.reads_think_tags = "start"
         # The review's third pass. The space around an earlier answer's
         # words goes whatever they hold (a line at an answer's end is
         # common in rows; the door gives the words back without it).

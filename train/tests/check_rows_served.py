@@ -141,6 +141,15 @@ TWICE = {"messages": [{"role": "user", "content": "BTC moved 2% in the hour."}, 
 THOUGHT = {"prompt": PLAIN["prompt"], "completion": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER}
 PAIR_THOUGHT = {"prompt": PLAIN["prompt"], "chosen": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER, "rejected": "Buy everything now."}
 THOUGHT_MESSAGES = {"messages": [{"role": "user", "content": PLAIN["prompt"]}, {"role": "assistant", "content": ANSWER, "reasoning_content": "The funding is high."}]}
+# Train your AI session 27. A thinking with a close and no opening, as a
+# model whose prompt opens the thinking writes one; words that name a close
+# after the thinking; one thinking given in both places.
+NAMES_A_CLOSE = ANSWER + " The mark </think> ends a thinking, and </think> again."
+THOUGHT_UNOPENED = {"prompt": PLAIN["prompt"], "completion": "The funding is high.\n</think>\n\n" + ANSWER}
+THOUGHT_CLOSE_WORDS = {"messages": [{"role": "user", "content": PLAIN["prompt"]}, {"role": "assistant", "content": NAMES_A_CLOSE, "reasoning_content": "The funding is high."}]}
+THOUGHT_CLOSE_IN_WORDS = {"prompt": PLAIN["prompt"], "completion": "<think>\nThe funding is high.\n</think>\n\n" + NAMES_A_CLOSE}
+THOUGHT_TWICE = {"messages": [{"role": "user", "content": PLAIN["prompt"]},
+                              {"role": "assistant", "content": "<think>\nThe funding is high.\n</think>\n\n" + ANSWER, "reasoning_content": "The funding is high."}]}
 
 
 def load_trainer():
@@ -159,7 +168,7 @@ def fetch(repo: str, revision: str, folder: Path, weights: bool = False, more: t
 
 
 # How this check itself gives a family's template a call's arguments and
-# asks it to think (its own tables, TEXT_ARGS and THINKING_NAMED, set as
+# asks it to think (its own tables, TEXT_ARGS, THINKING_NAMED and EFFORT_NAMED, set as
 # each family begins): the measure is written here, apart from the door's
 # writer, which the trainer and both serving processes share.
 _AS_TEXT: dict = {}
@@ -171,14 +180,15 @@ def served(tok, messages, tools=None, thinking: bool = False) -> list[int]:
     read them, a call's arguments as an object, or as text for the families
     this check's table names; asked to think under the name the family's
     template gives that switch; no special token added."""
-    _, as_text, named, *maker = _AS_TEXT.get(id(tok), (tok, False, False))
+    _, as_text, named, effort, *maker = _AS_TEXT.get(id(tok), (tok, False, False, False))
     if maker:
         # A model that ships no chat template: the measure is its maker's
         # own encoding script, run on the chat as the row holds it.
         text = maker[0].encode_messages(for_maker(messages, tools), thinking_mode="thinking" if thinking else "chat")
     else:
         text = tok.apply_chat_template(T.template_messages(messages, as_text), tools=tools, add_generation_prompt=True,
-                                       tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking and named else {}))
+                                       tokenize=False, enable_thinking=thinking, **({"thinking": True} if thinking and named else {}),
+                                       **({"reasoning_effort": "high"} if thinking and effort else {}))
     return list(tok(text, add_special_tokens=False)["input_ids"])
 
 
@@ -272,6 +282,22 @@ TEXT_ARGS = {"deepseek-v3.1", "deepseek-v3.2-exp", "deepseek-r1-0528-qwen3", "de
 # thinking, where every other reads enable_thinking (each of the 35
 # templates read as text, 2026-12-18).
 THINKING_NAMED = {"deepseek-v3.1", "deepseek-v3.2-exp"}
+# The families whose template takes its thinking switch as an effort, none
+# when nothing is said and high when asked (Train your AI session 27; each
+# of the 36 templates read as text again, 2026-12-18): Mistral Small 4's
+# alone. Before, a chat asked to think was written with none on it.
+EFFORT_NAMED = {"mistral-small4"}
+# The families whose prompt is another one for a chat asked to think under
+# enable_thinking or thinking (toolcalls.think_switch finds it so: BY_NAME);
+# with EFFORT_NAMED, every family that has a switch at all. The rest think
+# every time or never: GLM-5's, gpt-oss's and Qwen3.5's also name an effort,
+# which means something else on each and is never said to them.
+SWITCH_NAMED = {"qwen3", "qwen3.5", "qwen3-moe", "gemma4", "glm4.5", "glm4.7-flash", "gemma4-31b", "minicpm5", "nemotron3-super",
+                "deepseek-v3.1", "deepseek-v3.2-exp", "deepseek-v4.1-flash", "deepseek-v3.2", "deepseek-v4-flash", "deepseek-v4-flash-0731", "deepseek-v4-pro"}
+# The families whose template takes one text beside a turn's calls and
+# refuses a turn that holds both a thinking and words (gpt-oss's): the door
+# gives it the two as one (toolcalls.one_text_beside_calls).
+ONE_TEXT = {"gpt-oss"}
 # The families whose template cuts an answer's thinking out and whose prompt
 # opens none: the row's thinking goes back in front of its answer, between
 # <think> and </think>, as the model itself writes it, and the trainer says
@@ -347,11 +373,22 @@ def thinking_read(name: str, render, out: dict) -> None:
     """The trainer's chat writer says how the family's answers are read
     for a thinking: an earlier answer of a row is given back that way
     (rows.as_given_back). Asked right after trainer.chat_writer, before
-    this check finds a reader of its own."""
+    this check finds a reader of its own. And how the family's template
+    is asked to think, and whether it takes one text beside a turn's
+    calls, as the door finds both from the template, against this check's
+    own tables."""
     got = getattr(render, "reads_think_tags", None)
     out["readsThinkTags"] = got
     if got != OWN_THINK_MARKS.get(name, True) or type(got) is not type(OWN_THINK_MARKS.get(name, True)):
         out["problems"].append(f"the trainer's chat writer says its answers' thinking is read {got!r}, not {OWN_THINK_MARKS.get(name, True)!r}")
+    switch = getattr(render, "think_switch", "not said")
+    want = T.BY_EFFORT if name in EFFORT_NAMED else T.BY_NAME if name in SWITCH_NAMED else None
+    out["thinkSwitch"] = switch
+    if switch != want:
+        out["problems"].append(f"its template is asked to think by {switch!r}, not {want!r}")
+    out["oneTextBesideCalls"] = getattr(render, "one_text", "not said")
+    if out["oneTextBesideCalls"] is not (name in ONE_TEXT):
+        out["problems"].append(f"its template takes one text beside a turn's calls: {out['oneTextBesideCalls']}, not {name in ONE_TEXT}")
 
 
 # How many of the build's chats (tests/check_carried_templates.py) each
@@ -543,7 +580,7 @@ def family(name: str, repo: str, revision: str, work: Path, trainer) -> dict:
     user = [{"role": "user", "content": PLAIN["prompt"]}]
     thinking_read(name, render, out)
     # The form its template writes a call in, as the serving process finds it.
-    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
+    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED, name in EFFORT_NAMED)
     reader = T.reader_for(tok, render, ends)
     out["calls"] = reader.form
     if reader.form != CALL_FORM.get(name):
@@ -679,7 +716,7 @@ def calls_only(name: str, repo: str, revision: str, want: str, work: Path, train
     if getattr(render, "ours", None):
         out["problems"].append(f"its chats are written by the door's own template ({render.ours}), where its repository ships one")
     thinking_read(name, render, out)
-    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED)
+    _AS_TEXT[id(tok)] = (tok, name in TEXT_ARGS, name in THINKING_NAMED, name in EFFORT_NAMED)
     return held_to_its_calls(name, want, path, tok, render, trainer, out)
 
 
@@ -704,7 +741,7 @@ def carried(name: str, repo: str, revision: str, kind: str, script: str, tests: 
         out["template"] = render.ours
         thinking_read(name, render, out)
         maker = load_maker(Path(path) / script)
-        _AS_TEXT[id(tok)] = (tok, False, True, maker)
+        _AS_TEXT[id(tok)] = (tok, False, True, False, maker)
         # The maker's own test input is the maker's expected text.
         for source, expected, thinking, strip in tests:
             data = json.loads((Path(path) / source).read_text("utf-8"))
@@ -964,7 +1001,9 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
     said, quiet = [], trainer.say
     trainer.say = said.append
     try:
-        for shape, row in (("in its words", THOUGHT), ("as reasoning_content", THOUGHT_MESSAGES)):
+        for shape, row in (("in its words", THOUGHT), ("as reasoning_content", THOUGHT_MESSAGES), ("with no opening", THOUGHT_UNOPENED),
+                           ("its words naming a close", THOUGHT_CLOSE_WORDS), ("in its words, which name a close", THOUGHT_CLOSE_IN_WORDS),
+                           ("given twice", THOUGHT_TWICE)):
             try:
                 [ex], record = trainer.imitate_rows([row], path, 4096)
             except (Exception, SystemExit) as err:  # noqa: BLE001 - said, never what stops the other checks
@@ -973,11 +1012,13 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
                     problems.append(f"a row with its thinking {shape}: {made[shape]}")
                 continue
             k = sum(1 for l in ex["labels"] if l == -100)
-            held = "The funding is high." in tok.decode(ex["input_ids"][k:], skip_special_tokens=False)
+            answer = tok.decode(ex["input_ids"][k:], skip_special_tokens=False)
+            held = "The funding is high." in answer
             read = served_answer(reader, tok, ends, ex)
             front, cut = int(record.get("thinking_in_front", 0)), int(record.get("thinking_unwritten", 0))
             made[shape] = {"learned": held, "inFront": front, "promptAsServed": ex["input_ids"][:k] == want,
-                           "readBack": [(read["reasoning"] or "")[:30] or None, (read["content"] or "")[:16]]}
+                           "readBack": [(read["reasoning"] or "")[:30] or None, (read["content"] or "")[:16]],
+                           **({"opened": int(record["thinking_opened"])} if record.get("thinking_opened") else {})}
             if not held or cut:
                 problems.append(f"a row with its thinking {shape} trains without it: {made[shape]}, {record}")
             if strict:
@@ -985,6 +1026,22 @@ def thinking_kept(name: str, tok, ends: set[int], reader, trainer, path: str, ou
                     problems.append(f"a row with its thinking {shape}: its prompt is not the served prompt of a chat asked to think ({k} tokens against {len(want)})")
                 if (read["reasoning"] or "").strip() != "The funding is high." or not (read["content"] or "").startswith("ZEBRA-7 desk:") or read["tool_calls"]:
                     problems.append(f"a row with its thinking {shape}: the serving process reads its answer as {made[shape]['readBack']}")
+                # Words that name a close after the thinking are learned
+                # and read back whole (a template that cuts an answer at
+                # its last close wrote none of the words before it); one
+                # thinking given twice is learned once; a thinking with no
+                # opening is learned with one where the template writes the
+                # row's words as they are (Ministral 3's reader, which has
+                # marks of its own, gave such an answer back whole as
+                # words), and the trainer says so.
+                if "a close" in shape and " ".join((read["content"] or "").split()) != NAMES_A_CLOSE:
+                    problems.append(f"a row with its thinking {shape}: its words are not read back whole: {(read['content'] or '')[-90:]!r}")
+                if "AGENTGATES" in answer:
+                    problems.append(f"a row with its thinking {shape}: a stand-in word stays in its answer: {answer[-120:]!r}")
+                if shape == "given twice" and answer.count("The funding is high.") != 1:
+                    problems.append(f"a row with its thinking {shape}: learned {answer.count('The funding is high.')} times: {answer[:200]!r}")
+                if shape == "with no opening" and name == "ministral3" and (not record.get("thinking_opened") or "with no <think> before it" not in " ".join(said)):
+                    problems.append(f"a row with its thinking {shape}: no opening was put before it, or the trainer does not say so: {record}; {' '.join(said)[-300:]}")
                 if front != (1 if name in THINKING_IN_FRONT else 0):
                     problems.append(f"a row with its thinking {shape}: its thinking put in front of {front} answers; expected in front: {name in THINKING_IN_FRONT}")
                 if front and "in front of it, between <think> and </think>" not in " ".join(said):

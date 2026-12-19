@@ -962,6 +962,102 @@ class DeepSeekTok(FormTok):
         return out
 
 
+class EffortTok(FormTok):
+    """Stand-ins for the chat templates that name a reasoning effort, each
+    following its template's own lines on that name (read at their
+    revisions, 2026-12-18).
+
+    "mistral-small4" (Mistral Small 4): the effort is none or high, none
+    when nothing is said, any other refused; written as [MODEL_SETTINGS]
+    before the first user's turn; an answer's reasoning_content written as
+    [THINK]...[/THINK] before its words; no answer begun by the template;
+    enable_thinking and thinking read nowhere.
+
+    "glm5" (GLM-5 to GLM-5.3): low or high, and max for anything else or
+    nothing; the prompt always opens the thinking.
+
+    "gpt-oss": any effort, medium when nothing is said, written into the
+    system message.
+
+    "qwen3.5" (Qwen3.5 and on): read only when enable_thinking is not
+    false; xhigh when nothing is said, medium and low taken, any other
+    refused."""
+
+    def __init__(self, kind: str):
+        super().__init__("mistral" if kind == "mistral-small4" else "glm")
+        self.kind = kind
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=None, thinking=None, **more):
+        effort = more.pop("reasoning_effort", None)
+        if more:
+            raise TypeError(f"not a name this stand-in reads: {sorted(more)}")
+        out, settings = [], ""
+        if self.kind == "mistral-small4":
+            effort = "none" if effort is None else effort
+            if effort not in ("none", "high"):
+                raise ValueError('reasoning_effort must be either "none" or "high"')
+            settings = '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]'
+        elif self.kind == "glm5":
+            out.append("<|system|>Reasoning Effort: " + (effort if effort in ("low", "high") else "max").capitalize())
+        elif self.kind == "gpt-oss":
+            out.append("<|system|>Reasoning: " + ("medium" if effort is None else effort) + "\n\n")
+        elif self.kind == "qwen3.5" and enable_thinking is not False:
+            effort = "xhigh" if effort is None else effort
+            if effort not in ("xhigh", "medium", "low"):
+                raise ValueError("Unexpected reasoning effort " + effort)
+            out.append("<|system|>Reasoning effort is set to " + effort + ".")
+        for m in messages:
+            if m["role"] == "assistant":
+                think = m.get("reasoning_content")
+                body = ("[THINK]" + think + "[/THINK]" if think and self.kind == "mistral-small4" else "") + (m.get("content") or "")
+                out.append(("" if self.kind == "mistral-small4" else "<|assistant|>") + body + (self.calls(m["tool_calls"]) if m.get("tool_calls") else "") + "<eos>")
+            else:
+                out.append(settings + "[INST]" + (m.get("content") or "") + "[/INST]" if self.kind == "mistral-small4" else "<|user|>" + (m.get("content") or ""))
+                settings = ""
+        if add_generation_prompt and self.kind != "mistral-small4":
+            out.append("<|assistant|>" + ("<think>" if self.kind == "glm5" else "<think>\n" if self.kind == "qwen3.5" and enable_thinking is not False else ""))
+        return "".join(out)
+
+
+class HarmonyTok(FormTok):
+    """A stand-in for gpt-oss's chat template, its lines on an assistant's
+    turn followed as read at its revision on 2026-12-18: a turn of calls is
+    written with one text before its call, the turn's words or its
+    thinking, as its analysis, and only where no later turn is a final
+    answer; a turn that holds both is refused; a final answer's thinking
+    is written only for a chat's last turn. As transformers does before a
+    template reads a chat (5.26), an answer's reasoning_content is the
+    turn's thinking."""
+
+    def __init__(self):
+        super().__init__("harmony")
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, enable_thinking=False, thinking=False):
+        analysis = lambda text: T.H_START + "assistant" + T.H_CHANNEL + "analysis" + T.H_MESSAGE + text + T.H_END  # noqa: E731
+        out = []
+        for n, m in enumerate(messages):
+            m = {k: v for k, v in m.items() if v is not None}
+            think = m.get("reasoning_content")
+            if m["role"] == "assistant" and "tool_calls" in m:
+                final_later = any(x["role"] == "assistant" and x.get("tool_calls") is None for x in messages[n + 1:])
+                if m.get("content") and think:
+                    raise ValueError("Cannot pass both content and thinking in an assistant message with tool calls! Put the analysis message in one or the other, but not both.")
+                if (m.get("content") or think) and not final_later:
+                    out.append(analysis(m.get("content") or think))
+                c = m["tool_calls"][0]["function"]
+                out.append(f"{T.H_START}assistant to=functions.{c['name']}{T.H_CHANNEL}commentary json{T.H_MESSAGE}{json.dumps(c['arguments'])}<|call|>")
+            elif m["role"] == "assistant":
+                last = n == len(messages) - 1 and not add_generation_prompt
+                out.append((analysis(think) if think and last else "") + T.H_START + "assistant" + T.H_CHANNEL + "final" + T.H_MESSAGE + m["content"] + ("<eos>" if last else T.H_END))
+            elif m["role"] == "tool":
+                out.append(f"{T.H_START}functions.tool to=assistant{T.H_CHANNEL}commentary{T.H_MESSAGE}{json.dumps(m['content'])}{T.H_END}")
+            else:
+                out.append(T.H_START + m["role"] + T.H_MESSAGE + (m.get("content") or "") + T.H_END)
+        if add_generation_prompt:
+            out.append(T.H_START + "assistant")
+        return "".join(out)
+
+
 class CallFormTests(unittest.TestCase):
     """Each family's call form, written as its own chat template writes it
     (read at their revisions, 2026-12-18), read back as the same call."""
@@ -1274,8 +1370,10 @@ class CallFormTests(unittest.TestCase):
         two = texts["qwen"] + "\n" + texts["qwen"] + "\nDone."
         read = T.read_answer(two, [WAIT])
         self.assertEqual((self.args(read), read["reasoning"], read["content"]), (want * 2, None, "Done."))
+        # (The words before a thinking the model opened itself are its
+        # words too: they were dropped until Train your AI session 27.)
         read = T.read_answer("Sure.\n<think>\nmaybe <tool_call> later\n</think>\nThe answer is 4.", [WAIT])
-        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["unfinished"]), ("maybe <tool_call> later", "The answer is 4.", [], False))
+        self.assertEqual((read["reasoning"], read["content"], read["tool_calls"], read["unfinished"]), ("maybe <tool_call> later", "Sure.\n\nThe answer is 4.", [], False))
         # An opening of the thinking that stands inside the arguments opens
         # none: the call is read whole.
         read = T.read_answer('<tool_call>\n{"name": "wait", "arguments": {"reason": "write <think>x</think> there"}}\n</tool_call>', [WAIT])
@@ -1449,6 +1547,285 @@ class CallFormTests(unittest.TestCase):
         self.assertTrue(ex["prompt"].endswith("<think>\n") and ex["completion"].startswith("\n</think>\n\n" + T.DS_CALLS_OPEN), ex)
         read = served(tok, ex, [WAIT])
         self.assertEqual((read["reasoning"], self.args(read), read["content"]), (None, [("wait", {"reason": "close with </think> here"})], ""))
+
+    def test_a_template_is_asked_to_think_the_way_it_takes_its_switch(self):
+        # Train your AI session 27. Mistral Small 4's template names its
+        # thinking switch reasoning_effort (none, or high), so "thinking":
+        # true did nothing on it: a chat asked to think was written with
+        # none, the same prompt as a chat not asked.
+        from door import rows as R
+        user = [{"role": "user", "content": "BTC moved 2%."}]
+        tok = EffortTok("mistral-small4")
+        render = T.template_render(tok)
+        self.assertEqual(render.think_switch, T.BY_EFFORT)
+        self.assertEqual(render(user, None, True, True), '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]BTC moved 2%.[/INST]')
+        self.assertEqual(render(user, None, True), '[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]BTC moved 2%.[/INST]',
+                         "a chat not asked to think is written as before")
+        self.assertEqual(render(user, None, True), tok.apply_chat_template(T.template_messages(user), add_generation_prompt=True, enable_thinking=False))
+        # A row that carries its thinking is learned after the prompt of a
+        # chat asked to think, as it is served, and read back; a row that
+        # carries none after the prompt of a chat not asked.
+        reader = T.reader_for(tok, render, {tok.eos_token_id})
+        self.assertEqual(reader.form, "mistral")
+        for row in ({"prompt": "BTC moved 2%.", "completion": "<think>\nFunding is high.\n</think>\n\nZEBRA wait."},
+                    {"messages": user + [{"role": "assistant", "content": "ZEBRA wait.", "reasoning_content": "Funding is high."}]}):
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True, True), "completion": "[THINK]Funding is high.[/THINK]ZEBRA wait.<eos>"})
+            ids = T.answer_ids(tok, ex["prompt"], ex["completion"], {tok.eos_token_id})
+            read = reader.read(reader.text(ids), [], reader.opened(ex["prompt"]), True, reader.closed(ex["prompt"]))
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "ZEBRA wait."))
+        [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": "ZEBRA wait."}], render)
+        self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "ZEBRA wait.<eos>"})
+
+        # An effort that means something else is never said: GLM-5's is
+        # max when nothing is said (high would lower it), gpt-oss's medium,
+        # and Qwen3.5's refuses "high" (its switch is enable_thinking).
+        for kind, switch in (("glm5", None), ("gpt-oss", None), ("qwen3.5", T.BY_NAME)):
+            tok = EffortTok(kind)
+            render = T.template_render(tok)
+            self.assertEqual(render.think_switch, switch, kind)
+            self.assertEqual(render(user, None, True, True), tok.apply_chat_template(T.template_messages(user), add_generation_prompt=True, enable_thinking=True, thinking=True), kind)
+            self.assertEqual(render(user, None, True), tok.apply_chat_template(T.template_messages(user), add_generation_prompt=True, enable_thinking=False), kind)
+        self.assertIn("Effort: Max", T.template_render(EffortTok("glm5"))(user, None, True, True))
+        # The two names every chat asked to think is written with, found
+        # as before; a template with no switch at all; one that refuses.
+        self.assertEqual(T.template_render(DeepSeekTok("v3.1")).think_switch, T.BY_NAME)
+        self.assertIsNone(T.template_render(DeepSeekTok("r1-0528")).think_switch)
+        self.assertIsNone(T.template_render(FormTok("glm")).think_switch)
+
+        class Refuses(FormTok):
+            def apply_chat_template(self, *a, **k):
+                raise ValueError("no chat is written")
+        self.assertIsNone(T.think_switch(Refuses("glm")))
+
+        # A template that writes the day into its prompt, the day changing
+        # between two writings: written again, not taken for a switch.
+        class Dated(EffortTok):
+            n = 0
+
+            def apply_chat_template(self, messages, **k):
+                Dated.n += 1
+                return ("day 1 " if Dated.n < 2 else "day 2 ") + super().apply_chat_template(messages, **k)
+        self.assertEqual(T.think_switch(Dated("mistral-small4")), T.BY_EFFORT)
+
+    def served(self, tok, ex, tools=None):
+        """An example's answer as the serving process reads it."""
+        reader = T.reader_for(tok, T.template_render(tok), {tok.eos_token_id})
+        ids = T.answer_ids(tok, ex["prompt"], ex["completion"], {tok.eos_token_id})
+        return reader.read(reader.text(ids), tools or [], reader.opened(ex["prompt"]), True, reader.closed(ex["prompt"]))
+
+    def test_an_answers_words_that_name_a_close_are_learned_whole(self):
+        # Train your AI session 27. DeepSeek R1's, R1 0528's and R1's
+        # distills' templates cut an answer at its last </think>: a row
+        # whose words name the mark after its thinking was learned without
+        # the words before it.
+        from door import rows as R
+        user = [{"role": "user", "content": "How does a thinking end?"}]
+        words = "The mark </think> ends it, and </think> again."
+        in_words = {"messages": user + [{"role": "assistant", "content": "<think>\nFunding is high.\n</think>\n\n" + words}]}
+        apart = {"messages": user + [{"role": "assistant", "content": words, "reasoning_content": "Funding is high."}]}
+        tok = DeepSeekTok("r1-0528")
+        render = T.template_render(tok)
+        for row in (in_words, apart):
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "<think>\nFunding is high.\n</think>\n\n" + words + "<eos>", "thinking_in_front": True})
+            read = self.served(tok, ex)
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", words))
+        for kind in ("r1", "r1-distill"):
+            tok = DeepSeekTok(kind)
+            for row in (in_words, apart):
+                [ex] = R.chat_examples([row], T.template_render(tok))
+                self.assertEqual(ex["completion"], "Funding is high.\n</think>\n\n" + words + "<eos>", kind)
+                read = self.served(tok, ex)
+                self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", words), kind)
+        # A pair is written the same way.
+        render = T.template_render(DeepSeekTok("r1-0528"))
+        [both] = R.preference_examples([{"prompt": "How does a thinking end?", "chosen": "<think>\nFunding is high.\n</think>\n\n" + words, "rejected": "No idea."}], render)
+        self.assertEqual((both["chosen"], both["rejected"]), ("<think>\nFunding is high.\n</think>\n\n" + words + "<eos>", "No idea.<eos>"))
+        # An earlier answer is still written as the template writes it
+        # when the chat is served: that is the template's own cut.
+        chat = {"messages": in_words["messages"] + [{"role": "user", "content": "And now?"}, {"role": "assistant", "content": "Done."}]}
+        first, second = R.chat_examples([chat], render)
+        self.assertEqual(second["prompt"], render([user[0], {"role": "assistant", "content": words, "reasoning_content": "Funding is high."}, chat["messages"][2]], None, True))
+        self.assertNotIn("The mark", second["prompt"])
+        # Where a template writes an answer's words as they are, nothing
+        # changes; and what follows an empty thinking is the answer's words,
+        # a close they name too (it was learned as a second thinking).
+        plain = T.template_render(FormTok("glm"))
+        [ex] = R.chat_examples([in_words], plain)
+        self.assertEqual(ex["completion"], "<think>\nFunding is high.\n</think>\n\n" + words + "<eos>")
+        [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think>\n\n</think>\n\n" + words}]}], plain)
+        self.assertEqual(ex, {"prompt": plain(user, None, True), "completion": words + "<eos>"})
+        [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think></think>" + words}]}], T.template_render(DeepSeekTok("r1-0528")))
+        self.assertEqual(ex["completion"], words + "<eos>")
+        # The word that hides a close never stays in an example.
+        for kind in ("r1-0528", "r1", "r1-distill", "v3.1"):
+            for row in (in_words, apart):
+                for ex in R.chat_examples([row], T.template_render(DeepSeekTok(kind))):
+                    self.assertNotIn("AGENTGATES", ex["prompt"] + ex["completion"], kind)
+
+    def test_a_thinking_with_no_opening_is_learned_with_one(self):
+        # A row "thinking</think>words", as a model whose prompt opens the
+        # thinking writes one, on a template that writes an answer's words
+        # as they are and whose prompt opens none: it trained as it is,
+        # and a reader with marks of its own (Ministral 3's, Mistral 7B
+        # v0.3's) gave the served answer back whole as words.
+        from door import rows as R
+        user = [{"role": "user", "content": "BTC moved 2%."}]
+        row = {"prompt": "BTC moved 2%.", "completion": "Funding is high.</think>ZEBRA wait."}
+        for form, reads in (("mistral", "start"), ("glm", True)):
+            tok = FormTok(form)
+            render = T.template_render(tok)
+            T.reader_for(tok, render, {tok.eos_token_id})
+            self.assertEqual(render.reads_think_tags, reads)
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True), "completion": "<think>Funding is high.</think>ZEBRA wait.<eos>", "thinking_opened": True}, form)
+            read = self.served(tok, ex)
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "ZEBRA wait."), form)
+            # A later answer of the chat reads the earlier one as the door
+            # gives it back: its words, its thinking apart.
+            chat = {"messages": user + [{"role": "assistant", "content": "Funding is high.</think>ZEBRA wait."}, {"role": "user", "content": "And now?"}, {"role": "assistant", "content": "Done."}]}
+            first, second = R.chat_examples([chat], render)
+            self.assertEqual(second["prompt"], render(user + [{"role": "assistant", "content": "ZEBRA wait."}, chat["messages"][2]], None, True), form)
+            # A pair's answers too.
+            [both] = R.preference_examples([{"prompt": "BTC moved 2%.", "chosen": "Funding is high.</think>I wait.", "rejected": "Buy."}], render)
+            self.assertEqual(both, {"prompt": render(user, None, True), "chosen": "<think>Funding is high.</think>I wait.<eos>", "rejected": "Buy.<eos>", "thinking_opened": True}, form)
+            # A thinking that has its opening is written as the row has it.
+            content = "<think>\nFunding is high.\n</think>\n\nZEBRA wait."
+            [ex] = R.chat_examples([{"prompt": "BTC moved 2%.", "completion": content}], render)
+            self.assertEqual(ex, {"prompt": render(user, None, True), "completion": content + "<eos>"}, form)
+        # On a reader that never reads those marks (gpt-oss's channels),
+        # nothing is put in front.
+        tok = FormTok("glm")
+        render = T.template_render(tok)
+        render.reads_think_tags = False
+        [ex] = R.chat_examples([row], render)
+        self.assertEqual(ex["completion"], "Funding is high.</think>ZEBRA wait.<eos>")
+        # On a prompt that itself opens the thinking, the row's own goes
+        # inside, as before; on R1 0528's, in front, as before.
+        for kind in ("r1", "r1-distill"):
+            [ex] = R.chat_examples([row], T.template_render(DeepSeekTok(kind)))
+            self.assertEqual(ex["completion"], "Funding is high.\n</think>\n\nZEBRA wait.<eos>", kind)
+            self.assertNotIn("thinking_opened", ex)
+        [ex] = R.chat_examples([row], T.template_render(DeepSeekTok("r1-0528")))
+        self.assertEqual(ex["completion"], "<think>\nFunding is high.\n</think>\n\nZEBRA wait.<eos>")
+        self.assertTrue(ex.get("thinking_in_front") and "thinking_opened" not in ex)
+        # A template that writes an answer's thinking itself writes it its
+        # own way, as before.
+        [ex] = R.chat_examples([row], T.template_render(EffortTok("mistral-small4")))
+        self.assertEqual(ex["completion"], "[THINK]Funding is high.[/THINK]ZEBRA wait.<eos>")
+
+    def test_words_before_a_models_own_thinking_are_its_words(self):
+        # The reader dropped what a model wrote before a thinking it opened
+        # itself; an earlier answer of a row followed it.
+        from door import rows as R
+        read = T.read_answer("Sure.\n<think>\nFunding is high.\n</think>\n\nI wait.", [])
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "Sure.\n\nI wait."))
+        call = '<tool_call>\n{"name": "wait", "arguments": {"reason": "quiet"}}\n</tool_call>'
+        read = T.read_answer("Let me look. <think>Funding is high.</think>" + call, [WAIT])
+        self.assertEqual((read["reasoning"], read["content"], self.args(read)), ("Funding is high.", "Let me look.", [("wait", {"reason": "quiet"})]))
+        self.assertEqual(T.read_answer("Sure. <think>Funding is high.</think>", [])["content"], "Sure.")
+        # In Mistral's own marks and Gemma 4's too.
+        read = T.read_answer("Sure. [THINK]Funding is high.[/THINK]I wait.", [], form="mistral")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "Sure.\n\nI wait."))
+        read = T.read_answer("Sure. <|channel>thoughtFunding is high.<channel|>I wait.", [], form="gemma4")
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "Sure.\n\nI wait."))
+        # The call after the thinking is read from what follows the close
+        # alone, as it always was: a form whose call is the whole answer
+        # still reads it.
+        read = T.read_answer('Sure. <think>Funding is high.</think>{"name": "wait", "parameters": {"reason": "quiet"}}', [WAIT], form="llama3")
+        self.assertEqual((read["reasoning"], read["content"], self.args(read)), ("Funding is high.", "Sure.", [("wait", {"reason": "quiet"})]))
+        # Where the prompt opened the thinking, what stands before a second
+        # opening is thinking, read as before.
+        read = T.read_answer("First. <think>Funding is high.</think>I wait.", [], opened=True)
+        self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "I wait."))
+        # split_thinking gives the thinking and the rest, as it always did.
+        self.assertEqual(T.split_thinking("Sure. <think>a</think>b", False), ("a", "b"))
+        self.assertEqual(T.thinking_parts("Sure. <think>a</think>b", False), ("a", "b", "Sure. "))
+        self.assertEqual(T.thinking_parts("<think>a</think>b", False), ("a", "b", ""))
+        # A row's answer of that shape is learned with its thinking first
+        # and then all its words, on every template: the words before the
+        # opening were left out wherever a template writes the thinking
+        # itself or cuts an answer at a close. The serving process reads
+        # what was learned back as that thinking and those words, and an
+        # earlier answer of a row is given back the same way.
+        earlier = {"role": "assistant", "content": "Sure.\n<think>\nFunding is high.\n</think>\n\nI wait."}
+        row = {"prompt": "BTC moved 2%.", "completion": earlier["content"]}
+        for tok, want in ((EffortTok("mistral-small4"), "[THINK]Funding is high.[/THINK]Sure.\n\nI wait.<eos>"),
+                          (FormTok("glm"), "<think>\nFunding is high.\n</think>\n\nSure.\n\nI wait.<eos>"),
+                          (FormTok("mistral"), "<think>\nFunding is high.\n</think>\n\nSure.\n\nI wait.<eos>"),
+                          (DeepSeekTok("r1-0528"), "<think>\nFunding is high.\n</think>\n\nSure.\n\nI wait.<eos>"),
+                          (DeepSeekTok("r1"), "Funding is high.\n</think>\n\nSure.\n\nI wait.<eos>"),
+                          (DeepSeekTok("v3.1"), "Funding is high.</think>Sure.\n\nI wait.<eos>")):
+            render = T.template_render(tok)
+            T.reader_for(tok, render, {tok.eos_token_id})
+            [ex] = R.chat_examples([row], render)
+            self.assertEqual(ex["completion"], want)
+            read = self.served(tok, ex)
+            self.assertEqual((read["reasoning"], read["content"]), ("Funding is high.", "Sure.\n\nI wait."), want)
+            self.assertEqual(R.as_given_back(earlier, render), {"role": "assistant", "content": "Sure.\n\nI wait.", "reasoning_content": "Funding is high."}, want)
+        self.assertEqual(R.as_given_back(earlier), {"role": "assistant", "content": "Sure.\n\nI wait.", "reasoning_content": "Funding is high."})
+
+    def test_a_thinking_given_twice_is_learned_once(self):
+        # A row that gives one thinking in "reasoning_content" and again at
+        # the start of its words was learned with it twice.
+        from door import rows as R
+        user = [{"role": "user", "content": "BTC moved 2%."}]
+        twice = {"role": "assistant", "content": "<think>\nFunding is high.\n</think>\n\nZEBRA wait.", "reasoning_content": "Funding is high."}
+        for tok, want in ((EffortTok("mistral-small4"), "[THINK]Funding is high.[/THINK]ZEBRA wait.<eos>"),
+                          (DeepSeekTok("r1-0528"), "<think>\nFunding is high.\n</think>\n\nZEBRA wait.<eos>"),
+                          (FormTok("glm"), "<think>\nFunding is high.\n</think>\n\nZEBRA wait.<eos>")):
+            render = T.template_render(tok)
+            [ex] = R.chat_examples([{"messages": user + [twice]}], render)
+            self.assertEqual(ex["completion"], want)
+            self.assertEqual(ex["completion"].count("Funding is high."), 1)
+        self.assertEqual(R.as_given_back(twice), {"role": "assistant", "content": "ZEBRA wait.", "reasoning_content": "Funding is high."})
+        # Another thinking in the words than the field's is no copy: left.
+        other = {**twice, "reasoning_content": "Something else."}
+        self.assertEqual(R.as_given_back(other), {**other, "content": other["content"].strip()})
+        # Words that only name the marks, beside a thinking given apart,
+        # are words.
+        named = {"role": "assistant", "content": "Write <think>, then </think>.", "reasoning_content": "Funding is high."}
+        self.assertEqual(R.as_given_back(named), named)
+
+    def test_a_turn_of_calls_with_a_thinking_and_words_goes_to_gpt_oss_as_one_text(self):
+        # gpt-oss's template takes one text beside a turn's calls and
+        # refuses a turn that holds both a thinking and words: the chat
+        # the door itself gave back (reasoning_content, content and a
+        # call) was refused when its caller sent it on, and such a row's
+        # later answers were left out of training.
+        from door import rows as R
+        tok = HarmonyTok()
+        render = T.template_render(tok)
+        self.assertTrue(render.one_text)
+        call = {"id": "c1", "type": "function", "function": {"name": "wait", "arguments": {"reason": "quiet"}}}
+        chat = [{"role": "user", "content": "BTC moved 2%."},
+                {"role": "assistant", "content": "I will wait.", "reasoning_content": "Funding is high.", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": "waited"}]
+        with self.assertRaises(ValueError):
+            tok.apply_chat_template(T.template_messages(chat), add_generation_prompt=True)
+        prompt = render(chat, [WAIT], True)
+        self.assertIn(T.H_CHANNEL + "analysis" + T.H_MESSAGE + "Funding is high.\n\nI will wait." + T.H_END, prompt)
+        # A turn with one of the two is written as before.
+        for turn in ({**chat[1], "content": ""}, {k: v for k, v in chat[1].items() if k != "reasoning_content"}):
+            both = [chat[0], turn, chat[2]]
+            self.assertEqual(render(both, [WAIT], True), tok.apply_chat_template(T.template_messages(both), tools=[WAIT], add_generation_prompt=True))
+        # Such a turn trains (the template refused it). The words after
+        # the tool's answer are left out, as on every chat with tools on
+        # this template: it writes an earlier turn's analysis only where no
+        # final answer follows, so the chat before them is written another
+        # way once they follow.
+        row = {"messages": chat + [{"role": "assistant", "content": "Done."}], "tools": [WAIT]}
+        left = []
+        made = R.chat_examples([row], render, left)
+        self.assertEqual((len(made), [n for n, _ in left]), (1, [1]))
+        self.assertNotIn("Cannot pass both", left[0][1])
+        read = self.served(tok, made[0], [WAIT])
+        self.assertEqual((read["reasoning"], self.args(read)), ("Funding is high.\n\nI will wait.", [("wait", {"reason": "quiet"})]))
+        # A template that takes both is given both, as before.
+        for other in (FormTok("glm"), DeepSeekTok("v3.1"), EffortTok("mistral-small4")):
+            self.assertFalse(T.template_render(other).one_text)
+        self.assertEqual(T.template_messages(chat)[1]["content"], "I will wait.")
 
     def test_a_close_is_read_by_what_the_prompt_and_the_calls_say(self):
         # Train your AI session 26: the cases of a thinking's close that
