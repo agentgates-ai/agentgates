@@ -46,8 +46,11 @@ def main() -> int:
 
     torch.manual_seed(0)
     out: dict = {"bitsandbytes": bnb.__version__}
+    # Every linear layer's output a multiple of 32: bitsandbytes' own CPU
+    # path takes no other (its packing for CPU, `N must be divisible by
+    # block_n`), so the linear attention has 32 value heads of 4.
     config = Qwen3_5MoeTextConfig(vocab_size=512, hidden_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
-                                  linear_num_key_heads=4, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+                                  linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=8, linear_value_head_dim=4,
                                   num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
                                   max_position_embeddings=512)
     full = Qwen3_5MoeForCausalLM(config).to(torch.bfloat16)
@@ -75,8 +78,11 @@ def main() -> int:
         return 1
 
     fourbit.install()
-    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
-    hidden = config.hidden_size
+    # The trainer's settings, but for the shared experts' gate (one output,
+    # which bitsandbytes' CPU path does not take) kept at 16 bits here, on
+    # CPU alone, beside the head as the trainer keeps it.
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16,
+                           llm_int8_skip_modules=["shared_expert_gate", "lm_head"])
     for folder, layout in ((one_folder, "one expert at a time"), (fused_folder, "one tensor a projection")):
         four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
         held, at4 = fourbit.experts_held_at_4_bits(four)
@@ -90,8 +96,29 @@ def main() -> int:
     # `four` is now the model read from the folder of one tensor a
     # projection, `files` that folder's tensors.
 
-    # 3: the layer computes as transformers computes it on those experts.
+    try:
+        problems += computes(four, full, config, out)
+    except Exception as err:  # noqa: BLE001 - said, with the parts before it
+        problems.append(f"3, computing: {type(err).__name__}: {str(err)[:300]}")
+    try:
+        problems += adapter_trains(four, config, out)
+    except Exception as err:  # noqa: BLE001 - said, with the parts before it
+        problems.append(f"4, the adapter: {type(err).__name__}: {str(err)[:300]}")
+    out["ok"] = not problems
+    out["problems"] = problems
+    print(json.dumps(out))
+    return 0 if not problems else 1
+
+
+def computes(four, full, config, out: dict) -> list[str]:
+    """3: the layer computes as transformers computes it on the 16-bit
+    reading of its 4-bit experts, close to the full width's; the whole
+    model reads close to the full width's."""
+    import torch
     from transformers.integrations.moe import grouped_mm_experts_forward
+
+    problems = []
+    hidden = config.hidden_size
 
     experts4 = four.model.layers[1].mlp.experts
     experts16 = full.model.layers[1].mlp.experts
@@ -115,9 +142,16 @@ def main() -> int:
     out["logitsCosine"] = round(cos, 4)
     if not cos > 0.9:
         problems.append(f"the 4-bit model's readings are far from the full width's (cosine {cos:.3f})")
+    return problems
 
-    # 4: the trainer's adapter leaves the experts alone, and trains.
+
+def adapter_trains(four, config, out: dict) -> list[str]:
+    """4: the trainer's adapter leaves the experts alone and trains; the
+    experts stay at 4 bits."""
+    import torch
     from peft import get_peft_model, prepare_model_for_kbit_training
+
+    problems = []
 
     model = prepare_model_for_kbit_training(four, use_gradient_checkpointing=False)
     model = get_peft_model(model, adapter.lora_config(8, 16))
@@ -137,10 +171,7 @@ def main() -> int:
     held, at4 = fourbit.experts_held_at_4_bits(model)
     if at4 != held:
         problems.append("the experts left 4 bits while training")
-    out["ok"] = not problems
-    out["problems"] = problems
-    print(json.dumps(out))
-    return 0 if not problems else 1
+    return problems
 
 
 def same_bytes(four, files: dict, config, layout: str) -> list[str]:
