@@ -682,8 +682,7 @@ class Serving:
             # trained in full; the second model's review of Train your AI
             # session 28, second pass).
             base_entry = self.models.entry(target["base"]) if target.get("base") else None
-            experts_four = bool(asked.get("quantize") == "4bit" and base_entry is not None and hub.experts_at_4_bits(base_entry)
-                                and hub.four_bit_problem(base_entry) is None)
+            experts_four = bool(asked.get("quantize") == "4bit" and base_entry is not None and hub.experts_four(base_entry))
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,

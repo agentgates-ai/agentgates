@@ -36,6 +36,7 @@ sys.path.insert(0, str(HERE / "trainer"))
 
 import adapter  # noqa: E402
 import fourbit  # noqa: E402
+from door import hub  # noqa: E402
 
 
 def main() -> int:
@@ -73,8 +74,13 @@ def main() -> int:
             problems.append(f"the folder of {layout} holds {len(fused)} fused tensors")
         if layout == "one expert at a time" and (fused or len(one) != 3 * config.num_hidden_layers):
             problems.append(f"the folder of {layout} holds {len(fused)} fused tensors and {len(one)} of the first expert")
-    if not fourbit.mixture_at_4_bits(json.loads((fused_folder / "config.json").read_text("utf-8"))):
-        print(json.dumps({"ok": False, "why": "architectures.json does not list this mixture's type in fourBitExperts"}))
+    # The door's decision, from the entry it reads for such a model
+    # (door/hub.py read_entry), as a job and the serving spec carry it.
+    saved = json.loads((fused_folder / "config.json").read_text("utf-8"))
+    entry = {"moe": hub.is_moe(saved), "model_type": saved.get("model_type"), "experts": hub.experts_of(saved),
+             "expert_width": hub.expert_width_of(saved), "hidden": hub.text_config(saved).get("hidden_size")}
+    if not hub.experts_four(entry):
+        print(json.dumps({"ok": False, "why": "the door would not make this mixture's experts 4 bits (architectures.json fourBitExperts, or its experts' size)"}))
         return 1
 
     fourbit.install()

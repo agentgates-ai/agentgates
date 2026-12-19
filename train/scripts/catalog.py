@@ -18,6 +18,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+# The door's own rules for a mixture of experts (door/hub.py): what the list
+# says of a model is what the door reads of the same model named by its
+# repository, so the door, the trainer and both serving processes plan it
+# alike.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from door import hub  # noqa: E402
 
 UA = {"User-Agent": "agentgates-train-catalog"}
 HUB = "https://huggingface.co"
@@ -151,22 +159,19 @@ def entry_for(spec: dict) -> dict:
         "vocab": (config.get("text_config") or config).get("vocab_size"), "hidden": (config.get("text_config") or config).get("hidden_size"),
         "layers": (config.get("text_config") or config).get("num_hidden_layers"),
         "bytes": total, "fits": fits, "full_fits": full, "about": spec["about"],
-        # A mixture of experts: adapters take no dropout there (PEFT wraps its
-        # fused experts, and refuses dropout on them).
-        "moe": "moe" in str(config.get("model_type", "")) or "moe" in str((config.get("text_config") or {}).get("model_type", "")),
-        # Its routed experts a layer (the door's hub.py experts_of): spread
-        # across GPUs, the trainer keeps them whole on their GPU when they
-        # divide by the GPUs and its model type keeps them so.
-        "experts": next((v for k in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts")
-                         if isinstance(v := (config.get("text_config") or config).get(k), int) and v > 1), None),
-        # One expert's width (the door's hub.py expert_width_of): how much
-        # room a mixture's experts need at 4 bits, and whether one layer's
-        # tensor stays within what bitsandbytes counts.
-        "expert_width": next((v for k in ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
-                              if isinstance(v := (config.get("text_config") or config).get(k), int) and v > 0), None)
-        if ("moe" in str(config.get("model_type", "")) or "moe" in str((config.get("text_config") or {}).get("model_type", ""))
-            or any(isinstance((config.get("text_config") or config).get(k), int) and (config.get("text_config") or config).get(k) > 1
-                   for k in ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts"))) else None,
+        # A mixture of experts (the door's hub.py is_moe: its config names
+        # routed experts, or its model type says so): adapters take no
+        # dropout there (PEFT wraps its fused experts, and refuses dropout on
+        # them).
+        "moe": hub.is_moe(config),
+        # Its routed experts a layer (hub.py experts_of): spread across GPUs,
+        # the trainer keeps them whole on their GPU when they divide by the
+        # GPUs and its model type keeps them so.
+        "experts": hub.experts_of(config),
+        # One expert's width (hub.py expert_width_of): how much room a
+        # mixture's experts need at 4 bits, and whether one layer's tensor
+        # stays within what bitsandbytes counts.
+        "expert_width": hub.expert_width_of(config) if hub.is_moe(config) else None,
         "files": sorted(files, key=lambda f: f["name"]),
     }
 

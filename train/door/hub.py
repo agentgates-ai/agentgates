@@ -328,6 +328,18 @@ def experts_at_4_bits(entry: dict) -> bool:
     return bool(entry.get("moe")) and entry.get("model_type") in architectures().get("fourBitExperts", ())
 
 
+def experts_four(entry: dict) -> bool:
+    """The door's one decision, from the base model's entry: whether a
+    mixture's experts are made 4 bits wherever its weights are read at 4
+    bits (its type listed, its experts' size known and within what
+    bitsandbytes counts). The job carries it to the trainer (door/jobs.py)
+    and the serving spec to both serving processes (door/serving.py), so
+    none of them reads it from the model's own config, which can name
+    experts a dense model has none of, or write their count as 128.0 (the
+    second model's review of Train your AI session 28, third pass)."""
+    return experts_at_4_bits(entry) and four_bit_problem(entry) is None
+
+
 def experts_layer_values(entry: dict) -> int | None:
     """How many values one layer's experts hold (gate, up and down), or
     None when the entry does not say its experts, their width and the

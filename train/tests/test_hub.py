@@ -204,6 +204,56 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for(entry(40), [24]))
         self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)
 
+    def test_the_door_alone_decides_a_mixtures_experts_at_4_bits_and_the_list_reads_a_mixture_as_the_door_does(self):
+        # One decision, the door's, from the base model's entry: the job
+        # carries it to the trainer, the serving spec to both serving
+        # processes (the second model's review of Train your AI session 28,
+        # third pass: the trainer read it from the model's own config, which
+        # parts from the entry for a count written 128.0 or a listed type
+        # whose name lacks "moe").
+        qwen36 = {"params": 35_951_822_704, "layers": 40, "moe": True, "model_type": "qwen3_5_moe", "experts": 256, "expert_width": 512, "hidden": 2048}
+        self.assertTrue(hub.experts_four(qwen36))
+        self.assertFalse(hub.experts_four({**qwen36, "moe": False}))
+        self.assertFalse(hub.experts_four({**qwen36, "model_type": "qwen3_moe"}))
+        self.assertFalse(hub.experts_four({**qwen36, "expert_width": None}))
+        self.assertFalse(hub.experts_four({**qwen36, "model_type": "mimo_v2_flash", "expert_width": 2048, "hidden": 4096}))
+        # A mixture whose type's name lacks "moe" and whose config writes its
+        # count of experts as 128.0: a mixture to the door, and to the list
+        # built by scripts/catalog.py, which takes the door's rules.
+        gemma = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+                 "text_config": {"model_type": "gemma4_text", "num_experts": 128.0, "moe_intermediate_size": 704, "hidden_size": 2816,
+                                 "num_hidden_layers": 30, "vocab_size": 262144}}
+        self.assertEqual((hub.is_moe(gemma), hub.experts_of(gemma), hub.expert_width_of(gemma)), (True, 128, 704))
+        import importlib.util
+
+        loaded = importlib.util.spec_from_file_location("catalog_under_test", Path(__file__).resolve().parent.parent / "scripts" / "catalog.py")
+        catalog = importlib.util.module_from_spec(loaded)
+        loaded.loader.exec_module(catalog)
+        weights = b"\x03" * 4096
+
+        def listed(config: dict) -> dict:
+            def get(url: str, binary: bool = False):
+                if "/api/models/" in url:
+                    return {"sha": REV, "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 26_000_000_000},
+                            "siblings": [{"rfilename": "config.json", "size": 2, "blobId": blob(b"{}")},
+                                         {"rfilename": "LICENSE", "size": len(LICENSE), "blobId": blob(LICENSE)},
+                                         {"rfilename": "tokenizer.json", "size": 2, "blobId": blob(b"{}")},
+                                         {"rfilename": "model.safetensors", "size": len(weights), "lfs": {"sha256": hashlib.sha256(weights).hexdigest(), "size": len(weights)}}]}
+                if url.endswith("/LICENSE"):
+                    return LICENSE
+                if url.endswith("/config.json"):
+                    return config
+                return None
+            catalog.get = get
+            return catalog.entry_for({"id": "m", "repo": "acme/M", "name": "M", "maker": "Acme", "about": "a test model"})
+
+        e = listed(gemma)
+        self.assertEqual((e["moe"], e["experts"], e["expert_width"]), (True, 128, 704))
+        self.assertTrue(hub.experts_four({**e, "hidden": 2816}))
+        dense = listed(CONFIG)
+        self.assertEqual((dense["moe"], dense["experts"], dense["expert_width"]), (False, None, None))
+        self.assertFalse(hub.experts_four(dense))
+
     def test_a_mixture_spread_keeps_its_experts_whole_or_counts_them_gathered(self):
         # Spread across GPUs, a mixture whose experts stay whole on their GPU
         # (its model type keeps them so, its experts divide by the GPUs)

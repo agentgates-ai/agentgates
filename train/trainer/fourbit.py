@@ -45,50 +45,13 @@ MAX_VALUES = 2**31 - 1
 # one linear layer). Matched as transformers matches modules it does not
 # convert (a module name's end, or a pattern from its start).
 KEEP_16 = ("shared_expert_gate", "router.proj", "mlp.gate", "router")
+# Whether a model's experts are made 4 bits is the door's decision alone
+# (door/hub.py experts_four), carried in the trainer's job and in the
+# serving spec: nothing here reads it from a model's config.
 
 
 # The keys a model's config names its routed experts by (door/hub.py's).
 EXPERT_KEYS = ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts")
-
-
-def _get(config, key):
-    return config.get(key) if isinstance(config, dict) else getattr(config, key, None)
-
-
-def is_mixture_config(text_config) -> bool:
-    """Whether a model's text config (a dict, or transformers' config) is a
-    mixture of experts."""
-    for key in EXPERT_KEYS:
-        value = _get(text_config, key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
-            return True
-    return "moe" in str(_get(text_config, "model_type") or "").lower()
-
-
-def mixture_at_4_bits(config: dict) -> bool:
-    """Whether a model (its own config.json as a dict, as its folder holds
-    it: a config class's defaults can name experts a dense model has none
-    of) is a mixture whose experts the image reads at 4 bits: its model type
-    in architectures.json's `fourBitExperts`, the door's own rule
-    (door/hub.py experts_at_4_bits)."""
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-    if not is_mixture_config(text):
-        return False
-    from door import hub
-
-    return str(config.get("model_type")) in set(hub.architectures().get("fourBitExperts", ()))
-
-
-def read_config(folder) -> dict:
-    """A model folder's own config.json ({} where it holds none)."""
-    import json
-    from pathlib import Path
-
-    try:
-        config = json.loads((Path(folder) / "config.json").read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return config if isinstance(config, dict) else {}
 
 
 def is_expert_param(module, name: str) -> bool:

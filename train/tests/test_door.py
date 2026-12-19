@@ -1457,6 +1457,14 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4, "gradient_checkpointing": False}})
         self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
         self.assertIn('"gradient_checkpointing"', body["error"])
+        # The trainer is told the door's decision with the job, from the
+        # entry the job was planned on: its experts made 4 bits, though the
+        # model's own config.json (a toy's) names no experts (Train your AI
+        # session 29: the trainer reads it from no config).
+        job = self.wait_state(self.post_json("/jobs", {**spec, "settings": {"bits": 4}})[1]["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual((told["bits"], told["experts_four"]), (4, True))
         for k in ("model_type", "experts", "expert_width", "hidden"):
             catalog["models"][0].pop(k)
         # Asked where full width fits (its list's H200): 4 bits on one GPU,
@@ -1469,7 +1477,7 @@ class DoorTests(DoorCase):
         job = self.wait_state(self.post_json("/jobs", {**spec, "settings": {"bits": 4}})[1]["job"]["id"])
         self.assertEqual(job["state"], "done", job)
         told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
-        self.assertEqual((told["bits"], told["settings"]["bits"]), (4, 4))
+        self.assertEqual((told["bits"], told["settings"]["bits"], told["experts_four"]), (4, 4, False))
         log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
         self.assertIn("its weights are read at 4 bits to train an adapter on one GPU, about 6.0 GB", log)
 
@@ -1539,6 +1547,13 @@ class DoorTests(DoorCase):
         status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"lora_dropout": 0.1}})
         self.assertEqual((status, body["code"]), (400, "bad_setting"))
         self.assertEqual(self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"lora_dropout": 0}})[0], 200)
+        # At full width, a mixture whose experts the image reads at 4 bits is
+        # trained with its experts as they are: the job says so.
+        self.door.models.catalog["models"][0].update(model_type="qwen3_5_moe", experts=8, expert_width=64, hidden=128)
+        job = self.wait_state(self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"lora_dropout": 0}})[1]["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual((told["bits"], told["experts_four"]), (16, False))
 
     def test_a_full_disk_never_shuts_the_owner_out(self):
         from door.server import Nonces

@@ -762,10 +762,13 @@ def main(job_path: str) -> None:
                                           bnb_4bit_compute_dtype=torch.bfloat16)
     # A mixture of experts at 4 bits (fourbit.py): its experts made 4 bits as
     # they load, the way the engine makes them from the same files, where
-    # transformers' 4 bits would keep them at 16. The door plans 4 bits for
-    # a mixture only where architectures.json lists its type.
+    # transformers' 4 bits would keep them at 16. The door decides it, from
+    # the base model's entry it planned the job on, and the job carries it
+    # (door/hub.py experts_four): the decision both serving processes follow,
+    # never read again here from the model's own config, which could part
+    # from the plan and run a paid job out of memory.
     experts_four = False
-    if bits == 4 and fourbit.mixture_at_4_bits(fourbit.read_config(job["base"]["path"])):
+    if bits == 4 and job.get("experts_four") is True:
         fourbit.install()
         experts_four = True
         # Each layer's experts are read back to 16 bits as it computes:

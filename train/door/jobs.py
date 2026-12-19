@@ -642,6 +642,11 @@ class Jobs:
                 "bits": (job.get("parallel") or {}).get("bits") or 16,
                 # At 4 bits: about the longest row the GPU holds beside the weights.
                 **({"tokens": (job.get("parallel") or {}).get("tokens")} if (job.get("parallel") or {}).get("tokens") else {}),
+                # At 4 bits, whether a mixture's experts are made 4 bits too:
+                # the door's decision from the entry it planned the job on
+                # (door/hub.py experts_four), the one both serving processes
+                # follow; the trainer never decides it from the model's config.
+                "experts_four": bool(job["base"] and (job.get("parallel") or {}).get("bits") == 4 and hub.experts_four(entry)),
                 "image": self.version,
                 "from": job.get("from"),
             }
