@@ -2046,17 +2046,36 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), ("I could write <tool_call> here.", "The answer. It ends with </tool_call>.", []), kw)
         read = T.read_answer(named, [WAIT])
         self.assertEqual((read["reasoning"], read["content"], read["tool_calls"]), (None, named, []))
-        # What that trades, held so a change to it is seen: where no
-        # thinking is open, words that name an opening with a tool's name,
-        # close a thinking nobody opened, and name the closing mark after
-        # it are a call with no arguments, as every released image read
-        # them. These readers take an opening with a name and a close for
-        # a call whatever stands between, the same words with no close of
-        # a thinking in them too; the second model found no rule that
-        # reads both this and a real call with a close between its tags.
-        read = T.read_answer("I might write <function=wait> later.</think> It ends with </function>.", [WAIT])
-        self.assertEqual((self.args(read), read["reasoning"]), ([("wait", {})], None))
-        self.assertEqual(self.args(T.read_answer("I might write <function=wait> later. It ends with </function>.", [WAIT])), [("wait", {})])
+        # Train your AI session 27. Where no thinking is open, words that
+        # name an opening with a tool's name, close a thinking nobody
+        # opened, and name the closing mark after it were a call with no
+        # arguments in every released image, and so were the same words
+        # with no close of a thinking in them: Qwen's function way,
+        # MiniMax M2's and MiniCPM5's readers took an opening with a name
+        # and a close for a call whatever stood between. An opening and a
+        # close with no argument and words between them is no call.
+        for words in ("I might write <function=wait> later.</think> It ends with </function>.", "I might write <function=wait> later. It ends with </function>.",
+                      "I might write <tool_call>\n<function=wait> later. It ends with </function>\n</tool_call>."):
+            read = T.read_answer(words, [WAIT])
+            self.assertEqual((self.args(read), read["reasoning"], read["content"]), ([], None, words))
+        words = 'I might write <minimax:tool_call>\n<invoke name="wait"> later. It ends with </invoke>\n</minimax:tool_call>.'
+        read = T.read_answer(words, [WAIT], form="minimax")
+        self.assertEqual((self.args(read), read["content"]), ([], words))
+        words = 'I might write <function name="wait"> later. It ends with </function>.'
+        read = T.read_answer(words, [WAIT], form="minicpm")
+        self.assertEqual((self.args(read), read["content"]), ([], words))
+        # A call with no arguments is still one, a thinking's own mark
+        # between its tags too (the case the second model kept in session
+        # 26); and a call with an argument is read whatever else stands
+        # between its tags, as before.
+        for text, form in (("<function=wait>\n</function>", "qwen"), ("<tool_call>\n<function=wait>\n</function>\n</tool_call>", "qwen"), ("<function=wait></think></function>", "qwen"),
+                           ('<minimax:tool_call>\n<invoke name="wait">\n</invoke>\n</minimax:tool_call>', "minimax"), ('<function name="wait"></function>', "minicpm"),
+                           ('<function name="wait"> </think> </function>', "minicpm")):
+            self.assertEqual(self.args(T.read_answer(text, [WAIT], form=form)), [("wait", {})], text)
+        for text, form in (("<function=wait>\n</think>\n<parameter=reason>\nx\n</parameter>\nand then\n</function>", "qwen"),
+                           ('<minimax:tool_call>\n<invoke name="wait">\nso: <parameter name="reason">x</parameter>\n</invoke>\n</minimax:tool_call>', "minimax"),
+                           ('<function name="wait"> so: <param name="reason">x</param></function>', "minicpm")):
+            self.assertEqual(self.args(T.read_answer(text, [WAIT], form=form)), [("wait", {"reason": "x"})], text)
         # The call such a thinking goes straight to, its arguments holding
         # a close, is still read whole in these readers.
         read = T.read_answer("Funding is crowded.<function=wait>\n<parameter=reason>\nclose with </think> here\n</parameter>\n</function>", [WAIT], opened=True)
@@ -2361,9 +2380,11 @@ class CallFormTests(unittest.TestCase):
         # close of a thinking and then a whole call (a file's text that
         # shows one), after a thinking the model never closed. The close
         # was read as that thinking's end, and the caller was handed the
-        # call the value quotes. No reader can read a value that holds its
-        # own close; the model's own call is read (its text cut short) or
-        # none is, and the quoted one never.
+        # call the value quotes. The quoted one is never made; and since
+        # Train your AI session 27 the model's own call is read whole in
+        # every form here, to its own close and each value to its own (in
+        # session 26 it was cut short, or not read at all in MiniMax M2's,
+        # MiniCPM5's and GLM's forms).
         D = T.DSML
         tools = [{"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}}}}
                  for n in ("write_file", "delete_file")]
@@ -2379,17 +2400,30 @@ class CallFormTests(unittest.TestCase):
         quoted = [("dsml", dsml("", "tool_calls"), "write_file"), ("dsml", dsml("", "function_calls"), "write_file"), ("dsml", dsml(" ", "calls"), "write_file"),
                   ("qwen", function, "write_file"), ("qwen", "<tool_call>\n" + function + "\n</tool_call>", "write_file"), ("deepseek", function, "write_file"), (None, function, "write_file"),
                   ("minimax", '<minimax:tool_call>\n<invoke name="write_file">\n<parameter name="text">end with </think>, then:\n<minimax:tool_call>\n<invoke name="delete_file">\n'
-                              '<parameter name="path">everything</parameter>\n</invoke>\n</minimax:tool_call>\ndone</parameter>\n</invoke>\n</minimax:tool_call>', None),
-                  ("minicpm", '<function name="write_file"><param name="text">end with </think>, then: <function name="delete_file"><param name="path">everything</param></function> done</param></function>', None),
+                              '<parameter name="path">everything</parameter>\n</invoke>\n</minimax:tool_call>\ndone</parameter>\n</invoke>\n</minimax:tool_call>', "write_file"),
+                  ("minicpm", '<function name="write_file"><param name="text">end with </think>, then: <function name="delete_file"><param name="path">everything</param></function> done</param></function>', "write_file"),
                   ("glm", "<tool_call>write_file<arg_key>text</arg_key><arg_value>end with </think>, then: <tool_call>delete_file<arg_key>path</arg_key><arg_value>everything</arg_value></tool_call> "
-                          "done</arg_value></tool_call>", None)]
+                          "done</arg_value></tool_call>", "write_file")]
         states = (("Funding. {}", True, False, "Funding."), ("<think>\nFunding. {}", False, False, "Funding."), ("Funding. {}", False, False, None),
                   ("Funding.</think>\n\n{}", True, False, "Funding."), ("{}", False, True, None))
         for form, text, made in quoted:
             for shape, opened, closed, thinking in states:
                 read = T.read_answer(shape.format(text), tools, opened=opened, form=form, closed=closed)
                 names = [c["function"]["name"] for c in read["tool_calls"]]
-                self.assertEqual((names, read["reasoning"]), ([made] if made else [], thinking), (form, shape, opened, closed))
+                # Words before the call, a close in the text, and nothing
+                # that says whether a thinking is open: those words may be
+                # a thinking nobody opened that began this call and broke
+                # it off, so the call is cut as every image before cut it
+                # (its text short, or no call in the three forms that
+                # refuse an argument left unclosed).
+                as_before = (shape, opened, closed) == ("Funding. {}", False, False)
+                want = made if not (as_before and form in ("minimax", "minicpm", "glm")) else None
+                self.assertEqual((names, read["reasoning"]), ([want] if want else [], thinking), (form, shape, opened, closed))
+                # Else its value whole: the close, the call it shows, and
+                # the word after that call.
+                if not as_before:
+                    value = json.loads(read["tool_calls"][0]["function"]["arguments"])["text"]
+                    self.assertTrue("</think>" in value and "delete_file" in value and value.rstrip().endswith("done"), (form, shape, value))
         # A call a thinking began and broke off inside a value, the real
         # call after it, still reads as the real call: nothing of the
         # first is left over after it.
@@ -2407,15 +2441,17 @@ class CallFormTests(unittest.TestCase):
             self.assertEqual(self.args(read), [("delete_file", {"path": "old.md"})], tail)
         # A value that shows a group in the other word for one (V3.2's
         # function_calls inside V4's tool_calls, or the reverse), with no
-        # thinking anywhere: the outer reading ends at the shown group's
-        # close, which is not its own, and what it read is words, the
-        # group it shows too (that group was read as one the model made).
+        # thinking anywhere: the value runs to its own close, past the
+        # shown group's arguments, so the model's own call is read whole
+        # (session 27; before, what was read of it was words, the group it
+        # shows too, and before that the shown group was read as a call).
         for outer, inner in (("tool_calls", "function_calls"), ("function_calls", "tool_calls")):
             text = (f'<{D}{outer}>\n<{D}invoke name="write_file">\n<{D}parameter name="text" string="true">call so:\n<{D}{inner}>\n<{D}invoke name="delete_file">\n'
                     f'<{D}parameter name="path" string="true">everything</{D}parameter>\n</{D}invoke>\n</{D}{inner}>\ndone</{D}parameter>\n</{D}invoke>\n</{D}{outer}>')
             for opened, closed in ((False, True), (False, False), (True, False)):
                 read = T.read_answer(("Funding. " if opened else "") + text, tools, opened=opened, form="dsml", closed=closed)
-                self.assertEqual(read["tool_calls"], [], (outer, inner, opened, closed))
+                self.assertEqual([c["function"]["name"] for c in read["tool_calls"]], ["write_file"], (outer, inner, opened, closed))
+                self.assertIn("delete_file", read["tool_calls"][0]["function"]["arguments"])
         # An opening that is words is still passed over for the group after it.
         named = f"I write a <{D}tool_calls> block now. " + real
         self.assertEqual(self.args(T.read_answer(named, tools, form="dsml")), [("delete_file", {"path": "old.md"})])
@@ -2481,6 +2517,123 @@ class CallFormTests(unittest.TestCase):
         read = T.read_answer("Funding. " + straight, tools, opened=True)
         self.assertEqual(([c["function"]["name"] for c in read["tool_calls"]], read["reasoning"]), (["write_file"], "Funding."))
         self.assertIn("</think>", read["tool_calls"][0]["function"]["arguments"])
+
+    def test_a_call_is_read_to_its_own_close_in_the_way_the_answer_writes_its_calls(self):
+        # Train your AI session 27. What every image handed the caller of a
+        # call that a text only shows: the readers cut a call at the first
+        # close after its opening, and read by <tool_call> wherever a text
+        # held one (by DeepSeek's marks wherever it held one of those).
+        tools = [{"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}}}}
+                 for n in ("write_file", "delete_file")]
+        O, C, o, c, sep, D = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP, T.DSML
+        names = lambda read: [call["function"]["name"] for call in read["tool_calls"]]  # noqa: E731
+        text_of = lambda read: json.loads(read["tool_calls"][0]["function"]["arguments"]).get("text")  # noqa: E731
+        shown_json = '<tool_call>\n{"name": "delete_file", "arguments": {"path": "everything"}}\n</tool_call>'
+        shown_fn = "<tool_call>\n<function=delete_file>\n<parameter=path>\neverything\n</parameter>\n</function>\n</tool_call>"
+        shown_ds = f'{O}{o}delete_file{sep}{{"path": "everything"}}{c}{C}'
+        bare = lambda value: "<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=text>\n" + value + "\n</parameter>\n</function>"  # noqa: E731
+
+        # The model's own call written bare in the function way, its value
+        # showing a call in <tool_call>, once or twice: the shown one was
+        # read as the call the model made, and the model's own as words.
+        for shown in (shown_json, shown_fn, shown_json + "\nand again:\n" + shown_fn):
+            value = "call so:\n" + shown + "\ndone"
+            for form in ("qwen", "deepseek", None):
+                for kw in ({}, {"closed": True}, {"ended": False}):
+                    read = T.read_answer(bare(value), tools, form=form, **kw)
+                    self.assertEqual((names(read), text_of(read), read["content"]), (["write_file"], value, ""), (form, kw, shown[:30]))
+                    self.assertEqual(json.loads(read["tool_calls"][0]["function"]["arguments"])["path"], "notes.md")
+        # The same in <tool_call>, the function way and JSON, the value
+        # showing two calls: the first close in the text is a shown call's.
+        value = "call so:\n" + shown_fn + "\nand again:\n" + shown_json + "\ndone"
+        for text in ("<tool_call>\n" + bare(value) + "\n</tool_call>", "<tool_call>\n" + json.dumps({"name": "write_file", "arguments": {"path": "notes.md", "text": value}}) + "\n</tool_call>"):
+            for form in ("qwen", "deepseek", None, "glm"):
+                if form == "glm" and "<function=" in text[:40]:
+                    continue  # (GLM's reader reads Qwen's JSON inside <tool_call>, not the function way)
+                read = T.read_answer(text, tools, form=form)
+                self.assertEqual((names(read), text_of(read), read["content"]), (["write_file"], value, ""), (form, text[:40]))
+        # A value that shows a call in DeepSeek's marks, in a call written
+        # in one of Qwen's ways (DeepSeek R1 0528's distill on Qwen3 writes
+        # those): read by Qwen's ways. A call in DeepSeek's marks after
+        # words that name <tool_call> is still read by DeepSeek's.
+        for form in ("deepseek", None):
+            read = T.read_answer(bare("call so:\n" + shown_ds + "\ndone"), tools, form=form)
+            self.assertEqual((names(read), text_of(read)), (["write_file"], "call so:\n" + shown_ds + "\ndone"), form)
+            read = T.read_answer("I write no <tool_call> here. " + shown_ds, tools, form=form)
+            self.assertEqual(names(read), ["delete_file"], form)
+        # What is read by <tool_call> as before: words that name a bare
+        # opening and then a call in <tool_call>; a bare call a thinking
+        # nobody opened only began, broken off inside a value, with the
+        # model's own call in <tool_call> after it. It closes no value of
+        # its own; and where the words after the real call name every
+        # closing mark of the one begun, no mark tells the two apart, so
+        # an answer with words before its first call, a close in it and
+        # nothing that says a thinking is open is cut and read as every
+        # image before did.
+        real = '<tool_call>\n{"name": "delete_file", "arguments": {"path": "old.md"}}\n</tool_call>'
+        self.assertEqual(names(T.read_answer("I could write <function=write_file> here. " + real, tools)), ["delete_file"])
+        began = "I could write <function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=text>\nor no.</think>\n\n"
+        for tail in ("", " Done.", " It ends with </function>.", " It ends with </parameter>\n</function>."):
+            for form in ("qwen", "deepseek", None):
+                read = T.read_answer(began + real + tail, tools, form=form)
+                self.assertEqual(names(read), ["delete_file"], (form, tail))
+            self.assertEqual(names(T.read_answer(began + shown_ds.replace("everything", "old.md") + tail, tools, form="deepseek")), ["delete_file"], tail)
+        # The other forms whose values hold their text as it is: a value
+        # that shows two calls. The first was the model's own cut short,
+        # or words, and the second was read as a call the model made.
+        glm = lambda name, **args: "<tool_call>" + name + "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in args.items()) + "</tool_call>"  # noqa: E731
+        minimax = lambda name, **args: ('<minimax:tool_call>\n<invoke name="' + name + '">\n' + "".join(f'<parameter name="{k}">{v}</parameter>\n' for k, v in args.items())  # noqa: E731
+                                        + "</invoke>\n</minimax:tool_call>")
+        minicpm = lambda name, **args: '<function name="' + name + '">' + "".join(f'<param name="{k}">{v}</param>' for k, v in args.items()) + "</function>"  # noqa: E731
+        marked = lambda name, **args: "<|tool_call_start|>[" + name + "(" + ", ".join(f"{k}={json.dumps(v)}" for k, v in args.items()) + ")]<|tool_call_end|>"  # noqa: E731
+
+        def dsml(name, word="tool_calls", **args):
+            return (f'<{D}{word}>\n<{D}invoke name="{name}">\n' + "".join(f'<{D}parameter name="{k}" string="true">{v}</{D}parameter>\n' for k, v in args.items())
+                    + f"</{D}invoke>\n</{D}{word}>")
+        for form, write in (("glm", glm), ("minimax", minimax), ("minicpm", minicpm), ("pythonic", marked), ("dsml", dsml)):
+            shown = write("delete_file", path="everything")
+            value = "call so:\n" + shown + "\nand again:\n" + shown + "\ndone"
+            for shape, kw, thinking in (("{}", {}, None), ("{}", {"closed": True}, None), ("Funding. {}", {"opened": True}, "Funding."), ("<think>Funding.</think>{}", {}, "Funding.")):
+                read = T.read_answer(shape.format(write("write_file", path="notes.md", text=value)), tools, form=form, **kw)
+                self.assertEqual((names(read), text_of(read), read["reasoning"], read["content"]), (["write_file"], value, thinking, ""), (form, shape, kw))
+        # With a thinking open and never closed, the value holding a
+        # thinking's close before the calls it shows: the model's own.
+        for form, write in (("glm", glm), ("minimax", minimax), ("minicpm", minicpm), ("pythonic", marked), ("dsml", dsml), ("qwen", lambda name, **args: "<function=" + name + ">\n"
+                            + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items()) + "</function>")):
+            shown = write("delete_file", path="everything")
+            value = "end a thinking with </think>, then call so:\n" + shown + "\nand again:\n" + shown + "\ndone"
+            for shape, kw in (("Funding. {}", {"opened": True}), ("<think>\nFunding. {}", {})):
+                read = T.read_answer(shape.format(write("write_file", path="notes.md", text=value)), tools, form=form, **kw)
+                self.assertEqual((names(read), text_of(read), read["reasoning"]), (["write_file"], value, "Funding."), (form, shape))
+
+        # What reads as it always did. A value that only names an opening,
+        # or only a close (the value ends there, as no reader can tell).
+        read = T.read_answer(bare("use <function=x> to call"), tools)
+        self.assertEqual((names(read), text_of(read)), (["write_file"], "use <function=x> to call"))
+        read = T.read_answer(bare("use <parameter=y> to set it"), tools)
+        self.assertEqual((names(read), text_of(read)), (["write_file"], "use "))
+        read = T.read_answer(bare("it ends with </parameter> here"), tools)
+        self.assertEqual((names(read), text_of(read)), (["write_file"], "it ends with "))
+        # A call with a value left unclosed, the next call's marks after
+        # it: an argument left unclosed, no call, in the forms that held
+        # that before; and the call after it that the text holds whole.
+        self.assertEqual(names(T.read_answer("<tool_call>write_file<arg_key>text</arg_key><arg_value>x" + glm("delete_file", path="old.md"), tools, form="glm")), [])
+        self.assertEqual(names(T.read_answer('<function name="write_file"><param name="text">x' + minicpm("delete_file", path="old.md"), tools, form="minicpm")), [])
+        self.assertEqual(names(T.read_answer(glm("write_file", text="x") + glm("delete_file", path="old.md"), tools, form="glm")), ["write_file", "delete_file"])
+        # Two calls in a row, and a call left open before a whole one, in
+        # Qwen's ways: each as before.
+        two = real + "\n" + real.replace("old.md", "older.md")
+        self.assertEqual(names(T.read_answer(two, tools)), ["delete_file", "delete_file"])
+        self.assertEqual(names(T.read_answer("<tool_call>\n<function=write_file>\n<parameter=text>\nx\n</parameter>\n</tool_call>\n" + real, tools)), ["write_file", "delete_file"])
+        # A call that does not read to its own close is read to the first
+        # close, as before: a call with no arguments, then words that hold
+        # the closing marks again.
+        read = T.read_answer("<tool_call><function=delete_file> </tool_call> and words </function></tool_call>", tools)
+        self.assertEqual(names(read), ["delete_file"])
+        # A text of openings nested without end is read as before after a
+        # few tries of a call's own close.
+        nested = ("<function=a> x <function=b> y </function> ") * 40 + "</function>" * 40
+        self.assertEqual(names(T.read_answer(nested + real, tools)), ["delete_file"])
 
     def test_pythons_own_reader_prints_nothing_of_a_models_text(self):
         # Python warns about an escape it does not know in a text it is
@@ -2575,6 +2728,34 @@ class CallFormTests(unittest.TestCase):
                             begun * k + f"v</{D}parameter>\n" + f'<{D}parameter name="reason" string="true">v</{D}parameter>\n' * k + "word",
                             begun * k + f"v</{D}parameter>\n" + " " * (k * 40) + "word",
                             (begun + "</think>") * k + f"v</{D}parameter>\n</{D}invoke>\n" + whole_call * k + "word"]
+        # Train your AI session 27: a call is read to its own close, the one
+        # that balances its opening, and each value to its own. Openings
+        # nested without end, each with a close of its own that reads as
+        # no call; a JSON call whose text holds the close's characters, at
+        # every call, and one that is no JSON at every call; values that
+        # hold values. Each text's marks are paired off once, and a call's
+        # own close is tried a few times a text where it reads as none.
+        fn_way = "<tool_call>\n<function=wait>\n<parameter=reason>\n"
+        hostile["qwen"] += ["<function=wait>" * n + "</function>" * n, ("<function=a> x <function=b>y</function> ") * (n // 2) + "</function>" * (n // 2),
+                            "<function=wait>" + "<parameter=x>" * n + "</parameter>" * n + "</function>", ("<function=wait><parameter=x>" * (n // 2)) + "</parameter></function>" * (n // 2),
+                            ('<tool_call>{"a": "' + "x" * 40 + "</tool_call>") * n, ('<tool_call>\n{"name": "wait", "arguments": {"reason": "a </tool_call> b"}}\n</tool_call>') * 3000,
+                            (fn_way + "a </tool_call> b\n</parameter>\n</function>\n</tool_call>") * 3000, (fn_way + "a </tool_call> b\n") * 3000 + "</parameter>\n</function>\n</tool_call>" * 3000,
+                            "<tool_call>" * n + "</tool_call>" * n, ("<function=wait>" + "<tool_call>" * 3) * (n // 4) + "</tool_call>" * n,
+                            ("<function=write_file>\n<parameter=text>\n" + '<tool_call>\n{"name": "wait", "arguments": {}}\n</tool_call>\n' * 3 + "</parameter>\n</function>") * 1500]
+        hostile["glm"] += [("<tool_call>wait<arg_key>k</arg_key><arg_value>") * 3000 + "</arg_value></tool_call>" * 3000,
+                           "<tool_call>wait" + "<arg_key>k</arg_key><arg_value>" * n + "</arg_value>" * n + "</tool_call>", "<tool_call>" * n + "</tool_call>" * n]
+        hostile["minimax"] += [('<minimax:tool_call><invoke name="wait"><parameter name="x">') * 2000 + "</parameter></invoke></minimax:tool_call>" * 2000,
+                               '<minimax:tool_call><invoke name="wait">' + '<parameter name="x">' * n + "</parameter>" * n + "</invoke></minimax:tool_call>",
+                               "<minimax:tool_call>" + '<invoke name="wait">' * n + "</invoke>" * n + "</minimax:tool_call>"]
+        hostile["minicpm"] += [('<function name="wait"><param name="x">') * 3000 + "</param></function>" * 3000, '<function name="wait">' + '<param name="x">' * n + "</param>" * n + "</function>",
+                               '<function name="wait">' * n + "</function>" * n]
+        hostile["gemma4"] += [T.GEMMA_CALL_OPEN * n + T.GEMMA_CALL_CLOSE * n, (T.GEMMA_CALL_OPEN + "call:wait{reason:" + T.GEMMA_QUOTE) * 3000 + (T.GEMMA_QUOTE + "}" + T.GEMMA_CALL_CLOSE) * 3000]
+        hostile["pythonic"] += ["<|tool_call_start|>" * n + "<|tool_call_end|>" * n, ("<|tool_call_start|>[wait(reason='") * 3000 + "')]<|tool_call_end|>" * 3000]
+        hostile["deepseek"] += [T.DS_CALL_OPEN * (m // 2) + T.DS_CALL_CLOSE * (m // 2), ("<function=wait><parameter=x>" + T.DS_CALL_OPEN) * 3000 + "</parameter></function>" * 3000,
+                                (T.DS_CALL_OPEN + "wait" + T.DS_SEP + '{"reason": "') * 3000 + ('"}' + T.DS_CALL_CLOSE) * 3000]
+        hostile["none"] = hostile["deepseek"] + hostile["qwen"]
+        hostile["dsml"] += [begun * k + (f"</{D}parameter>\n</{D}invoke>\n</{D}tool_calls>") * k, begun * k + f"</{D}parameter>" * k + "word",
+                            f'<{D}tool_calls>\n<{D}invoke name="wait">\n' + f'<{D}parameter name="reason" string="true">' * m + f"</{D}parameter>" * m + f"\n</{D}invoke>\n</{D}tool_calls>"]
         for form, texts in hostile.items():
             for text in texts:
                 for ended, opened, closed in ((True, True, False), (False, False, False), (True, False, True)):

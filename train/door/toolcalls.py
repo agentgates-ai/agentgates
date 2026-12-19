@@ -76,8 +76,21 @@ prompt itself ended with the thinking's close (thinking off on Qwen3's and
 DeepSeek V3.1's templates) the answer begins outside any thinking, and a
 close in its words is words. A close inside a call the form's own reader
 reads is text of that call's arguments; an answer that begins with a call
-holds no thinking (split_thinking). A call cut off by the answer's length
-is no call.
+holds no thinking (split_thinking). Words a model writes before a thinking
+it opened itself are its words. A call cut off by the answer's length is no
+call.
+
+A call is read to its own close, the one that balances its opening, and
+each of its values to its own (_Pairs): a value that shows a whole call (a
+file about tool calls) holds an opening and a close of its own, and a call
+cut at the first close after its opening was the model's own cut short, the
+shown one then read as a call the model made. A call written as JSON runs
+to where its JSON ends. An answer is read in the way its own first call is
+written where the other ways' openings stand only inside its values
+(_qwen_read). Where nothing says a thinking is open and words stand before
+the first call of an answer that holds a close, those words may be a
+thinking that began a call and broke it off: such an answer is cut and
+read as every image before read it (_AS_BEFORE).
 
 Python's standard library only: the door checks requests with it, and the
 serving process reads answers with it.
@@ -87,6 +100,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import contextvars
 import hashlib
 import json
 import keyword
@@ -376,29 +390,18 @@ HELD = "held"
 def _stretches(form, text: str, tools: list):
     """Each stretch of `text` this form's reader takes for a call, left to
     right and one at a time, as (where it opens, where it ends, what it
-    is), cut the way the reader itself cuts them (an opening, then the
-    first close after it). What it is: True, a call; HELD; None, ask the
-    reader (_calls_read); and for the last, an opening never closed: it
-    ends at -1 and is False."""
-    if form.stretches is not None:
-        yield from form.stretches(text, tools)
+    is), cut the way the reader itself cuts them (_block_cuts, _qwen_read:
+    an opening, then its own close or the first after it). What it is:
+    True, a call; HELD; None, ask the reader (_calls_read); and for the
+    last, an opening never closed: it ends at -1 and is False."""
+    if form.stretches is not None or form.cuts is not None:
+        yield from (form.stretches or form.cuts)(text, tools)
         return
-    pair = form.pair(text) if form.pair is not None else None
-    if pair is None:
+    if form.blocks is None:
         return
-    find_open, closer = pair
-    pos = 0
-    while True:
-        at = find_open(text, pos)
-        if at is None:
-            return
-        i, start = at
-        j = text.find(closer, start)
-        if j < 0:
-            yield i, -1, False
-            return
-        pos = j + len(closer)
-        yield i, pos, None
+    opener, closer, parse = form.blocks
+    for i, end, _ in _block_cuts(text, opener, closer, lambda body: parse(body, tools)):
+        yield (i, -1, False) if end < 0 else (i, end, None)
 
 
 def _begins_with(form, text: str, at: int) -> bool:
@@ -587,7 +590,12 @@ def _thinking_close(text: str, at: int, close: str, form, tools: list, begun: bo
                     return at
             elif not _json_spans(text, cur[0], at):
                 calls = _calls_read(form, text[cur[0]:cur[1]], tools)
-                if not any(close in c["function"]["arguments"] for c in calls) or _calls_read(form, text[at + len(close):cur[1]], tools):
+                # (A form whose values are quoted by its own syntax,
+                # Python's: a call that reads with the close in an argument
+                # was written whole around it, whatever its text shows
+                # after the close. One a thinking broke off inside a quoted
+                # value does not read.)
+                if not any(close in c["function"]["arguments"] for c in calls) or (not form.quotes and _calls_read(form, text[at + len(close):cur[1]], tools)):
                     return at
         at = text.find(close, cur[1])
     return -1
@@ -695,7 +703,7 @@ def _split(text: str, opened: bool, think: tuple, form, tools: list, closed: boo
         if not begun:
             # A thinking the model opened itself: its opening stands before
             # the close and before any call.
-            whole = bool(form.starts) and text.lstrip().startswith(form.starts) and (form.pair is None or form.pair(text) is None)
+            whole = bool(form.starts) and text.lstrip().startswith(form.starts) and not any(o in text for o in form.opens)
             first = len(text) - len(text.lstrip()) if whole else _first_call(text, form.opens)
             own = text.find(start)
             begun = 0 <= own < at and (first < 0 or own < first)
@@ -965,9 +973,84 @@ def _text_value(raw: str, schema: dict | None):
     return v
 
 
+# An answer in which a thinking nobody opened may stand: no thinking is
+# known to be open or closed, the text holds a thinking's close, and words
+# stand before its first call (read_answer). Such words may be a thinking
+# that began a call and broke it off, with the model's own call after it,
+# and no mark tells that from a call whose value shows a call: its calls
+# are cut and its way chosen as every image before did (no call's own
+# close, _Pairs; no other way than the first the text holds an opening of,
+# _qwen_read).
+_AS_BEFORE = contextvars.ContextVar("agentgates_calls_cut_as_before", default=False)
+
+
+class _Pairs:
+    """Where one opening mark and its closing mark stand in a text, found
+    once: each opening's own close (`own`: the close that balances it, the
+    marks between the two paired off, so an opening inside is closed by the
+    close nearest after it), and the first opening or close at or after a
+    place. A value that shows a whole call, or a whole argument, holds its
+    marks in pairs: the call's own close is the one that balances its
+    opening, not the first after it. An opening that no close balances has
+    none (words that name an opening and never close it; a call cut short).
+    `opening`: a text, or a pattern (MiniCPM5's)."""
+
+    def __init__(self, text: str, opening, closing: str):
+        if isinstance(opening, str):
+            self.opens, i = [], text.find(opening)
+            while i >= 0:
+                self.opens.append(i)
+                i = text.find(opening, i + len(opening))
+            self.ends = [i + len(opening) for i in self.opens]
+        else:
+            found = [(m.start(), m.end()) for m in opening.finditer(text)]
+            self.opens, self.ends = [a for a, _ in found], [b for _, b in found]
+        self.closes, j = [], text.find(closing)
+        while j >= 0:
+            self.closes.append(j)
+            j = text.find(closing, j + len(closing))
+        self.own: dict[int, int] = {}
+        if _AS_BEFORE.get():
+            return
+        stack, c = [], 0
+        for o in self.opens + [len(text) + 1]:
+            while c < len(self.closes) and self.closes[c] < o:
+                if stack:
+                    self.own[stack.pop()] = self.closes[c]
+                c += 1
+            stack.append(o)
+
+    def first_open(self, pos: int) -> tuple[int, int] | None:
+        """(where the first opening at or after `pos` starts, where it
+        ends), or None."""
+        k = bisect.bisect_left(self.opens, pos)
+        return (self.opens[k], self.ends[k]) if k < len(self.opens) else None
+
+    def first_close(self, pos: int) -> int:
+        k = bisect.bisect_left(self.closes, pos)
+        return self.closes[k] if k < len(self.closes) else -1
+
+    def close_of(self, opening: int, after: int) -> int:
+        """Where the call that opens at `opening` closes: its own close,
+        else the first close at or after `after` (the rule of every image
+        before, which every call with no call shown inside it still reads
+        by), else -1."""
+        own = self.own.get(opening, -1)
+        return own if own >= after else self.first_close(after)
+
+
+def _only_words(text: str) -> bool:
+    """A text holds more than space and a thinking's marks."""
+    return bool(text.replace(THINK_OPEN, "").replace(THINK_CLOSE, "").strip())
+
+
 def read_call(body: str, tools: list) -> dict | None:
     """One call's text (inside <tool_call>), in either of Qwen's forms, or
-    None when it names no function."""
+    None when it names no function. In the function way the call runs to
+    its own </function> (_Pairs), each argument to its own </parameter>. An
+    opening and a close with no argument and words between them is no call
+    (words that name an opening with a tool's name and later a closing
+    mark were read as a call with no arguments)."""
     b = body.strip()
     if b.startswith("{"):
         obj, ok = _json(b)
@@ -977,12 +1060,20 @@ def read_call(body: str, tools: list) -> dict | None:
         if not isinstance(name, str) or not name:
             return None
         return _call(name, _args_of(obj.get("arguments", obj.get("parameters", {}))))
-    m = re.match(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", b, re.S)
-    if not m:
+    if not b.startswith(FUNCTION_OPEN):
         return None
-    name = m.group(1).strip()
+    gt = b.find(">", len(FUNCTION_OPEN))
+    line = b.find("\n", len(FUNCTION_OPEN))
+    if gt <= len(FUNCTION_OPEN) or 0 <= line < gt:
+        return None
+    name = b[len(FUNCTION_OPEN):gt].strip()
+    end = _Pairs(b, FUNCTION_OPEN, FUNCTION_CLOSE).close_of(0, gt + 1)
+    inner = b[gt + 1:len(b) if end < 0 else end]
+    found = _parameters(inner)
+    if not found and _only_words(inner):
+        return None
     params = {}
-    for key, raw in _parameters(m.group(2)):
+    for key, raw in found:
         if raw.startswith("\n"):
             raw = raw[1:]
         if raw.endswith("\n"):
@@ -992,112 +1083,283 @@ def read_call(body: str, tools: list) -> dict | None:
 
 
 def _parameters(body: str) -> list[tuple[str, str]]:
-    """Each <parameter=name>value</parameter> of a call, in order. A value
-    left unclosed ends where the next parameter begins, never swallowing it."""
+    """Each <parameter=name>value</parameter> of a call, in order, a value
+    running to its own close (_Pairs: a value that shows an argument, or a
+    whole call, holds those marks in pairs). A value left unclosed ends
+    where the next parameter begins, never swallowing it."""
     out = []
     pos = 0
+    pairs = _Pairs(body, PARAMETER_OPEN, PARAMETER_CLOSE)
     while True:
-        i = body.find(PARAMETER_OPEN, pos)
-        if i < 0:
+        at = pairs.first_open(pos)
+        if at is None:
             return out
+        i = at[0]
         j = body.find(">", i)
-        if j < 0 or "\n" in body[i:j]:
+        line = body.find("\n", i)
+        if j < 0 or 0 <= line < j:
             return out
         start = j + 1
-        ends = [k for k in (body.find(PARAMETER_CLOSE, start), body.find(PARAMETER_OPEN, start)) if k >= 0]
-        end = min(ends) if ends else len(body)
+        end = pairs.own.get(i, -1)
+        if end < start:
+            nxt = pairs.first_open(start)
+            ends = [k for k in (pairs.first_close(start), nxt[0] if nxt else -1) if k >= 0]
+            end = min(ends) if ends else len(body)
         out.append((body[i + len(PARAMETER_OPEN):j].strip(), body[start:end]))
         pos = end + (len(PARAMETER_CLOSE) if body.startswith(PARAMETER_CLOSE, end) else 0)
 
 
-def read_calls(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
+# How many times in one text a reader tries a call's own close where the
+# call does not read to it and the first close is read again: a text made
+# of openings nested without end is then read as before, in time that
+# grows with the text.
+_OWN_CLOSE_TRIES = 8
+
+
+def _qwen_cuts(text: str, wrapped: bool, fn: _Pairs, tc: _Pairs | None, tools: list):
+    """Each stretch Qwen's reader takes for a call in a text, read by
+    <tool_call> (`wrapped`) or by a bare <function=: (where it opens, where
+    it ends, the call or None), left to right; for the last, an opening
+    never closed, (where it opens, -1, None).
+
+    A call ends at the first close after its opening, as in every image
+    before, but where its own text goes on past that close and reads as a
+    call to there: in the function way, to the </function> that balances
+    its opening (a value that shows a whole call holds one of its own); as
+    JSON, to where the JSON value that begins it ends, when the text up to
+    the first close is no JSON and that value is followed by a close (a
+    text inside it holds the close's own characters). A stretch that does
+    not read as a call to its own close is cut at the first close, and
+    read, as before."""
+    pos, tries = 0, _OWN_CLOSE_TRIES
+    while not wrapped:
+        at = fn.first_open(pos)
+        if at is None:
+            return
+        i = at[0]
+        first = fn.first_close(at[1])
+        if first < 0:
+            yield i, -1, None
+            return
+        own, call = fn.own.get(i, -1), None
+        if own > first and tries > 0:
+            call = read_call(text[i:own + len(FUNCTION_CLOSE)], tools)
+            tries -= call is None
+        j = own if call is not None else first
+        pos = j + len(FUNCTION_CLOSE)
+        yield i, pos, call if call is not None else read_call(text[i:pos], tools)
+    while True:
+        at = tc.first_open(pos)
+        if at is None:
+            return
+        i, start = at
+        first = tc.first_close(start)
+        if first < 0:
+            yield i, -1, None
+            return
+        s = start
+        while s < first and text[s].isspace():
+            s += 1
+        j, call = first, None
+        if text.startswith(FUNCTION_OPEN, s):
+            own = fn.own.get(s, -1)
+            far = tc.first_close(own + len(FUNCTION_CLOSE)) if own > first and tries > 0 else -1
+            if far >= 0:
+                call = read_call(text[start:far], tools)
+                tries -= call is None
+                j = far if call is not None else first
+        elif text.startswith("{", s) and tries > 0 and not _AS_BEFORE.get() and not _json(text[s:first].strip())[1]:
+            got = _json_at(text, s)
+            e = len(text) if got is None or not isinstance(got[0], dict) else got[1]
+            while e < len(text) and text[e].isspace():
+                e += 1
+            if text.startswith(CALL_CLOSE, e):
+                call = read_call(text[start:e], tools)
+                j = e if call is not None else first
+            tries -= call is None
+        pos = j + len(CALL_CLOSE)
+        yield i, pos, call if call is not None else read_call(text[start:j], tools)
+
+
+def _inside(places: list[int], spans: list[tuple[int, int]]) -> bool:
+    """Every place stands inside one of the spans (sorted, apart)."""
+    starts = [a for a, _ in spans]
+    for at in places:
+        k = bisect.bisect_right(starts, at) - 1
+        if k < 0 or at >= spans[k][1]:
+            return False
+    return True
+
+
+def _whole_values(text: str, read: list, fn: _Pairs) -> list[tuple[int, int]]:
+    """Where the values of the calls Qwen's reader read in a text stand,
+    for the calls that are whole by their own marks: a call written as
+    JSON (the JSON value itself: it escapes what it holds); in the function
+    way, each argument's value that its own </parameter> closes, in a call
+    its own </function> closes. What stands there is that value's text. A
+    call the reader made of an opening that closes by some other call's
+    mark (one a thinking began and broke off) has none."""
+    spans = []
+    for i, end, call in read:
+        if call is None or end < 0:
+            continue
+        s = i + len(CALL_OPEN) if text.startswith(CALL_OPEN, i) else i
+        while s < end and text[s].isspace():
+            s += 1
+        if text.startswith("{", s):
+            spans.append((s, end))
+            continue
+        own = fn.own.get(s, -1)
+        if not text.startswith(FUNCTION_OPEN, s) or not s < own < end:
+            continue
+        values = _Pairs(text[s:own], PARAMETER_OPEN, PARAMETER_CLOSE)
+        pos = 0
+        while True:
+            at = values.first_open(pos)
+            if at is None:
+                break
+            close = values.own.get(at[0], -1)
+            if close < 0:
+                break
+            spans.append((s + at[1], s + close))
+            pos = close + len(PARAMETER_CLOSE)
+    return spans
+
+
+def _qwen_read(text: str, tools: list) -> list[tuple]:
+    """Qwen's calls in a text: each stretch its reader takes for a call, as
+    (where it opens, where it ends, the call or None), cut by _qwen_cuts.
+
+    Read by <tool_call> where the text holds one, as in every image
+    before; but by the bare <function= where the answer's first opening is
+    one and every <tool_call> of the text stands inside a value of a call
+    read that way, a call whole by its own marks (_whole_values): the
+    model's own calls are bare there, and a <tool_call> in a value is that
+    value's text (a file that shows a call was read as the call the model
+    made, and the model's own as words). A bare call that a thinking only
+    began, with the model's own call in <tool_call> after it, closes no
+    value of its own: read by <tool_call>, as before."""
+    fn = _Pairs(text, FUNCTION_OPEN, FUNCTION_CLOSE)
+    read = lambda wrapped, tc: list(_qwen_cuts(text, wrapped, fn, tc, tools))  # noqa: E731
+    if CALL_OPEN not in text:
+        return read(False, None)
+    tc = _Pairs(text, CALL_OPEN, CALL_CLOSE)
+    if fn.opens and fn.opens[0] < tc.opens[0] and not _AS_BEFORE.get():
+        bare = read(False, None)
+        spans = _whole_values(text, bare, fn)
+        if spans and _inside(tc.opens, spans):
+            return bare
+    return read(True, tc)
+
+
+def read_calls(text: str, tools: list, ended: bool = True, read: list | None = None) -> tuple[str, list[dict], bool]:
     """Qwen's forms: (the words outside the calls, the calls, whether a call
     was cut off). A call's text that names no function stays in the words.
-    Read as in every image before: a call left unclosed is a cut call."""
-    words, calls = [], []
-    unfinished = False
-    pos = 0
-    wrapped = CALL_OPEN in text
-    opener, closer = (CALL_OPEN, CALL_CLOSE) if wrapped else (FUNCTION_OPEN, FUNCTION_CLOSE)
-    while True:
-        i = text.find(opener, pos)
-        if i < 0:
-            words.append(text[pos:])
-            break
+    A call left unclosed is a cut call, as in every image before. `read`:
+    the text's stretches, where they are read already (_qwen_read)."""
+    words, calls, pos = [], [], 0
+    for i, end, call in _qwen_read(text, tools) if read is None else read:
         words.append(text[pos:i])
-        j = text.find(closer, i + len(opener))
-        if j < 0:
-            unfinished = True
-            break
-        inner = text[i + len(opener):j] if wrapped else text[i:j + len(closer)]
-        call = read_call(inner, tools)
+        if end < 0:
+            return "".join(words).strip(), calls, True
         if call is None:
-            words.append(text[i:j + len(closer)])
+            words.append(text[i:end])
         else:
             calls.append(call)
-        pos = j + len(closer)
-    return "".join(words).strip(), calls, unfinished
+        pos = end
+    words.append(text[pos:])
+    return "".join(words).strip(), calls, False
 
 
-def _find(opener: str):
-    """A form's call opening, found by its text."""
-    def find(text: str, pos: int):
-        i = text.find(opener, pos)
-        return (i, i + len(opener)) if i >= 0 else None
-    return find
+def _qwen_stretches(text: str, tools: list):
+    """How read_calls cuts (_stretches)."""
+    for i, end, _ in _qwen_read(text, tools):
+        yield (i, -1, False) if end < 0 else (i, end, None)
 
 
-def _blocks(text: str, find_open, closer: str, parse, ended: bool) -> tuple[str, list[dict], bool]:
-    """(the words outside the calls, the calls, whether a call was cut off)
-    for a form that writes each call, or a group of them, between an opening
-    (`find_open(text, pos)`: where it starts and ends, or None) and
-    `closer`. `parse(what is between)` gives its calls, or None when it names
-    none: that text then stays in the words. An opening never closed is a
-    call the answer's length cut off; when the model stopped by itself
-    (`ended`), it is the answer's words."""
-    words, calls = [], []
-    pos = 0
+def _block_cuts(text: str, opener, closer: str, parse):
+    """Each stretch a form's reader takes for a call, or a group of calls,
+    between an opening (`opener`: its text, or a pattern) and `closer`:
+    (where it opens, where it ends, its calls or None), left to right; for
+    the last, an opening never closed, (where it opens, -1, None).
+    `parse(what is between)` gives its calls, or None when it names none.
+
+    A stretch ends at the first close after its opening, as in every image
+    before, but where its opening's own close (_Pairs) stands further on
+    and what is between reads as calls to there: a value that shows a
+    whole call holds an opening and a close of its own, and the call the
+    model made was cut at the shown one's close, the shown one then read
+    as a call."""
+    pairs = _Pairs(text, opener, closer)
+    pos, tries = 0, _OWN_CLOSE_TRIES
     while True:
-        at = find_open(text, pos)
+        at = pairs.first_open(pos)
         if at is None:
-            words.append(text[pos:])
-            return "".join(words).strip(), calls, False
+            return
         i, start = at
+        first = pairs.first_close(start)
+        if first < 0:
+            yield i, -1, None
+            return
+        own, got = pairs.own.get(i, -1), None
+        if own > first and tries > 0:
+            got = parse(text[start:own])
+            tries -= not got
+        j = own if got else first
+        pos = j + len(closer)
+        yield i, pos, (got or parse(text[start:j])) or None
+
+
+def _blocks(text: str, opener, closer: str, parse, ended: bool) -> tuple[str, list[dict], bool]:
+    """(the words outside the calls, the calls, whether a call was cut off)
+    for a form that writes each call, or a group of them, between an
+    opening and `closer`, cut by _block_cuts. A stretch that names no call
+    stays in the words. An opening never closed is a call the answer's
+    length cut off; when the model stopped by itself (`ended`), it is the
+    answer's words."""
+    words, calls, pos = [], [], 0
+    for i, end, got in _block_cuts(text, opener, closer, parse):
         words.append(text[pos:i])
-        j = text.find(closer, start)
-        if j < 0:
+        if end < 0:
             if ended:
                 words.append(text[i:])
             return "".join(words).strip(), calls, not ended
-        got = parse(text[start:j])
         if got:
             calls.extend(got)
         else:
-            words.append(text[i:j + len(closer)])
-        pos = j + len(closer)
+            words.append(text[i:end])
+        pos = end
+    words.append(text[pos:])
+    return "".join(words).strip(), calls, False
 
 
-def _tagged(body: str, start, end_tag: str) -> list[tuple[str, str]]:
-    """Each <tag name="NAME">VALUE</tag> of a text, left to right, as
-    (NAME, VALUE): `start` is the text up to the name's first quote, or a
-    pattern for it. Read with str.find: a pattern took minutes on openings
-    left unclosed (Train your AI session 24's review)."""
+def _tagged(body: str, start, end_tag: str) -> tuple[list[tuple[str, str]], bool]:
+    """(each <tag name="NAME">VALUE</tag> of a text, left to right, as
+    (NAME, VALUE); whether every such tag met was whole). `start` is the
+    text up to the name's first quote, or a pattern for it. A value runs
+    to its tag's own close (_Pairs: a value that shows a whole tag of the
+    same kind holds one of its own), else to the first close after it.
+    Read with str.find: a pattern took minutes on openings left unclosed
+    (Train your AI session 24's review)."""
     out, pos = [], 0
+    pairs = _Pairs(body, start, end_tag)
     while True:
-        if isinstance(start, str):
-            i = body.find(start, pos)
-            k = i + len(start)
-        else:
-            m = start.search(body, pos)
-            i, k = (m.start(), m.end()) if m else (-1, -1)
-        if i < 0:
-            return out
+        at = pairs.first_open(pos)
+        if at is None:
+            return out, True
+        i, k = at
         q = body.find('">', k)
         if q < 0:
-            return out
-        e = body.find(end_tag, q + 2)
-        if e < 0:
-            return out
+            return out, False
+        e = pairs.own.get(i, -1)
+        if e < q + 2:
+            # No close of its own: the first close after it, as before, and
+            # a tag of the same kind opened before that close was left
+            # unclosed (one of the two is not whole).
+            e = pairs.first_close(q + 2)
+            inner = pairs.first_open(k)
+            if e < 0 or (inner is not None and inner[0] < e):
+                return out, False
         out.append((body[k:q], body[q + 2:e]))
         pos = e + len(end_tag)
 
@@ -1107,25 +1369,35 @@ def _tagged(body: str, start, end_tag: str) -> list[tuple[str, str]]:
 ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE = "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"
 
 
-def _glm_pairs(body: str) -> list[tuple[str, str]]:
-    """Each <arg_key>key</arg_key><arg_value>value</arg_value>, left to
-    right with str.find: a pattern took minutes on values left unclosed
-    (Train your AI session 24's review: 1,000 of them, 43 seconds)."""
+def _glm_pairs(body: str) -> tuple[list[tuple[str, str]], bool]:
+    """(each <arg_key>key</arg_key><arg_value>value</arg_value>, left to
+    right; whether every key met has its value, closed). A value runs to
+    its own close (_Pairs: a value that shows a whole call holds values of
+    its own), else to the first close after it. Read with str.find: a
+    pattern took minutes on values left unclosed (Train your AI session
+    24's review: 1,000 of them, 43 seconds)."""
     out, pos, n = [], 0, len(body)
+    values = _Pairs(body, ARG_VALUE, ARG_VALUE_CLOSE)
     while True:
         i = body.find(ARG_KEY, pos)
-        j = body.find(ARG_KEY_CLOSE, i + len(ARG_KEY)) if i >= 0 else -1
+        if i < 0:
+            return out, True
+        j = body.find(ARG_KEY_CLOSE, i + len(ARG_KEY))
         if j < 0:
-            return out
+            return out, False
         v = j + len(ARG_KEY_CLOSE)
         while v < n and body[v].isspace():
             v += 1
         if not body.startswith(ARG_VALUE, v):
-            pos = j + len(ARG_KEY_CLOSE)
-            continue
-        e = body.find(ARG_VALUE_CLOSE, v + len(ARG_VALUE))
-        if e < 0:
-            return out
+            return out, False
+        e = values.own.get(v, -1)
+        if e < v:
+            # No close of its own: the first close after it, as before, and
+            # a key that stands before that close has no value of its own
+            # (an argument left unclosed).
+            e = values.first_close(v + len(ARG_VALUE))
+            if e < 0 or 0 <= body.find(ARG_KEY, v, e):
+                return out, False
         out.append((body[i + len(ARG_KEY):j], body[v + len(ARG_VALUE):e]))
         pos = e + len(ARG_VALUE_CLOSE)
 
@@ -1137,8 +1409,8 @@ def _glm_calls(body: str, tools: list) -> list[dict] | None:
         # Qwen's JSON inside <tool_call>, which some GLM models also write.
         call = read_call(body, tools)
         return [call] if call else None
-    pairs = _glm_pairs(body[k:]) if k >= 0 else []
-    if len(pairs) != body.count(ARG_KEY):
+    pairs, whole = _glm_pairs(body[k:]) if k >= 0 else ([], True)
+    if not whole:
         return None  # an argument left unclosed: not a call it finished
     params = {}
     for key, value in pairs:
@@ -1149,7 +1421,7 @@ def _glm_calls(body: str, tools: list) -> list[dict] | None:
 
 
 def read_glm(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, _find(CALL_OPEN), CALL_CLOSE, lambda b: _glm_calls(b, tools), ended)
+    return _blocks(text, CALL_OPEN, CALL_CLOSE, lambda b: _glm_calls(b, tools), ended)
 
 
 PYTHON_TAG = "<|python_tag|>"
@@ -1322,7 +1594,7 @@ def _gemma_calls(body: str, tools: list) -> list[dict] | None:
 
 
 def read_gemma4(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, _find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE, lambda b: _gemma_calls(b, tools), ended)
+    return _blocks(text, GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, lambda b: _gemma_calls(b, tools), ended)
 
 
 # MiniMax M2: <minimax:tool_call>, then each call as <invoke name="...">
@@ -1335,14 +1607,16 @@ def _minimax_calls(body: str, tools: list) -> list[dict] | None:
     """Its calls, given only when every call and every argument opened was
     closed (one left unclosed would give a call without that argument)."""
     calls = []
-    invokes = _tagged(body, '<invoke name="', "</invoke>")
-    if len(invokes) != body.count('<invoke name="'):
+    invokes, whole = _tagged(body, '<invoke name="', "</invoke>")
+    if not whole:
         return None
     for name, inner in invokes:
         name = name.strip()
-        pairs = _tagged(inner, '<parameter name="', "</parameter>")
-        if not TOOL_NAME.fullmatch(name) or len(pairs) != inner.count('<parameter name="'):
+        pairs, whole = _tagged(inner, '<parameter name="', "</parameter>")
+        if not TOOL_NAME.fullmatch(name) or not whole:
             return None
+        if not pairs and _only_words(inner):
+            return None  # (words that name an opening and later a close: read_call)
         params = {key: typed(value, _schema_of(tools, name, key)) for key, value in pairs}
         call = _call(name, params)
         if call is None:
@@ -1352,7 +1626,7 @@ def _minimax_calls(body: str, tools: list) -> list[dict] | None:
 
 
 def read_minimax(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, _find(MINIMAX_OPEN), MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools), ended)
+    return _blocks(text, MINIMAX_OPEN, MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools), ended)
 
 
 # MiniCPM5: <function name="...">, each argument <param name="...">value
@@ -1376,22 +1650,19 @@ def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
     q = body.find('">')
     name = body[:q].strip() if q >= 0 else ""
     rest = body[q + 2:]
-    pairs = _tagged(rest, _MINICPM_PARAM, "</param>")
+    pairs, whole = _tagged(rest, _MINICPM_PARAM, "</param>")
     # Every argument opened was closed, or no call.
-    if not TOOL_NAME.fullmatch(name) or len(pairs) != len(_MINICPM_PARAM.findall(rest)):
+    if not TOOL_NAME.fullmatch(name) or not whole:
         return None
+    if not pairs and _only_words(rest):
+        return None  # (words that name an opening and later a close: read_call)
     params = {key: _minicpm_value(value, _schema_of(tools, name, key)) for key, value in pairs}
     call = _call(name, params)
     return [call] if call else None
 
 
-def _find_minicpm(text: str, pos: int):
-    m = MINICPM_OPEN.search(text, pos)
-    return (m.start(), m.end()) if m else None
-
-
 def read_minicpm(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, _find_minicpm, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools), ended)
+    return _blocks(text, MINICPM_OPEN, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools), ended)
 
 
 # DeepSeek: <｜tool▁calls▁begin｜>, each call between <｜tool▁call▁begin｜> and
@@ -1465,20 +1736,60 @@ def _cut_mark(words: str, marks: tuple) -> int:
     return best
 
 
+def _qwens_first(text: str, tools: list) -> list | None:
+    """Qwen's reading of a text (_qwen_read) where DeepSeek's reader reads
+    it by Qwen's ways: a text that holds none of DeepSeek's own marks, as
+    in every image before; and one whose first call is in one of Qwen's
+    ways with every opening of DeepSeek's standing inside a value of a call
+    read that way, a call whole by its own marks (_whole_values: a value
+    that shows a call in DeepSeek's marks was read as the call the model
+    made). None where it is read by DeepSeek's marks."""
+    if DS_CALL_OPEN not in text:
+        return _qwen_read(text, tools)
+    first = _first_call(text)
+    if first < 0 or first > text.find(DS_CALL_OPEN) or _AS_BEFORE.get():
+        return None
+    read = _qwen_read(text, tools)
+    spans = _whole_values(text, read, _Pairs(text, FUNCTION_OPEN, FUNCTION_CLOSE))
+    return read if spans and _inside(_Pairs(text, DS_CALL_OPEN, DS_CALL_CLOSE).opens, spans) else None
+
+
+def _deepseek_stretches(text: str, tools: list):
+    """How read_deepseek cuts (_stretches): by Qwen's ways where it reads
+    by them, else an opening of DeepSeek's and the first close after it."""
+    by_qwen = _qwens_first(text, tools)
+    if by_qwen is not None:
+        for i, end, _ in by_qwen:
+            yield (i, -1, False) if end < 0 else (i, end, None)
+        return
+    pos = 0
+    while True:
+        i = text.find(DS_CALL_OPEN, pos)
+        if i < 0:
+            return
+        j = text.find(DS_CALL_CLOSE, i + len(DS_CALL_OPEN))
+        if j < 0:
+            yield i, -1, False
+            return
+        pos = j + len(DS_CALL_CLOSE)
+        yield i, pos, None
+
+
 def read_deepseek(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     """DeepSeek's calls by their own marks. In an answer that holds none of
     them, a call in one of Qwen's forms is read too, as these models'
     answers were read before DeepSeek's had a reader (R1 0528's distill is
     a Qwen3, whose tokenizer holds <tool_call>); words that only name
     Qwen's opening stay words."""
-    if DS_CALL_OPEN not in text:
-        words, calls, unfinished = read_calls(text, tools, ended)
+    by_qwen = _qwens_first(text, tools)
+    if by_qwen is not None:
+        words, calls, unfinished = read_calls(text, tools, ended, by_qwen)
         if calls or (unfinished and not ended):
             # (A call in Qwen's form, or one the answer's length cut off.)
             return words, calls, unfinished
         words, unfinished = text.strip(), False
     else:
-        words, calls, unfinished = _blocks(text, _find(DS_CALL_OPEN), DS_CALL_CLOSE, lambda b: _deepseek_calls(b, tools), ended)
+        words, calls, unfinished = _blocks(text, DS_CALL_OPEN, DS_CALL_CLOSE, lambda b: _deepseek_calls(b, tools), ended)
         if calls:
             words = words.replace(DS_CALLS_OPEN, "").replace(DS_CALLS_CLOSE, "").strip()
     if not ended:
@@ -1522,7 +1833,14 @@ class _Finds:
     without reading the run of whole tags after it again."""
 
     def __init__(self, text: str):
-        self.text, self.last, self.dead = text, {}, {}
+        self.text, self.last, self.dead, self.paired = text, {}, {}, {}
+
+    def pairs(self, opening: str, closing: str) -> _Pairs:
+        """Where an opening and its close stand in the text, each opening
+        with its own close (_Pairs), found once for the text."""
+        if (opening, closing) not in self.paired:
+            self.paired[opening, closing] = _Pairs(self.text, opening, closing)
+        return self.paired[opening, closing]
 
     def __call__(self, mark: str, pos: int) -> int:
         got = self.last.get(mark)
@@ -1648,7 +1966,13 @@ def _dsml_group(text: str, pos: int, lead: str, word: str, tools: list, find: _F
                 if '"' in key:
                     return ends((None, start))
             value_at = gt + 2
-            stop = find(param_close, value_at)
+            # A value runs to its own close: one that shows a whole call
+            # holds arguments of its own, each with its close (the first of
+            # those ended the value, and the shown call was read as one the
+            # model made). Else to the first close after it, as before.
+            stop = find.pairs(param, param_close).own.get(pos, -1)
+            if stop < value_at:
+                stop = find(param_close, value_at)
             if stop < 0:
                 return ends(_DSML_CUT)
             spans.append((key, how, value_at, stop))
@@ -1732,7 +2056,8 @@ def read_dsml(text: str, tools: list, ended: bool = True) -> tuple[str, list[dic
 def read_no_form(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     """Where no form was found for a model: Qwen's forms, read as they
     always were, and DeepSeek's where its own marks stand."""
-    return read_deepseek(text, tools, ended) if DS_CALL_OPEN in text else read_calls(text, tools, ended)
+    by_qwen = _qwens_first(text, tools)
+    return read_deepseek(text, tools, ended) if by_qwen is None else read_calls(text, tools, ended, by_qwen)
 
 
 # Python's call syntax: [name(key=value, ...), ...], inside
@@ -1858,7 +2183,7 @@ def _py_calls(source: str, tools: list) -> list[dict] | None:
 
 def read_pythonic(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
     if PY_OPEN in text:
-        return _blocks(text, _find(PY_OPEN), PY_CLOSE, lambda b: _py_calls(b, tools), ended)
+        return _blocks(text, PY_OPEN, PY_CLOSE, lambda b: _py_calls(b, tools), ended)
     s = text.strip()
     if not (s.startswith("[") and s.endswith("]")):
         return text.strip(), [], False
@@ -1925,7 +2250,8 @@ class Form:
     ends a thinking left open)."""
 
     def __init__(self, name: str, read, markers: tuple = (), think: tuple | None = (THINK_OPEN, THINK_CLOSE), opens: tuple = (), answer=None,
-                 starts: tuple = (), pair=None, stretches=None, lead: tuple = (), closes: tuple = (), values: tuple = ()):
+                 starts: tuple = (), blocks=None, stretches=None, lead: tuple = (), closes: tuple = (), values: tuple = (), cuts=None,
+                 quotes: bool = False):
         self.name, self.read, self.markers, self.think, self.opens, self.answer = name, read, markers, think, opens, answer
         # `closes`: where its calls end, for the rule of where no thinking
         # is open (_close_outside_calls, with `opens`). `values`: the
@@ -1933,28 +2259,20 @@ class Form:
         # where a value holds its text as it is (_in_a_value, _Values);
         # none for a form whose values are JSON, which escapes what it
         # holds.
-        self.closes, self.values = closes, values
+        # `quotes`: its values are quoted by its own syntax (Python's call
+        # syntax), which escapes what they hold as JSON does.
+        self.closes, self.values, self.quotes = closes, values, quotes
         # How its reader cuts its calls out of a text, for telling a
         # thinking's close inside a call from one that ends a thinking
-        # (_thinking_close): `pair(text)`, the opening it looks for in this
-        # text (a find) and the close that ends it, or None; `stretches`,
-        # its own cutting (a form whose calls have no close); `starts`, what
-        # an answer that is itself a call, or a value, begins with (a form
+        # (_thinking_close): `blocks`, the opening it looks for, the close
+        # that ends it and what reads what is between (_block_cuts);
+        # `stretches`, its own cutting (a form whose calls have no close);
+        # `cuts`, its own cutting where its calls have a close and several
+        # ways (Qwen's and DeepSeek's: _qwen_read); `starts`, what an
+        # answer that is itself a call, or a value, begins with (a form
         # with no opening mark: _close_after_a_bracket); `lead`, marks it
         # writes before its first call that are no words.
-        self.starts, self.pair, self.stretches, self.lead = starts, pair, stretches, lead
-
-
-def _qwen_pair(text: str):
-    """How read_calls cuts: <tool_call> where the text holds one, else
-    <function=."""
-    return (_find(CALL_OPEN), CALL_CLOSE) if CALL_OPEN in text else (_find(FUNCTION_OPEN), FUNCTION_CLOSE)
-
-
-def _deepseek_pair(text: str):
-    """How read_deepseek cuts: DeepSeek's own marks where the text holds
-    one, else Qwen's."""
-    return (_find(DS_CALL_OPEN), DS_CALL_CLOSE) if DS_CALL_OPEN in text else _qwen_pair(text)
+        self.starts, self.blocks, self.stretches, self.lead, self.cuts = starts, blocks, stretches, lead, cuts
 
 
 def _mistral_stretches(text: str, tools: list):
@@ -1981,25 +2299,25 @@ _QWEN_VALUES = (("<parameter=", PARAMETER_CLOSE),)
 # In the order a model's call is tried: Qwen's first (the forms read before
 # every other), the forms with their own marks, the bare ones last.
 FORMS = {f.name: f for f in (
-    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), pair=_qwen_pair,
+    Form("qwen", read_calls, (CALL_OPEN, CALL_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN, FUNCTION_OPEN), cuts=_qwen_stretches,
          closes=(CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES),
     Form("glm", read_glm, (CALL_OPEN, CALL_CLOSE, ARG_KEY, ARG_KEY_CLOSE, ARG_VALUE, ARG_VALUE_CLOSE) + _THINK_MARKS, opens=(CALL_OPEN,),
-         pair=lambda text: (_find(CALL_OPEN), CALL_CLOSE), closes=(CALL_CLOSE,), values=((ARG_VALUE, ARG_VALUE_CLOSE),)),
+         blocks=(CALL_OPEN, CALL_CLOSE, _glm_calls), closes=(CALL_CLOSE,), values=((ARG_VALUE, ARG_VALUE_CLOSE),)),
     Form("mistral", read_mistral, (TOOL_CALLS, ARGS, CALL_ID) + MISTRAL_THINK, think=MISTRAL_THINK, opens=(TOOL_CALLS,), stretches=_mistral_stretches),
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,),
-         pair=lambda text: (_find(GEMMA_CALL_OPEN), GEMMA_CALL_CLOSE), closes=(GEMMA_CALL_CLOSE,)),
+         blocks=(GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, _gemma_calls), closes=(GEMMA_CALL_CLOSE,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
-    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), pair=lambda text: (_find(MINIMAX_OPEN), MINIMAX_CLOSE),
+    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), blocks=(MINIMAX_OPEN, MINIMAX_CLOSE, _minimax_calls),
          closes=(MINIMAX_CLOSE,), values=(('<parameter name="', PARAMETER_CLOSE),)),
     Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="'),
-         pair=lambda text: (_find_minicpm, FUNCTION_CLOSE), closes=(FUNCTION_CLOSE,), values=(("<param", "</param>"),)),
+         blocks=(MINICPM_OPEN, FUNCTION_CLOSE, _minicpm_calls), closes=(FUNCTION_CLOSE,), values=(("<param", "</param>"),)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
-         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,),
+         opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), cuts=_deepseek_stretches, lead=(DS_CALLS_OPEN,),
          closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES),
     Form("dsml", read_dsml, (DSML,) + _THINK_MARKS, opens=("<" + DSML,), stretches=_dsml_stretches,
          values=tuple(("<" + DSML + gap + 'parameter name="', "</" + DSML + gap + "parameter>") for gap in ("", " "))),
     Form("pythonic", read_pythonic, (PY_OPEN, PY_CLOSE) + _THINK_MARKS, opens=(PY_OPEN,), starts=("[",),
-         pair=lambda text: (_find(PY_OPEN), PY_CLOSE) if PY_OPEN in text else None, closes=(PY_CLOSE,)),
+         blocks=(PY_OPEN, PY_CLOSE, _py_calls), closes=(PY_CLOSE,), quotes=True),
     Form("llama3", read_llama3, _THINK_MARKS, starts=("{", PYTHON_TAG)),
 )}
 
@@ -2008,7 +2326,7 @@ FORMS = {f.name: f for f in (
 # none): Qwen's forms, as before, and DeepSeek's where its own marks stand
 # (DeepSeek V3's and R1's distills' templates write no call, and a model on
 # them may still write one the way DeepSeek's others do).
-NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), pair=_deepseek_pair, lead=(DS_CALLS_OPEN,),
+NO_FORM = Form("none", read_no_form, opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), cuts=_deepseek_stretches, lead=(DS_CALLS_OPEN,),
                closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES)
 
 
@@ -2023,7 +2341,14 @@ def read_answer(text: str, tools: list, opened: bool = False, form: str | None =
     if f.answer is not None:
         return f.answer(text, tools, opened, ended)
     thinking, rest, before = thinking_parts(text, opened, f, tools, closed)
-    content, calls, unfinished = f.read(rest, tools, ended) if tools else (rest.strip(), [], False)
+    # (_AS_BEFORE: a thinking nobody opened may stand in the words before
+    # the first call.)
+    first = _first_call(rest, f.opens) if tools and thinking is None and not opened and not closed and f.think[1] in rest else -1
+    token = _AS_BEFORE.set(first > 0 and not _begins_with(f, rest, first))
+    try:
+        content, calls, unfinished = f.read(rest, tools, ended) if tools else (rest.strip(), [], False)
+    finally:
+        _AS_BEFORE.reset(token)
     if before.strip():
         # Words the model wrote before a thinking it opened itself: its
         # words too, before those after the thinking (they were dropped).
