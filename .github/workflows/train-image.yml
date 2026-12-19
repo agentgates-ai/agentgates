@@ -176,7 +176,7 @@ jobs:
 
   image:
     name: Build, check, publish
-    needs: [door, seal, spread, rows]
+    needs: [door, seal, spread, rows, fourbit]
     if: "!(github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine))"
     runs-on: ubuntu-latest
     timeout-minutes: 120
