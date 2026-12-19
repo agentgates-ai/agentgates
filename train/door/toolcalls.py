@@ -1855,6 +1855,8 @@ def _gemma_whole(value, depth: int = 0, level: int = 0, memo: dict | None = None
 
 _GEMMA_MARK = re.compile("|".join(re.escape(m) for m in (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE)))
 _GEMMA_SHOWN_DEPTH = 4
+_GEMMA_ITEM_AFTER = re.compile(r"\s*[,}\]]")
+_GEMMA_KEY_BEFORE = re.compile(r"[^\s,:{}\[\]]+\s*:\s*$")
 
 
 def _gemma_shows(text: str, level: int, memo: dict) -> bool:
@@ -1863,7 +1865,7 @@ def _gemma_shows(text: str, level: int, memo: dict) -> bool:
     most; where no quote mark stands between an opening and its close, those are marks words name); outside them,
     quote marks by twos. Words that name an opening, and a close further on, are no text of one
     call (two calls whose values name an opening and a close were read as one, the second inside the first's text)."""
-    depth, start, outside = 0, -1, 0
+    depth, start, outside = 0, -1, []
     for m in _GEMMA_MARK.finditer(text):
         mark = m.group(0)
         if mark == GEMMA_CALL_OPEN:
@@ -1882,8 +1884,18 @@ def _gemma_shows(text: str, level: int, memo: dict) -> bool:
                     if not memo[inner]:
                         return False
         elif depth == 0:
-            outside += 1
-    return depth == 0 and outside % 2 == 0
+            outside.append(m)
+    if depth != 0 or len(outside) % 2:
+        return False
+    # Two quote marks outside the calls a text shows hold words, not the call's own syntax between two of its
+    # values: a comma after the first (the next argument), or a key and its colon before the second (a value's
+    # opening). A call written wrong (junk, a comma or a colon missing, a key with no value) was read with one
+    # text running over the arguments after it.
+    for k in range(0, len(outside), 2):
+        mid = text[outside[k].end():outside[k + 1].start()]
+        if _GEMMA_ITEM_AFTER.match(mid) or _GEMMA_KEY_BEFORE.search(mid):
+            return False
+    return True
 
 
 def read_gemma4(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:

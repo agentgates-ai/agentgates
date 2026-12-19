@@ -2744,6 +2744,19 @@ class CallFormTests(unittest.TestCase):
                            ('<|tool_call>call:write_file{text:<|"|>t<|"|>,path:<|"|>he said <|"|>hi<|"|><|"|>,path:<|"|>and he said <|"|>hi<|"|><|"|>}<tool_call|>',
                             {"text": "t", "path": 'and he said <|"|>hi<|"|>'})):
             self.assertEqual(calls(T.read_answer(text, G, form="gemma4")), [("write_file", want)], text[:60])
+        # Its fourth pass: a Gemma 4 call written wrong (a comma or a colon
+        # missing, junk after a value, a key with no value) with quote marks
+        # in it: no call, as every image read it (a text ran over the
+        # arguments after it, a garbage value handed over); quote marks in
+        # plain words still read.
+        G4 = tools + [tool("write_file", "path", "text", "mode")]
+        for text in ('<|tool_call>call:write_file{path:<|"|>notes.md<|"|> text:<|"|>t<|"|>}<tool_call|>',
+                     '<|tool_call>call:write_file{text:<|"|>t<|"|>,path:,path:<|"|>notes.md<|"|>}<tool_call|>',
+                     '<|tool_call>call:write_file{path:<|"|>notes.md<|"|> junk,text:<|"|>t<|"|>}<tool_call|>',
+                     '<|tool_call>call:write_file{path:<|"|>notes.md<|"|>,text:<|"|>t<|"|>,mode <|"|>w<|"|>}<tool_call|>'):
+            self.assertEqual(calls(T.read_answer(text, G4, form="gemma4")), [], text[:60])
+        self.assertEqual(calls(T.read_answer('<|tool_call>call:write_file{text:<|"|>he said <|"|>hi<|"|> to me<|"|>}<tool_call|>', G4, form="gemma4")),
+                         [("write_file", {"text": 'he said <|"|>hi<|"|> to me'})])
         # The thinking's rule cuts every text as the reader cuts it,
         # DeepSeek's own marks too: to a call's own close.
         O, C, o, c, sep = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP
