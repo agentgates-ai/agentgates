@@ -91,6 +91,32 @@ def quantize(tensor):
                                         quant_type=QUANT_TYPE, quant_storage=torch.uint8)
 
 
+def fused_experts(one_by_one: dict, experts: int) -> dict:
+    """A layer's experts given one at a time, `{(projection, expert):
+    tensor}` with transformers' per-expert names (gate_proj, up_proj,
+    down_proj), as transformers holds them once loaded: `gate_up_proj`
+    `[experts, 2 x width, hidden]` (each expert's gate, then its up), or
+    `up_proj` alone, and `down_proj`. Files that a model saved by
+    transformers writes hold experts so; the trainer reads them into these
+    tensors before making them 4 bits, and the engine's loader does the
+    same."""
+    import torch
+
+    have = {proj for proj, _ in one_by_one}
+    need = [p for p in ("gate_proj", "up_proj", "down_proj") if p in have]
+    if "up_proj" not in have or "down_proj" not in have:
+        raise ValueError("a layer's experts without an up or a down projection")
+    for proj in need:
+        if sorted(e for p, e in one_by_one if p == proj) != list(range(experts)):
+            raise ValueError(f"a layer's {proj} is missing experts")
+    out = {"down_proj": torch.stack([one_by_one[("down_proj", e)] for e in range(experts)])}
+    if "gate_proj" in have:
+        out["gate_up_proj"] = torch.stack([torch.cat([one_by_one[("gate_proj", e)], one_by_one[("up_proj", e)]], dim=0) for e in range(experts)])
+    else:
+        out["up_proj"] = torch.stack([one_by_one[("up_proj", e)] for e in range(experts)])
+    return out
+
+
 def dequantized(p, dtype):
     """A parameter read back to `dtype`: its 4-bit bytes through its own
     quantization state, or the parameter itself when it is not 4 bits."""

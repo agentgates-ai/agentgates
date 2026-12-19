@@ -41,8 +41,7 @@ import fourbit  # noqa: E402
 def main() -> int:
     import bitsandbytes as bnb
     import torch
-    from bitsandbytes.functional import QuantState, dequantize_4bit, dequantize_blockwise
-    from safetensors.torch import load_file
+    from safetensors.torch import load_file, save_file
     from transformers import BitsAndBytesConfig, Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
 
     torch.manual_seed(0)
@@ -52,65 +51,44 @@ def main() -> int:
                                   num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
                                   max_position_embeddings=512)
     full = Qwen3_5MoeForCausalLM(config).to(torch.bfloat16)
-    folder = Path(tempfile.mkdtemp())
-    full.save_pretrained(folder)
-    files = {}
-    for f in folder.glob("*.safetensors"):
-        files.update(load_file(str(f)))
-    fused = sorted(k for k in files if fourbit_name(k))
-    out["fusedInFiles"] = len(fused)
-    if len(fused) != 2 * config.num_hidden_layers:
-        print(json.dumps({"ok": False, "why": "the saved model does not hold each layer's experts as one tensor a projection", "names": sorted(files)[:40]}))
-        return 1
-    if not fourbit.mixture_at_4_bits(json.loads((folder / "config.json").read_text("utf-8"))):
+    # Two folders of the same model: its experts as one tensor a projection,
+    # as Qwen3.6's own repository ships them, and one expert at a time, as
+    # transformers' save_pretrained writes them (a model saved by it).
+    fused_folder, one_folder = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+    full.save_pretrained(one_folder)
+    config.save_pretrained(fused_folder)
+    save_file({k: v.detach().clone().contiguous() for k, v in full.state_dict().items()}, str(fused_folder / "model.safetensors"))
+    problems: list[str] = []
+    for folder, layout in ((fused_folder, "one tensor a projection"), (one_folder, "one expert at a time")):
+        files = {}
+        for f in folder.glob("*.safetensors"):
+            files.update(load_file(str(f)))
+        fused = sorted(k for k in files if fourbit_name(k))
+        one = sorted(k for k in files if ".experts.0." in k)
+        out[layout] = {"fusedTensors": len(fused), "firstExpertTensors": len(one)}
+        if layout == "one tensor a projection" and len(fused) != 2 * config.num_hidden_layers:
+            problems.append(f"the folder of {layout} holds {len(fused)} fused tensors")
+        if layout == "one expert at a time" and (fused or len(one) != 3 * config.num_hidden_layers):
+            problems.append(f"the folder of {layout} holds {len(fused)} fused tensors and {len(one)} of the first expert")
+    if not fourbit.mixture_at_4_bits(json.loads((fused_folder / "config.json").read_text("utf-8"))):
         print(json.dumps({"ok": False, "why": "architectures.json does not list this mixture's type in fourBitExperts"}))
         return 1
 
     fourbit.install()
     q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
-    four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
-    held, at4 = fourbit.experts_held_at_4_bits(four)
-    out["experts"] = {"held": held, "at4Bits": at4}
-    problems: list[str] = []
-    if held != 2 * config.num_hidden_layers or at4 != held:
-        problems.append(f"{at4} of {held} experts tensors at 4 bits")
-
-    # 1 and 2: the trainer's bytes are the engine's.
-    E, inter, hidden = config.num_experts, config.moe_intermediate_size, config.hidden_size
-    for layer in range(config.num_hidden_layers):
-        experts = four.model.layers[layer].mlp.experts
-        for name in ("gate_up_proj", "down_proj"):
-            p = getattr(experts, name)
-            source = files[f"model.layers.{layer}.mlp.experts.{name}"].to(torch.bfloat16)
-            packed, state = fourbit.quantize(source)
-            same = (torch.equal(p.data, packed) and torch.equal(p.quant_state.absmax, state.absmax) and p.quant_state.offset.item() == state.offset.item()
-                    and torch.equal(p.quant_state.state2.absmax, state.state2.absmax) and tuple(p.quant_state.shape) == tuple(source.shape))
-            if not same:
-                problems.append(f"layer {layer} {name}: the trainer's 4-bit bytes are not the engine's")
-            # The engine: [experts, bytes of one expert, 1], cut as vLLM's
-            # expert loader cuts it into its own storage.
-            three = packed.reshape(E, -1, 1)
-            store = torch.zeros_like(three)
-            if name == "gate_up_proj":
-                gate, up = three.chunk(2, dim=1)
-                half = three.shape[1] // 2
-                for e in range(E):
-                    store[e, :half] = gate[e]
-                    store[e, half:] = up[e]
-            else:
-                for e, one in enumerate(three.unbind()):
-                    store[e] = one
-            if not torch.equal(store.reshape(-1, 1), packed):
-                problems.append(f"layer {layer} {name}: the bytes vLLM keeps are not the trainer's")
-            # The plugin's state: its scales read back once at load.
-            absmax = dequantize_blockwise(state.absmax, state.state2) + state.offset
-            plugin_state = QuantState(absmax=absmax.float(), shape=state.shape, code=state.code, blocksize=state.blocksize, quant_type="nf4", dtype=state.dtype)
-            engine_weights = dequantize_4bit(store.reshape(-1, 1), plugin_state).reshape(source.shape)
-            trainer_weights = fourbit.dequantized(p, torch.bfloat16)
-            if not torch.equal(engine_weights, trainer_weights):
-                problems.append(f"layer {layer} {name}: the engine's 16-bit experts are not the trainer's")
-        if layer == 0:
-            out["layer0"] = {"gateUpBytes": list(getattr(experts, "gate_up_proj").data.shape), "absmax": int(getattr(experts, "gate_up_proj").quant_state.absmax.numel())}
+    hidden = config.hidden_size
+    for folder, layout in ((one_folder, "one expert at a time"), (fused_folder, "one tensor a projection")):
+        four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
+        held, at4 = fourbit.experts_held_at_4_bits(four)
+        out[layout]["experts"] = {"held": held, "at4Bits": at4}
+        if held != 2 * config.num_hidden_layers or at4 != held:
+            problems.append(f"{layout}: {at4} of {held} experts tensors at 4 bits")
+        files = {}
+        for f in folder.glob("*.safetensors"):
+            files.update(load_file(str(f)))
+        problems += same_bytes(four, files, config, layout)
+    # `four` is now the model read from the folder of one tensor a
+    # projection, `files` that folder's tensors.
 
     # 3: the layer computes as transformers computes it on those experts.
     from transformers.integrations.moe import grouped_mm_experts_forward
@@ -163,6 +141,58 @@ def main() -> int:
     out["problems"] = problems
     print(json.dumps(out))
     return 0 if not problems else 1
+
+
+def same_bytes(four, files: dict, config, layout: str) -> list[str]:
+    """1 and 2: each experts tensor the trainer holds at 4 bits is, byte for
+    byte and in its state, what `fourbit.quantize` makes from the layer's
+    tensor of the files (for experts given one at a time, the tensor
+    `fourbit.fused_experts` makes of them, as the engine's loader does);
+    cut as vLLM's expert loader cuts it, those are the bytes vLLM keeps; and
+    read back through the state the plugin keeps (its scales read back
+    once), they are the trainer's 16-bit experts exactly."""
+    import torch
+    from bitsandbytes.functional import QuantState, dequantize_4bit, dequantize_blockwise
+
+    problems = []
+    E = config.num_experts
+    for layer in range(config.num_hidden_layers):
+        experts = four.model.layers[layer].mlp.experts
+        prefix = f"model.layers.{layer}.mlp.experts"
+        if f"{prefix}.gate_up_proj" in files:
+            sources = {name: files[f"{prefix}.{name}"] for name in ("gate_up_proj", "down_proj")}
+        else:
+            one = {(proj, e): files[f"{prefix}.{e}.{proj}.weight"] for e in range(E) for proj in ("gate_proj", "up_proj", "down_proj")}
+            sources = fourbit.fused_experts(one, E)
+        for name in ("gate_up_proj", "down_proj"):
+            p = getattr(experts, name)
+            source = sources[name].to(torch.bfloat16)
+            packed, state = fourbit.quantize(source)
+            same = (torch.equal(p.data, packed) and torch.equal(p.quant_state.absmax, state.absmax) and p.quant_state.offset.item() == state.offset.item()
+                    and torch.equal(p.quant_state.state2.absmax, state.state2.absmax) and tuple(p.quant_state.shape) == tuple(source.shape))
+            if not same:
+                problems.append(f"{layout}, layer {layer} {name}: the trainer's 4-bit bytes are not the engine's")
+            # The engine: [experts, bytes of one expert, 1], cut as vLLM's
+            # expert loader cuts it into its own storage.
+            three = packed.reshape(E, -1, 1)
+            store = torch.zeros_like(three)
+            if name == "gate_up_proj":
+                gate, up = three.chunk(2, dim=1)
+                half = three.shape[1] // 2
+                for e in range(E):
+                    store[e, :half] = gate[e]
+                    store[e, half:] = up[e]
+            else:
+                for e, one_expert in enumerate(three.unbind()):
+                    store[e] = one_expert
+            if not torch.equal(store.reshape(-1, 1), packed):
+                problems.append(f"{layout}, layer {layer} {name}: the bytes vLLM keeps are not the trainer's")
+            absmax = dequantize_blockwise(state.absmax, state.state2) + state.offset
+            plugin_state = QuantState(absmax=absmax.float(), shape=state.shape, code=state.code, blocksize=state.blocksize, quant_type="nf4", dtype=state.dtype)
+            engine_weights = dequantize_4bit(store.reshape(-1, 1), plugin_state).reshape(source.shape)
+            if not torch.equal(engine_weights, fourbit.dequantized(p, torch.bfloat16)):
+                problems.append(f"{layout}, layer {layer} {name}: the engine's 16-bit experts are not the trainer's")
+    return problems
 
 
 def fourbit_name(key: str) -> bool:

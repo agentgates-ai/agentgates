@@ -32,6 +32,8 @@ from pathlib import Path
 
 # A layer's experts held as one tensor in a model's files.
 FUSED = re.compile(r"(?:^|\.)experts\.(gate_up_proj|up_proj|down_proj)$")
+# One expert's weight, as a model saved by transformers writes them.
+ONE = re.compile(r"^(?P<layer>.*\.experts)\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$")
 
 
 def register() -> None:
@@ -71,12 +73,40 @@ def loader_class():
             # Each experts tensor made 4 bits, by its name in the files: the
             # experts layer it goes to, which tensor it is, and its state.
             self.expert_states: dict = {}
-            # The model's experts layers, by name.
+            # The model's experts layers, by name, and how many experts each.
             self.expert_layers: list[str] = []
+            self.experts = 0
+            # Experts given one at a time, by layer, until the layer is whole.
+            self.one_by_one: dict = {}
 
         def _initialize_loader_state(self, model, model_config) -> None:
             super()._initialize_loader_state(model, model_config)
             self.expert_layers = [name for name, module in model.named_modules() if isinstance(module, RoutedExperts)]
+            text = getattr(model_config, "hf_text_config", None) or model_config.hf_config
+            self.experts = next((int(getattr(text, k)) for k in fourbit.EXPERT_KEYS if isinstance(getattr(text, k, None), int) and getattr(text, k) > 1), 0)
+            # One expert's weights are this loader's to make 4 bits, never
+            # the plugin's one at a time.
+            self.target_modules = [t for t in self.target_modules if not re.search(r"experts\.\d+\.(gate_proj|up_proj|down_proj)$", t)]
+
+        def _four_bits(self, org_name: str, tensor):
+            """One experts tensor made 4 bits, its state kept for its layer:
+            the bytes as vLLM's expert loader takes a layer's tensor,
+            `[experts, bytes of one expert, 1]` (it cuts a layer's gate and
+            up apart, the halves of each expert's bytes, and puts each
+            expert in its place)."""
+            if get_tensor_model_parallel_world_size() > 1:
+                raise ValueError("a mixture's experts read at 4 bits are served on one GPU")
+            if self.pre_quant:
+                raise ValueError("a mixture kept at 4 bits in its files is not read here")
+            # The trainer's tensor: 16 bits (bf16, as transformers loads it
+            # for training), on the GPU, as one block of bytes.
+            tensor = tensor.to(device=current_platform.device_type, dtype=torch.bfloat16)
+            experts = tensor.shape[0]
+            with set_default_torch_dtype(torch.float32), bnb_quantize_stream():
+                packed, state = fourbit.quantize(tensor)
+            del tensor
+            self.expert_states[org_name] = (self._layer_of(org_name), FUSED.search(org_name).group(1), state)
+            return packed.reshape(experts, -1, 1)
 
         def _layer_of(self, org_name: str) -> str | None:
             """The model's experts layer a tensor of the files belongs to, or
@@ -90,25 +120,27 @@ def loader_class():
 
         def _unquantized_generator(self, hf_weights_files, use_safetensors, quant_state_dict):
             for org_name, weight in super()._unquantized_generator(hf_weights_files, use_safetensors, quant_state_dict):
+                one = ONE.search(org_name)
+                if one and self.experts and self._layer_of(f"{one.group('layer')}.down_proj") is not None:
+                    # One expert at a time (a model transformers saved): the
+                    # layer's tensors as transformers holds them once every
+                    # expert is in, then 4 bits as the trainer makes them.
+                    layer = self.one_by_one.setdefault(one.group("layer"), {})
+                    layer[(one.group("proj"), int(one.group("expert")))] = weight.to(torch.bfloat16)
+                    count = sum(1 for p, _ in layer if p in ("up_proj", "down_proj"))
+                    projections = 3 if any(p == "gate_proj" for p, _ in layer) else 2
+                    if count == 2 * self.experts and len(layer) == projections * self.experts:
+                        whole = fourbit.fused_experts(self.one_by_one.pop(one.group("layer")), self.experts)
+                        for proj, tensor in whole.items():
+                            name = f"{one.group('layer')}.{proj}"
+                            yield name, self._four_bits(name, tensor)
+                    continue
                 if not FUSED.search(org_name) or getattr(weight, "dim", lambda: 0)() != 3 or self._layer_of(org_name) is None:
                     yield org_name, weight
                     continue
-                if get_tensor_model_parallel_world_size() > 1:
-                    raise ValueError("a mixture's experts read at 4 bits are served on one GPU")
-                if self.pre_quant:
-                    raise ValueError("a mixture kept at 4 bits in its files is not read here")
-                # The trainer's tensor: 16 bits (bf16, as transformers loads
-                # it for training), on the GPU, as one block of bytes.
-                tensor = weight.to(device=current_platform.device_type, dtype=torch.bfloat16)
-                experts = tensor.shape[0]
-                with set_default_torch_dtype(torch.float32), bnb_quantize_stream():
-                    packed, state = fourbit.quantize(tensor)
-                del tensor
-                self.expert_states[org_name] = (self._layer_of(org_name), FUSED.search(org_name).group(1), state)
-                # [experts, bytes of one expert, 1]: vLLM's loader cuts a
-                # layer's gate and up apart (the halves of each expert's
-                # bytes) and puts each expert in its place.
-                yield org_name, packed.reshape(experts, -1, 1)
+                yield org_name, self._four_bits(org_name, weight)
+            if self.one_by_one:
+                raise ValueError(f"the model's files hold only some experts of {sorted(self.one_by_one)[0]}")
 
         def _fuse_moe_quant_states(self, model, quant_states_dict):
             if not self.expert_states:
@@ -116,8 +148,7 @@ def loader_class():
             found: dict = {}
             for mapped, (layer, which, state) in self.expert_states.items():
                 found[f"{layer}.{'w2_weight' if which == 'down_proj' else 'w13_weight'}"] = state
-            # Every experts layer has both its tensors: a layer whose
-            # experts came one at a time is not this loader's to read.
+            # Every experts layer has both its tensors.
             for layer in self.expert_layers:
                 for param in ("w13_weight", "w2_weight"):
                     if f"{layer}.{param}" not in found:
