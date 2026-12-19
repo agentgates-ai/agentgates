@@ -400,8 +400,7 @@ def _stretches(form, text: str, tools: list):
     if form.blocks is None:
         return
     opener, closer, parse = form.blocks[:3]
-    for i, end, _ in _block_cuts(text, opener, closer, lambda body: parse(body, tools), form.blocks[3] if len(form.blocks) > 3 else None,
-                                 form.blocks[4] if len(form.blocks) > 4 else None):
+    for i, end, _ in _block_cuts(text, opener, closer, lambda body: parse(body, tools), form.blocks[3] if len(form.blocks) > 3 else None):
         yield (i, -1, False) if end < 0 else (i, end, None)
 
 
@@ -1395,16 +1394,12 @@ def _qwen_stretches(text: str, tools: list):
         yield (i, -1, False) if end < 0 else (i, end, None)
 
 
-def _block_cuts(text: str, opener, closer: str, parse, whole=None, named=None):
+def _block_cuts(text: str, opener, closer: str, parse, whole=None):
     """Each stretch a form's reader takes for a call, or a group of calls,
     between an opening (`opener`: its text, or a pattern) and `closer`:
     (where it opens, where it ends, its calls or None), left to right; for
     the last, an opening never closed, (where it opens, -1, None).
     `parse(what is between)` gives its calls, or None when it names none.
-    `named(text, end of the opening)`: the opening is words that name it,
-    the next opening of its kind standing before any argument of its or
-    any close (MiniCPM5's and MiniMax M2's: _minicpm_named); the stretch
-    then begins at that next opening, and the words stay words.
 
     A stretch ends at the first close after its opening, as in every image
     before, but where its opening's own close (_Pairs) stands further on
@@ -1419,9 +1414,6 @@ def _block_cuts(text: str, opener, closer: str, parse, whole=None, named=None):
         if at is None:
             return
         i, start = at
-        if named is not None and named(text, start):
-            pos = start
-            continue
         first = pairs.first_close(start)
         if first < 0:
             yield i, -1, None
@@ -1453,7 +1445,7 @@ def _quotes_off(parse, body: str):
         _GEMMA_QUOTES_OFF.reset(token)
 
 
-def _blocks(text: str, opener, closer: str, parse, ended: bool, whole=None, named=None) -> tuple[str, list[dict], bool]:
+def _blocks(text: str, opener, closer: str, parse, ended: bool, whole=None) -> tuple[str, list[dict], bool]:
     """(the words outside the calls, the calls, whether a call was cut off)
     for a form that writes each call, or a group of them, between an
     opening and `closer`, cut by _block_cuts. A stretch that names no call
@@ -1461,7 +1453,7 @@ def _blocks(text: str, opener, closer: str, parse, ended: bool, whole=None, name
     length cut off; when the model stopped by itself (`ended`), it is the
     answer's words."""
     words, calls, pos = [], [], 0
-    for i, end, got in _block_cuts(text, opener, closer, parse, whole, named):
+    for i, end, got in _block_cuts(text, opener, closer, parse, whole):
         words.append(text[pos:i])
         if end < 0:
             if ended:
@@ -1486,18 +1478,14 @@ def _marks_pair_off(text: str, a: int, b: int, outer) -> bool:
     return True
 
 
-def _tagged(body: str, start, end_tag: str, outer=(), runs_on: bool = False) -> tuple[list[tuple[str, str]], bool]:
+def _tagged(body: str, start, end_tag: str, outer=()) -> tuple[list[tuple[str, str]], bool]:
     """(each <tag name="NAME">VALUE</tag> of a text, left to right, as
     (NAME, VALUE); whether every such tag met was whole). `start` is the
     text up to the name's first quote, or a pattern for it. A value runs
     to its tag's own close (_Pairs: a value that shows a whole tag of the
     same kind holds one of its own), else to the first close after it.
     Read with str.find: a pattern took minutes on openings left unclosed
-    (Train your AI session 24's review). `runs_on`: a value runs on past a
-    close that words follow before the next close, with no tag of its kind
-    opened between (MiniMax M2 writes a value as it is, and only a line
-    after its close: words there are the value's own, which showed the
-    close)."""
+    (Train your AI session 24's review)."""
     out, pos = [], 0
     pairs = _Pairs(body, start, end_tag)
     while True:
@@ -1520,12 +1508,6 @@ def _tagged(body: str, start, end_tag: str, outer=(), runs_on: bool = False) -> 
             inner = pairs.first_open(k)
             if e < 0 or (inner is not None and inner[0] < e):
                 return out, False
-        while runs_on:
-            after = e + len(end_tag)
-            nxt, opened = pairs.first_close(after), pairs.first_open(after)
-            if nxt < 0 or (opened is not None and opened[0] < nxt) or not body[after:nxt].strip() or not _marks_pair_off(body, after, nxt, outer):
-                break
-            e = nxt
         out.append((body[k:q], body[q + 2:e]))
         pos = e + len(end_tag)
 
@@ -1962,7 +1944,7 @@ def _minimax_calls(body: str, tools: list) -> list[dict] | None:
         return None
     for name, inner in invokes:
         name = name.strip()
-        pairs, whole = _tagged(inner, '<parameter name="', "</parameter>", ((MINIMAX_OPEN, MINIMAX_CLOSE), ('<invoke name="', "</invoke>")), runs_on=True)
+        pairs, whole = _tagged(inner, '<parameter name="', "</parameter>", ((MINIMAX_OPEN, MINIMAX_CLOSE), ('<invoke name="', "</invoke>")))
         if not TOOL_NAME.fullmatch(name) or not whole:
             return None
         if not pairs and _only_words(inner):
@@ -1975,18 +1957,8 @@ def _minimax_calls(body: str, tools: list) -> list[dict] | None:
     return calls or None
 
 
-def _minimax_named(text: str, start: int) -> bool:
-    """A group's opening that the next group's opening follows before any
-    argument's opening or a group's close: words that name it (a group of
-    words that name an invoke and its close, then the group the model
-    wrote, was read as one group and the call in it dropped: Train your AI
-    session 27's review)."""
-    nxt = text.find(MINIMAX_OPEN, start)
-    return nxt >= 0 and text.find('<parameter name="', start, nxt) < 0 and text.find(MINIMAX_CLOSE, start, nxt) < 0
-
-
 def read_minimax(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, MINIMAX_OPEN, MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools), ended, _minimax_whole, _minimax_named)
+    return _blocks(text, MINIMAX_OPEN, MINIMAX_CLOSE, lambda b: _minimax_calls(b, tools), ended, _minimax_whole)
 
 
 # MiniCPM5: <function name="...">, each argument <param name="...">value
@@ -1998,65 +1970,6 @@ def read_minimax(text: str, tools: list, ended: bool = True) -> tuple[str, list[
 MINICPM_OPEN = re.compile(r'<function\s*name="')
 _MINICPM_PARAM = re.compile(r'<param\s*name="')
 _CDATA = ("<![CDATA[", "]]>")
-# A value's section of text as it is: it opens at the value's start and
-# ends at the first ]]> after it, the value's close right after that.
-_CDATA_VALUE = re.compile(r'<param\s*name="[^"<>\n]*"><!\[CDATA\[')
-# What "<" is put as inside such a section while an answer is read
-# (_cdata_masked): the first character of Unicode's private use that the
-# answer does not hold, never read as part of a mark.
-_PRIVATE_USE = range(0xE000, 0xF900)
-
-
-def _cdata_masked(text: str) -> tuple[str, str | None]:
-    """(MiniCPM5's answer with every "<" inside a value's CDATA section put
-    as a character the answer does not hold, that character), so that the
-    marks a value holds as text (its template writes a string with <, & or
-    a line so) cut no call, argument or thinking: a section that opens at
-    a value's start, ends at the first ]]> after it with the value's close
-    right after, and holds no opening of a call or of another section (a
-    draft's section left open, then the call the model made, is read as
-    before). (text, None) where it holds no such section. read_answer
-    puts "<" back in what it reads."""
-    if _CDATA[0] not in text:
-        return text, None
-    held = set(text)
-    lt = next((c for c in map(chr, _PRIVATE_USE) if c not in held), None)
-    if lt is None:
-        return text, None
-    ends, j = [], text.find(_CDATA[1])
-    while j >= 0:
-        ends.append(j)
-        j = text.find(_CDATA[1], j + 1)
-    out, pos = [], 0
-    for m in _CDATA_VALUE.finditer(text):
-        if m.start() < pos:
-            continue
-        a = m.end()
-        k = bisect.bisect_left(ends, a)
-        if k == len(ends):
-            break
-        b = ends[k]
-        if not text.startswith("</param>", b + len(_CDATA[1])) or text.find(_CDATA[0], a, b) >= 0:
-            continue
-        inner = text[a:b]
-        if "<" not in inner or MINICPM_OPEN.search(inner):
-            continue
-        out.append(text[pos:a])
-        out.append(inner.replace("<", lt))
-        pos = b
-    if not out:
-        return text, None
-    out.append(text[pos:])
-    return "".join(out), lt
-
-
-def _cdata_unmasked(read: dict, lt: str) -> dict:
-    """read_answer's answer with "<" put back where _cdata_masked hid it
-    as `lt`: in the words, the thinking and each call's arguments (JSON
-    text written with every character as it is)."""
-    back = lambda s: s.replace(lt, "<") if isinstance(s, str) else s  # noqa: E731
-    calls = [{**c, "function": {**c["function"], "arguments": back(c["function"]["arguments"])}} for c in read["tool_calls"]]
-    return {**read, "content": back(read["content"]), "reasoning": back(read["reasoning"]), "tool_calls": calls}
 
 
 def _minicpm_value(raw: str, schema: dict | None):
@@ -2069,7 +1982,7 @@ def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
     q = body.find('">')
     name = body[:q].strip() if q >= 0 else ""
     rest = body[q + 2:]
-    pairs, whole = _tagged(rest, _MINICPM_PARAM, "</param>", ((MINICPM_OPEN, FUNCTION_CLOSE),), runs_on=True)
+    pairs, whole = _tagged(rest, _MINICPM_PARAM, "</param>", ((MINICPM_OPEN, FUNCTION_CLOSE),))
     # Every argument opened was closed, or no call.
     if not TOOL_NAME.fullmatch(name) or not whole:
         return None
@@ -2080,32 +1993,8 @@ def _minicpm_calls(body: str, tools: list) -> list[dict] | None:
     return [call] if call else None
 
 
-_MINICPM_MARK = re.compile(r'<function\s*name="|<param\s*name="|</param>|</function>')
-
-
-def _minicpm_named(text: str, start: int) -> bool:
-    """A call's opening that another call's opening follows, outside every
-    argument's value, before a call's close: words that name it (words
-    that name <function name="x">, and an argument's opening and close,
-    were read as a call to x with the next call's arguments). An opening
-    inside a value, or the call's close, comes first in a call the model
-    wrote; a value's CDATA section holds no mark (_cdata_masked)."""
-    depth = 0
-    for m in _MINICPM_MARK.finditer(text, start):
-        mark = m.group()
-        if mark == "</function>":
-            return False
-        if mark == "</param>":
-            depth = max(0, depth - 1)
-        elif mark.startswith("<param"):
-            depth += 1
-        elif depth == 0:
-            return True
-    return False
-
-
 def read_minicpm(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:
-    return _blocks(text, MINICPM_OPEN, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools), ended, _minicpm_whole, _minicpm_named)
+    return _blocks(text, MINICPM_OPEN, FUNCTION_CLOSE, lambda b: _minicpm_calls(b, tools), ended, _minicpm_whole)
 
 
 # DeepSeek: <｜tool▁calls▁begin｜>, each call between <｜tool▁call▁begin｜> and
@@ -2742,10 +2631,10 @@ FORMS = {f.name: f for f in (
     Form("gemma4", read_gemma4, (GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, GEMMA_QUOTE, "<|channel>", "<channel|>"), think=GEMMA_THINK, opens=(GEMMA_CALL_OPEN,),
          blocks=(GEMMA_CALL_OPEN, GEMMA_CALL_CLOSE, _gemma_calls), closes=(GEMMA_CALL_CLOSE,)),
     Form("harmony", None, (H_START, H_END, H_MESSAGE, H_CHANNEL, H_CONSTRAIN), think=None, answer=_harmony_answer),
-    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), blocks=(MINIMAX_OPEN, MINIMAX_CLOSE, _minimax_calls, _minimax_whole, _minimax_named),
+    Form("minimax", read_minimax, (MINIMAX_OPEN, MINIMAX_CLOSE) + _THINK_MARKS, opens=(MINIMAX_OPEN,), blocks=(MINIMAX_OPEN, MINIMAX_CLOSE, _minimax_calls, _minimax_whole),
          closes=(MINIMAX_CLOSE,), values=(('<parameter name="', PARAMETER_CLOSE),)),
     Form("minicpm", read_minicpm, ("<function", FUNCTION_CLOSE, "<param", "</param>") + _THINK_MARKS, opens=('<function name="', '<functionname="'),
-         blocks=(MINICPM_OPEN, FUNCTION_CLOSE, _minicpm_calls, _minicpm_whole, _minicpm_named), closes=(FUNCTION_CLOSE,), values=(("<param", "</param>"),)),
+         blocks=(MINICPM_OPEN, FUNCTION_CLOSE, _minicpm_calls, _minicpm_whole), closes=(FUNCTION_CLOSE,), values=(("<param", "</param>"),)),
     Form("deepseek", read_deepseek, (DS_CALLS_OPEN, DS_CALLS_CLOSE, DS_CALL_OPEN, DS_CALL_CLOSE, DS_SEP, CALL_OPEN, CALL_CLOSE) + _THINK_MARKS,
          opens=(DS_CALLS_OPEN, DS_CALL_OPEN, CALL_OPEN, FUNCTION_OPEN), cuts=_deepseek_stretches, lead=(DS_CALLS_OPEN,),
          closes=(DS_CALL_CLOSE, CALL_CLOSE, FUNCTION_CLOSE), values=_QWEN_VALUES),
@@ -2775,16 +2664,6 @@ def read_answer(text: str, tools: list, opened: bool = False, form: str | None =
     f = NO_FORM if form is None else FORMS.get(form) or FORMS["qwen"]
     if f.answer is not None:
         return f.answer(text, tools, opened, ended)
-    if f.name == "minicpm":
-        # A value's CDATA section holds its text as it is: the marks in it
-        # cut nothing (_cdata_masked).
-        masked, lt = _cdata_masked(text)
-        if lt is not None:
-            return _cdata_unmasked(_read_answer(masked, tools, opened, f, ended, closed), lt)
-    return _read_answer(text, tools, opened, f, ended, closed)
-
-
-def _read_answer(text: str, tools: list, opened: bool, f, ended: bool, closed: bool) -> dict:
     held: list = []
     token_held = _CLOSE_HELD.set(held)
     try:

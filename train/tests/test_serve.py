@@ -1191,64 +1191,6 @@ class CallFormTests(unittest.TestCase):
         # Qwen's <function=...> is not this form.
         self.assertEqual(T.read_answer("<function=wait>\n<parameter=reason>\nx\n</parameter>\n</function>", [WAIT], form="minicpm")["tool_calls"], [])
 
-    def test_minicpm_and_minimax_values_that_show_their_marks_and_words_that_name_an_opening(self):
-        # (Train your AI session 29: the reading's leftovers of session 27's
-        # review; each case below was read wrong by train-v0.18.0.)
-        write = {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"}, "text": {"type": "string"}}}}}
-        tools = [write, WAIT]
-        cpm = lambda name, **args: (f'<function name="{name}">' + "".join(f'<param name="{k}"><![CDATA[{v}]]></param>' for k, v in args.items())  # noqa: E731
-                                    + "</function>")
-        # MiniCPM5 writes a string with <, & or a line in a CDATA section,
-        # which holds its text as it is: the marks a value shows there cut
-        # nothing (a file cut at a </param> its text showed was handed over).
-        for text in ("x </param> y", "end </function> here", "x </param></function> y", "a </think> b", "<b> & </param",
-                     '<object><param name="m" value="v"></param></object>', '<function name="wait"><param name="reason">r</param></function>'):
-            read = T.read_answer(cpm("write_file", path="a.txt", text=text) + cpm("wait", reason="ok"), tools, form="minicpm")
-            self.assertEqual(self.args(read), [("write_file", {"path": "a.txt", "text": text}), ("wait", {"reason": "ok"})], text)
-            self.assertEqual(read["content"], "", text)
-        read = T.read_answer("<think>plan</think>" + cpm("write_file", path="a.txt", text="a </think> b"), tools, form="minicpm")
-        self.assertEqual((read["reasoning"], self.args(read)), ("plan", [("write_file", {"path": "a.txt", "text": "a </think> b"})]))
-        # An answer that holds the character the section's "<" is put as
-        # while it is read: another one is chosen.
-        read = T.read_answer(cpm("write_file", path="\ue000", text="x </param> y"), tools, form="minicpm")
-        self.assertEqual(self.args(read), [("write_file", {"path": "\ue000", "text": "x </param> y"})])
-        # A draft's section left open, then the call the model made: the
-        # draft stays in the thinking.
-        read = T.read_answer('<think>try <function name="write_file"><param name="text"><![CDATA[draft</think>' + cpm("write_file", path="a.txt", text="x </param> y"),
-                             tools, form="minicpm")
-        self.assertEqual(self.args(read), [("write_file", {"path": "a.txt", "text": "x </param> y"})])
-        # Words that name a call's opening (and an argument's opening and
-        # close) before the call the model made are words: they were read as
-        # a call to the name they show, with that call's arguments.
-        for words in ('It opens with <function name="x"> here. ', 'It opens with <function name="send"> here. ',
-                      'It opens with <function name="x"> and <param name="k"> and </param> here. '):
-            for call in (cpm("wait", reason="ok"), '<function name="wait"><param name="reason">ok</param></function>'):
-                read = T.read_answer(words + call, tools, form="minicpm")
-                self.assertEqual(self.args(read), [("wait", {"reason": "ok"})], words + call)
-                self.assertEqual(read["content"], words.strip(), words + call)
-        # A value that shows a call's opening stays the call's own value.
-        read = T.read_answer('<function name="write_file"><param name="text">opens <function name="x"> so</param></function>', tools, form="minicpm")
-        self.assertEqual(self.args(read), [("write_file", {"text": "opens <function name=\"x\"> so"})])
-        # A value written as it is (MiniCPM5's for a plain string, MiniMax
-        # M2's for every value) that shows its close: words after a close
-        # are the value's own, since the template writes only the next mark
-        # there.
-        read = T.read_answer('<function name="write_file"><param name="text">closes </param> so</param></function>', tools, form="minicpm")
-        self.assertEqual(self.args(read), [("write_file", {"text": "closes </param> so"})])
-        mm = lambda body: "<minimax:tool_call>\n" + body + "\n</minimax:tool_call>"  # noqa: E731
-        read = T.read_answer(mm('<invoke name="write_file">\n<parameter name="path">a.txt</parameter>\n<parameter name="text">closes </parameter> so</parameter>\n</invoke>'),
-                             tools, form="minimax")
-        self.assertEqual(self.args(read), [("write_file", {"path": "a.txt", "text": "closes </parameter> so"})])
-        # A close written twice with only space between: the value is as before.
-        read = T.read_answer(mm('<invoke name="wait">\n<parameter name="reason">ok</parameter>\n</parameter>\n</invoke>'), tools, form="minimax")
-        self.assertEqual(self.args(read), [("wait", {"reason": "ok"})])
-        # MiniMax M2: words that name a group's opening, an invoke and its
-        # close, then the group the model wrote: its call (it was dropped).
-        words = 'It opens with <minimax:tool_call> here, then <invoke name="x"> and </invoke> here.'
-        read = T.read_answer(words + " " + mm('<invoke name="wait">\n<parameter name="reason">ok</parameter>\n</invoke>'), tools, form="minimax")
-        self.assertEqual((self.args(read), read["content"]), ([("wait", {"reason": "ok"})], words))
-
     def test_deepseek_writes_a_call_between_its_marks_in_two_ways(self):
         O, C, o, c, sep = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP
         # The marks as DeepSeek's tokenizers hold them: full-width bars
