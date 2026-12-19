@@ -275,8 +275,15 @@ def _without_empty_thinking(m: dict, render=None, hide: bool = True) -> dict:
     words = content.split(THINK_CLOSE, 1)[-1].lstrip("\n")
     if not hide:
         return {**m, "content": words}
-    if THINK_CLOSE in words and m.get("reasoning_content") is None and getattr(render, "reads_think_tags", True) in (True, "start") \
-            and render is not None and not _opens_thinking(render):
+    apart = m.get("reasoning_content")
+    if THINK_CLOSE in words and (apart is None or (isinstance(apart, str) and not apart.strip())) \
+            and getattr(render, "reads_think_tags", True) in (True, "start") and render is not None and not _opens_thinking(render):
+        # Train your AI session 27's review, its second pass: an empty "reasoning_content" ("" or
+        # spaces, as some exports write one) is none here too, and goes:
+        # kept, the empty thinking was not, and the door read "The mark" as
+        # a thinking again (Llama 3's, Qwen3 Instruct 2507's); and a
+        # template that reads the field (Qwen3's) would write it as well.
+        m = {k: v for k, v in m.items() if k != "reasoning_content"}
         # Train your AI session 27's review: words that name a close keep the empty
         # thinking in front, as the README tells a row to write them: a
         # model whose template writes an answer's words as they are (Llama
@@ -294,7 +301,20 @@ def _holds_hidden(after: list) -> bool:
     thinking, a call's arguments) holds the word _CLOSE_HIDDEN: no close is
     hidden in it, so the word is never put back as a close."""
     try:
-        return _CLOSE_HIDDEN in json.dumps(after, ensure_ascii=False, default=str)
+        text = json.dumps(after, ensure_ascii=False, default=str)
+        # Train your AI session 27's review, its second pass: a call's arguments as the template
+        # is given them (toolcalls.template_messages reads their JSON
+        # first): "AGENTGATES\\u0043LOSEHIDDEN" in the row's text is the
+        # word itself to the template, and was put back as a close.
+        for m in after:
+            for c in (m.get("tool_calls") or []) if isinstance(m, dict) and isinstance(m.get("tool_calls"), list) else []:
+                args = (c.get("function") or {}).get("arguments") if isinstance(c, dict) and isinstance(c.get("function"), dict) else None
+                if isinstance(args, str):
+                    try:
+                        text += json.dumps(json.loads(args), ensure_ascii=False, default=str)
+                    except (ValueError, RecursionError):
+                        pass
+        return _CLOSE_HIDDEN in text
     except (TypeError, ValueError, RecursionError):
         return True
 

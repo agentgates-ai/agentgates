@@ -1661,6 +1661,12 @@ class CallFormTests(unittest.TestCase):
         self.assertEqual(ex, {"prompt": plain(user, None, True), "completion": "<think></think>" + words + "<eos>"})
         read = self.served(FormTok("glm"), ex)
         self.assertEqual((read["reasoning"], read["content"]), (None, words))
+        # Train your AI session 27's review, its second pass: an empty "reasoning_content" beside
+        # it (some exports write "") is none: the same answer learned.
+        for empty in ("", "  "):
+            [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think></think>" + words, "reasoning_content": empty}]}], plain)
+            self.assertEqual(ex["completion"], "<think></think>" + words + "<eos>", repr(empty))
+            self.assertEqual(self.served(FormTok("glm"), ex)["content"], words, repr(empty))
         [ex] = R.chat_examples([{"messages": user + [{"role": "assistant", "content": "<think></think>" + words}]}], T.template_render(DeepSeekTok("r1-0528")))
         self.assertEqual(ex["completion"], words + "<eos>")
         # The word that hides a close never stays in an example.

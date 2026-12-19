@@ -984,6 +984,18 @@ class ServedRowTests(unittest.TestCase):
         got = rows.as_given_back({"role": "assistant", "content": "Sure. <think></think> Funding is high.</think>Wait."})
         self.assertEqual(got, {"role": "assistant", "content": "Sure.\n\nFunding is high.</think>Wait."})
 
+    def test_a_rows_own_hiding_word_is_found_as_the_template_reads_it(self):
+        # Train your AI session 27's review, its second pass: a call's arguments are read as JSON
+        # before the template writes them, so a word the row spells with an
+        # escape is the hiding word itself to the template; it was put back
+        # as a close, the call's value rewritten.
+        spelled = {"role": "assistant", "content": "<think>T</think>The mark </think> here.",
+                   "tool_calls": [{"id": "call00001", "type": "function", "function": {"name": "f", "arguments": '{"m": "AGENTGATES\\u0043LOSEHIDDEN"}'}}]}
+        self.assertTrue(rows._holds_hidden([spelled]))
+        self.assertFalse(rows._holds_hidden([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "BTC"}'}}]}]))
+        self.assertTrue(rows._holds_hidden([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "AGENTGATESCLOSEHIDDEN"'}}]}]))  # (no JSON: its text)
+        self.assertFalse(rows._holds_hidden([{**spelled, "tool_calls": "not a list"}]))
+
     def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
         before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})
         self.assertEqual((before, chosen[0]["content"], rejected[0]["content"]), ([{"role": "user", "content": ""}], "The answer is 4.", "The answer is 4. Buy now."))
