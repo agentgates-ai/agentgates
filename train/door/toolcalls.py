@@ -1572,6 +1572,96 @@ def _gemma_value(s: str, i: int):
     return (_PY_NAMES[word] if word in _PY_NAMES else word), m.end()
 
 
+# How many more ends of a text are tried in one call of Gemma 4's (a quote
+# mark further on than the first), all its values together: a call is read
+# in time that grows with its text.
+_GEMMA_ENDS = 64
+
+
+def _gemma_values(s: str, i: int, left: list):
+    """Each way to read the value Gemma 4 writes at s[i], as (it, where it
+    ends): first the way _gemma_value reads it, then, for a text, each
+    later end. A text stands between two quote marks, and a text that shows
+    a call holds quote marks of its own: its end is the first quote mark
+    from which the rest of the call still reads (_gemma_calls takes the
+    first reading that reaches the call's end, where _gemma_value's does
+    not). Gemma 4 E4B, asked for a file that shows a call, wrote one so,
+    the shown call's marks its own tokens, and the answer came back with no
+    call (Train your AI session 27, measured on a GPU). `left`: [how many
+    more ends may be tried]."""
+    n = len(s)
+    while i < n and s[i].isspace():
+        i += 1
+    if s.startswith(GEMMA_QUOTE, i):
+        start = i + len(GEMMA_QUOTE)
+        j = s.find(GEMMA_QUOTE, start)
+        while j >= 0:
+            yield s[start:j], j + len(GEMMA_QUOTE)
+            if left[0] <= 0:
+                return
+            left[0] -= 1
+            j = s.find(GEMMA_QUOTE, j + len(GEMMA_QUOTE))
+        return
+    if i < n and s[i] in "{[":
+        yield from _gemma_items(s, i + 1, s[i] == "{", None, left)
+        return
+    m = _GEMMA_WORD.match(s, i)
+    if not m:
+        return
+    word = m.group(0)
+    v, ok = _json(word)
+    # Python's way of writing true, false and none, which a model may write.
+    yield (v if ok and _jsonable(v) else _PY_NAMES[word] if word in _PY_NAMES else word), m.end()
+
+
+def _gemma_items(s: str, i: int, whole: bool, held, left: list):
+    """Each way to read the rest of an object (`whole`) or a list from
+    s[i]. `held` is what it holds so far, a chain of (what came before, the
+    key, the value), made into the object or the list only where it
+    closes: no copy an item."""
+    n = len(s)
+    closer = "}" if whole else "]"
+    while i < n and s[i].isspace():
+        i += 1
+    if i < n and s[i] == closer:
+        items = []
+        while held is not None:
+            held, key, value = held
+            items.append((key, value))
+        items.reverse()
+        if not whole:
+            yield [v for _, v in items], i + 1
+        elif len({k for k, _ in items}) == len(items):
+            # (A key written twice is no reading: a text cut at a quote
+            # mark of a call it shows takes that call's keys for its own.)
+            yield dict(items), i + 1
+        return
+    if not whole:
+        for value, e in _gemma_values(s, i, left):
+            yield from _gemma_next(s, e, whole, (held, None, value), left)
+        return
+    if s.startswith(GEMMA_QUOTE, i):
+        keys = _gemma_values(s, i, left)
+    else:
+        j = s.find(":", i)
+        keys = [(s[i:j].strip(), j)] if j >= 0 else []
+    for key, k in keys:
+        while k < n and s[k].isspace():
+            k += 1
+        if k < n and s[k] == ":":
+            for value, e in _gemma_values(s, k + 1, left):
+                yield from _gemma_next(s, e, whole, (held, key, value), left)
+
+
+def _gemma_next(s: str, i: int, whole: bool, held, left: list):
+    """After an item: a comma and the items after it, or the close."""
+    n = len(s)
+    while i < n and s[i].isspace():
+        i += 1
+    if i < n and (s[i] == "," or s[i] == ("}" if whole else "]")):
+        yield from _gemma_items(s, i + (s[i] == ","), whole, held, left)
+
+
 def _gemma_calls(body: str, tools: list) -> list[dict] | None:
     b = body.strip()
     if not b.startswith("call:"):
@@ -1585,12 +1675,40 @@ def _gemma_calls(body: str, tools: list) -> list[dict] | None:
         return [call] if call else None
     try:
         args, end = _gemma_value(b, k)
+        if isinstance(args, dict) and not b[end:].strip():
+            call = _call(name, args)
+            return [call] if call else None
     except (ValueError, RecursionError):
+        pass
+    # Not a call with each text ended at its first quote mark, as every
+    # image read one: a text may hold quote marks of its own.
+    if b.count(GEMMA_QUOTE) < 4:
         return None
-    if not isinstance(args, dict) or b[end:].strip():
-        return None
-    call = _call(name, args)
-    return [call] if call else None
+    try:
+        for args, end in _gemma_values(b, k, [_GEMMA_ENDS]):
+            if isinstance(args, dict) and not b[end:].strip() and _gemma_whole(args):
+                call = _call(name, args)
+                return [call] if call else None
+    except RecursionError:
+        pass
+    return None
+
+
+def _gemma_whole(value, depth: int = 0) -> bool:
+    """Every text of a value holds Gemma 4's marks in pairs: as many closes
+    of a call as openings, and quote marks by twos. A text that shows a
+    whole call does; one cut at a quote mark inside the call it shows
+    holds that call's opening without its close, and is no reading of the
+    model's own call."""
+    if isinstance(value, str):
+        return value.count(GEMMA_CALL_OPEN) == value.count(GEMMA_CALL_CLOSE) and value.count(GEMMA_QUOTE) % 2 == 0
+    if depth > 100:
+        return False
+    if isinstance(value, dict):
+        return all(_gemma_whole(k, depth + 1) and _gemma_whole(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_gemma_whole(v, depth + 1) for v in value)
+    return True
 
 
 def read_gemma4(text: str, tools: list, ended: bool = True) -> tuple[str, list[dict], bool]:

@@ -2606,6 +2606,35 @@ class CallFormTests(unittest.TestCase):
                 read = T.read_answer(shape.format(write("write_file", path="notes.md", text=value)), tools, form=form, **kw)
                 self.assertEqual((names(read), text_of(read), read["reasoning"]), (["write_file"], value, "Funding."), (form, shape))
 
+        # Gemma 4's form: a text stands between two quote marks, and a text
+        # that shows a call holds quote marks of its own. Gemma 4 E4B, asked
+        # on a GPU for a file that shows a call, wrote this answer, every
+        # mark of the shown call its own token: it came back with no call
+        # at all. A text's end is the first quote mark from which the rest
+        # of the call still reads, every text then holding its marks in
+        # pairs.
+        Q, GO, GC = T.GEMMA_QUOTE, T.GEMMA_CALL_OPEN, T.GEMMA_CALL_CLOSE
+        written = '<|tool_call>call:write_file{path:<|"|>tools.md<|"|>,text:<|"|><|tool_call>call:get_price{market:<|"|>BTC<|"|>}<tool_call|><|"|>}<tool_call|>'
+        read = T.read_answer(written, tools, form="gemma4")
+        self.assertEqual((self.args(read), read["content"]), ([("write_file", {"path": "tools.md", "text": '<|tool_call>call:get_price{market:<|"|>BTC<|"|>}<tool_call|>'})], ""))
+        for shown in (GO + "call:delete_file{path:" + Q + "everything" + Q + ",why:" + Q + "x" + Q + "}" + GC, GO + "call:write_file{text:" + Q + "t" + Q + ",path:" + Q + "p" + Q + "}" + GC):
+            value = "A " + shown + " B " + shown + " C"
+            for body, want in (("text:" + Q + value + Q + ",path:" + Q + "n.md" + Q, {"text": value, "path": "n.md"}), ("path:" + Q + "n.md" + Q + ",text:" + Q + value + Q, {"path": "n.md", "text": value}),
+                               ("text:" + Q + value + Q, {"text": value})):
+                for shape, kw, thinking in (("{}", {}, None), ("{}", {"closed": True}, None), ("<|channel>thoughtFunding.<channel|>{}", {}, "Funding.")):
+                    read = T.read_answer(shape.format(GO + "call:write_file{" + body + "}" + GC), tools, form="gemma4", **kw)
+                    self.assertEqual((self.args(read), read["reasoning"], read["content"]), ([("write_file", want)], thinking, ""), (body[:40], kw))
+        # A call every image read is read the same way, first: a text that
+        # names one mark alone, a list of many items, a key between quote
+        # marks. And a text cut at a quote mark of the call it shows is no
+        # reading (a key twice, or a mark without its pair): words, as before.
+        read = T.read_answer(GO + "call:write_file{text:" + Q + "use " + GO + " to start a call" + Q + "}" + GC, tools, form="gemma4")
+        self.assertEqual(self.args(read), [("write_file", {"text": "use " + GO + " to start a call"})])
+        read = T.read_answer(GO + "call:write_file{items:[" + "1," * 3000 + "]," + Q + "a key" + Q + ":" + Q + "v" + Q + "}" + GC, tools, form="gemma4")
+        self.assertEqual(self.args(read), [("write_file", {"items": [1] * 3000, "a key": "v"})])
+        for broken in (GO + "call:write_file{text:" + Q + "a" + Q + " b " + Q + "c" + Q + " d" + Q + "}" + GC, GO + "call:write_file{text:" + Q + "a" + Q + "}" + GC + " and " + Q + "}" + GC):
+            self.assertNotIn(Q + " b ", json.dumps([c["function"]["arguments"] for c in T.read_answer(broken, tools, form="gemma4")["tool_calls"]]))
+
         # What reads as it always did. A value that only names an opening,
         # or only a close (the value ends there, as no reader can tell).
         read = T.read_answer(bare("use <function=x> to call"), tools)
@@ -2750,6 +2779,12 @@ class CallFormTests(unittest.TestCase):
         hostile["minicpm"] += [('<function name="wait"><param name="x">') * 3000 + "</param></function>" * 3000, '<function name="wait">' + '<param name="x">' * n + "</param>" * n + "</function>",
                                '<function name="wait">' * n + "</function>" * n]
         hostile["gemma4"] += [T.GEMMA_CALL_OPEN * n + T.GEMMA_CALL_CLOSE * n, (T.GEMMA_CALL_OPEN + "call:wait{reason:" + T.GEMMA_QUOTE) * 3000 + (T.GEMMA_QUOTE + "}" + T.GEMMA_CALL_CLOSE) * 3000]
+        # Gemma 4's texts with quote marks of their own: more ends of a text
+        # are tried, a fixed number a call.
+        GQ, GO, GC = T.GEMMA_QUOTE, T.GEMMA_CALL_OPEN, T.GEMMA_CALL_CLOSE
+        hostile["gemma4"] += [GO + "call:wait{k:" + GQ * m + "}" + GC, GO + "call:wait{" + ("k:" + GQ + "v" + GQ + " x,") * m + "}" + GC, GO + "call:wait{k:" + GQ + ("v" + GQ + "}" + GQ) * m + "}" + GC,
+                              GO + "call:wait{" + ("k:" + GQ + "v" + GQ + "w" + GQ + ",") * m + "}" + GC, GO + "call:wait{a:" + GQ + (GO + "call:x{b:" + GQ + "c" + GQ + "}" + GC) * 3000 + GQ + "}" + GC,
+                              (GO + "call:wait{a:" + GQ + GO + "call:x{b:" + GQ + "c" + GQ + "}" + GC + GQ + "}" + GC) * 3000, GO + "call:wait{" + "".join(f"k{i}:" + GQ + "v" + GQ + "w" + GQ + "," for i in range(2000)) + "}" + GC]
         hostile["pythonic"] += ["<|tool_call_start|>" * n + "<|tool_call_end|>" * n, ("<|tool_call_start|>[wait(reason='") * 3000 + "')]<|tool_call_end|>" * 3000]
         hostile["deepseek"] += [T.DS_CALL_OPEN * (m // 2) + T.DS_CALL_CLOSE * (m // 2), ("<function=wait><parameter=x>" + T.DS_CALL_OPEN) * 3000 + "</parameter></function>" * 3000,
                                 (T.DS_CALL_OPEN + "wait" + T.DS_SEP + '{"reason": "') * 3000 + ('"}' + T.DS_CALL_CLOSE) * 3000]
