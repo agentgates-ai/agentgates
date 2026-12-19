@@ -782,15 +782,16 @@ def main(job_path: str) -> None:
     # never read again here from the model's own config, which could part
     # from the plan and run a paid job out of memory.
     experts_four = False
-    experts_unit = None
+    experts_format = None
     if bits == 4 and job.get("experts_four") is True:
-        # The unit its experts are made 4 bits in (fourbit.UNITS): across GPUs
-        # each GPU's own experts, one expert at a time; on one GPU the job's,
-        # the door's decision.
-        experts_unit = fourbit.UNIT_EXPERT if shard else (job.get("experts_unit") or fourbit.UNIT_LAYER)
-        if experts_unit not in fourbit.UNITS:
-            raise SystemExit(f"no unit {experts_unit!r} to make a mixture's experts 4 bits in")
-        fourbit.install(experts_unit)
+        # The format its experts are made 4 bits in (fourbit.FORMATS): the
+        # door's, carried in the job ("block" from train 0.20.0 on: each
+        # block of 64 values its own scale, the same bytes however the
+        # experts are spread). Spread across GPUs, no other holds.
+        experts_format = job.get("experts_format") or fourbit.FORMAT_BLOCK
+        if experts_format not in fourbit.FORMATS or (shard and experts_format != fourbit.FORMAT_BLOCK):
+            raise SystemExit(f"no format {experts_format!r} to make this mixture's experts 4 bits in")
+        fourbit.install(experts_format)
         experts_four = True
         # Each layer's experts are read back to 16 bits as it computes:
         # its activations are worked out again on the way back, so no layer
@@ -1051,7 +1052,7 @@ def main(job_path: str) -> None:
         say(f"its adapter's {len(state)} weights loaded")
 
     if experts_four:
-        held, at4 = fourbit.experts_held_at_4_bits(trainer.model)
+        held, at4 = fourbit.experts_held_at_4_bits(trainer.model, experts_format)
         if not held:
             # Its config names experts and it holds no experts layer: a
             # dense model saved with its config class's defaults (Nemotron-H
@@ -1060,7 +1061,7 @@ def main(job_path: str) -> None:
             # review of Train your AI session 29: the job stopped here).
             say("its config names experts and it holds no experts layer: it trains as a dense model, its weights read at 4 bits")
         elif at4 != held:
-            raise SystemExit(f"{at4} of the model's {held} experts tensors were read at 4 bits")
+            raise SystemExit(f"{at4} of the model's {held} experts tensors were read at 4 bits in the format {experts_format!r}")
         else:
             say(f"its experts read at 4 bits as the engine reads them: {held} tensors")
     routers = adapter.routers_trained(trainer.model)
@@ -1086,9 +1087,11 @@ def main(job_path: str) -> None:
             "goal": goal,
             "method": method,
             "bits": bits,
-            # The unit its experts were made 4 bits in (fourbit.UNITS): it is
-            # served in the same unit, so it meets the bytes it trained on.
-            **({"experts_unit": experts_unit} if experts_four else {}),
+            # The format its experts were made 4 bits in (fourbit.FORMATS),
+            # and whether they alone were (spread across GPUs: every other
+            # weight at 16 bits): it is served so, and meets the bytes it
+            # trained on.
+            **({"experts_format": experts_format, "experts_alone": bool(shard)} if experts_four else {}),
             "base": job["base"],
             "from": start_from["model"] if start_from else None,
             "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],

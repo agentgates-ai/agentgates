@@ -172,6 +172,10 @@ def entry_for(spec: dict) -> dict:
         # mixture's experts need at 4 bits, and whether one layer's tensor
         # stays within what bitsandbytes counts.
         "expert_width": hub.expert_width_of(config) if hub.is_moe(config) else None,
+        # How many of its layers hold experts (hub.py moe_layers_of): its
+        # experts' size in all, for a plan that reads them alone at 4 bits
+        # across GPUs (Train your AI session 30).
+        "moe_layers": hub.moe_layers_of(config) if hub.is_moe(config) else None,
         "files": sorted(files, key=lambda f: f["name"]),
     }
 

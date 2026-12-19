@@ -1,6 +1,6 @@
 """On CPU, with the trainer's libraries and bitsandbytes: a mixture spread
 across processes as it loads, its experts at 4 bits (trainer/spread.py with
-`experts_four`, trainer/fourbit.py quantize_experts), holds byte for byte the
+`experts_four`, trainer/fourbit.py quantize_blocks), holds byte for byte the
 experts one process makes 4 bits from the same model, and trains alike.
 
     python3 tests/check_fourbit_spread.py
@@ -16,10 +16,10 @@ Two small mixtures with random weights, made here:
 
 The reference is the model loaded whole in one process the trainer's way
 (TRL's create_model_from_path, 16 bits, 8-bit blocks opened), each layer's
-experts then made 4 bits one expert at a time. Spread as the trainer spreads
-it at 4 bits (each process its own whole experts, the rest at 16 bits under
-FSDP2), on two processes, and glm5 on four too (one expert each), it passes
-when:
+experts then made 4 bits in the "block" format (each block of 64 values its
+own 32-bit scale). Spread as the trainer spreads it at 4 bits (each process
+its own whole experts, the rest at 16 bits under FSDP2), on two processes,
+and glm5 on four too (one expert each), it passes when:
 
 1. every experts tensor a process holds is 4 bits, no DTensor, and outside
    FSDP2, while the other weights are FSDP2's at 16 bits;
@@ -30,8 +30,16 @@ when:
    trainer's way agree with the reference's to bfloat16's rounding (the
    experts' sums run in another order across processes);
 4. on the reference, one call reading a layer's experts back gives each
-   expert exactly what bitsandbytes' own call gives that expert alone with
-   its scales' own scales (quantize_experts reads them back as it does).
+   expert exactly what bitsandbytes' own calls give that expert made 4 bits
+   and read back alone;
+5. loaded the way the serving process loads a model trained so
+   (server/serve.py load_model: its experts alone at 4 bits, made as they
+   load, every other weight at 16 bits, 8-bit blocks opened as the trainer
+   opens them), the model holds the reference's experts byte for byte, no
+   4-bit linear layer, and answers exactly as the reference;
+6. the serving process's placement across GPUs (trainer/fourbit.py
+   alone_device_map, on no device here) counts the experts at 4 bits: the
+   model goes on two GPUs that hold 75% of it each, on none that hold 10%.
 """
 
 from __future__ import annotations
@@ -137,7 +145,7 @@ def worker(folder: str, out_file: str) -> None:
     import spread
 
     world = int(os.environ["WORLD_SIZE"])
-    fourbit.install(fourbit.UNIT_EXPERT)
+    fourbit.install(fourbit.FORMAT_BLOCK)
     spread.install(folder, experts_four=True)
     distributed = spread.config(world, folder)
     said: dict = {"distributed": distributed}
@@ -185,6 +193,95 @@ def worker(folder: str, out_file: str) -> None:
     dist.destroy_process_group()
 
 
+def serve_worker(folder: str, out_file: str) -> None:
+    """The model loaded the serving process's way (server/serve.py
+    load_model), its experts alone at 4 bits in the "block" format; what it
+    holds and its answer on each row, written for the parent to compare."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers import AutoConfig
+
+    sys.path.insert(0, str(HERE.parent))
+    os.environ["AGENTGATES_ALLOW_CPU"] = "1"
+    import transformers
+
+    from server import serve
+    from trainer import fourbit as served_fourbit
+
+    torch.set_num_threads(1)
+    spec = {"quantize": "4bit", "experts_four": True, "experts_alone": True, "experts_format": served_fourbit.FORMAT_BLOCK}
+    config = AutoConfig.from_pretrained(folder, trust_remote_code=False)
+    cls = getattr(transformers, config.architectures[0])
+    model = serve.load_model(spec, folder, config, cls, False, {})
+    own, said = {}, {}
+    held, at4 = served_fourbit.experts_held_at_4_bits(model, served_fourbit.FORMAT_BLOCK)
+    said.update(expertsHeld=held, expertsAt4Bits=at4, linear4bit=sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit"),
+                otherDtypes=sorted({str(p.dtype) for n, p in model.named_parameters() if not served_fourbit.is_quantized(p)}))
+    for name, module, p in experts_tensors(model):
+        t = getattr(module, p)
+        if served_fourbit.is_quantized(t):
+            own[f"__codes__.{name}.{p}"] = t.data.reshape(-1).contiguous()
+            own[f"__absmax__.{name}.{p}"] = t.quant_state.absmax.contiguous()
+    model.requires_grad_(False)
+    for row in range(len(cs.TOKENS)):
+        own[f"__logits__@{row}"] = cs.forward(model, row).contiguous()
+    save_file(own, out_file)
+    Path(out_file + ".json").write_text(json.dumps(said))
+
+
+def serve_load(folder: Path, work: Path, whole: dict) -> dict:
+    """5: the serving process's loading, against the reference."""
+    import torch
+    from safetensors.torch import load_file
+
+    out = work / f"served-{folder.name}.safetensors"
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
+    run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--serve", str(folder), str(out)], env=env, capture_output=True, text=True, timeout=600)
+    if run.returncode != 0 or not out.exists():
+        lines = [l.strip() for l in (run.stderr or "").splitlines() + (run.stdout or "").splitlines() if l.strip()]
+        why = [l for l in lines if re.match(r"^[A-Za-z_.]*(Error|Exception)\b", l)]
+        return {"ok": False, "failed": " | ".join(l[:300] for l in (why[:3] or lines[-6:]))}
+    said = json.loads(Path(str(out) + ".json").read_text())
+    have = load_file(str(out))
+    differ = [k for k in whole if k.startswith(("__codes__.", "__absmax__.")) and (k not in have or not torch.equal(have[k], whole[k]))]
+    answers = [k for k in whole if k.startswith("__logits__@")]
+    same_answers = all(k in have and torch.equal(have[k], whole[k]) for k in answers)
+    ok = (not differ and said.get("expertsHeld") and said.get("expertsAt4Bits") == said.get("expertsHeld") and said.get("linear4bit") == 0
+          and bool(answers) and same_answers)
+    return {"ok": bool(ok), **said, "expertsDiffer": differ[:6], "answersCompared": len(answers), "sameAnswers": same_answers}
+
+
+def placement(folder: Path) -> dict:
+    """6: alone_device_map counts the experts at 4 bits."""
+    import torch
+    import transformers
+    from transformers import AutoConfig
+
+    import fourbit
+
+    cfg = AutoConfig.from_pretrained(str(folder), trust_remote_code=False)
+    cls = getattr(transformers, cfg.architectures[0])
+    with torch.device("meta"):
+        model = cls(cfg)
+    size = 0
+    for module in model.modules():
+        for name, p in module.named_parameters(recurse=False):
+            size += p.numel() * (fourbit.BLOCK_BYTES if fourbit.is_expert_param(module, name) else 2)
+    out = {"bytesAt4Bits": int(size)}
+    try:
+        placed = fourbit.alone_device_map(folder, [int(size * 0.75), int(size * 0.75)])
+        out["onTwo"] = sorted({str(v) for v in placed.values()})
+    except ValueError as err:
+        out["onTwo"] = f"refused: {str(err)[:200]}"
+    try:
+        fourbit.alone_device_map(folder, [int(size * 0.1), int(size * 0.1)])
+        out["onSmall"] = "placed"
+    except ValueError:
+        out["onSmall"] = "refused"
+    out["ok"] = out["onTwo"] == ["0", "1"] and out["onSmall"] == "refused"
+    return out
+
+
 def spread_load(folder: Path, work: Path, processes: int) -> dict:
     out = work / f"four-{folder.name}-{processes}.safetensors"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
@@ -217,18 +314,18 @@ def reference(folder: Path) -> tuple[dict, dict]:
     said: dict = {"exactReadBack": True, "experts": 0}
     for name, module, p in experts_tensors(model):
         t = getattr(module, p).detach()
-        packed, state = fourbit.quantize_experts(t.to(torch.bfloat16).contiguous())
+        packed, state = fourbit.quantize_blocks(t.to(torch.bfloat16).contiguous())
         held = fourbit.held_at_4_bits(packed, state)
         module._parameters[p] = held
         read = fourbit.dequantized(held, torch.bfloat16)
         whole[f"__codes__.{name}.{p}"] = packed.reshape(-1).contiguous()
         whole[f"__absmax__.{name}.{p}"] = state.absmax.contiguous()
         whole[f"__read__.{name}.{p}"] = read.contiguous()
-        # 4: each expert alone, by bitsandbytes' own calls with its scales'
-        # own scales, reads back what the one call reads for it.
+        # 4: each expert alone, made 4 bits and read back by bitsandbytes'
+        # own calls, reads back what the one call reads for it.
         for e in range(t.shape[0]):
-            pe, se = fourbit.quantize(t[e].to(torch.bfloat16).contiguous())
-            if not torch.equal(dequantize_4bit(pe, se), read[e]):
+            pe, se = fourbit.quantize_blocks(t[e:e + 1].to(torch.bfloat16).contiguous())
+            if not torch.equal(dequantize_4bit(pe, se), read[e:e + 1]):
                 said["exactReadBack"] = False
         said["experts"] += int(t.shape[0])
     model.requires_grad_(False)
@@ -276,6 +373,9 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
     whole, said = reference(folder)
     result["reference"] = said
     ok = said["exactReadBack"] and said["experts"] > 0
+    result["served"] = serve_load(folder, work, whole)
+    result["placement"] = placement(folder)
+    ok = ok and result["served"]["ok"] and result["placement"]["ok"]
     for processes in runs:
         s = spread_load(folder, work, processes)
         key = f"on{processes}"
@@ -306,13 +406,16 @@ def main() -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--worker":
         worker(sys.argv[2], sys.argv[3])
         return 0
+    if len(sys.argv) == 4 and sys.argv[1] == "--serve":
+        serve_worker(sys.argv[2], sys.argv[3])
+        return 0
     import bitsandbytes
     import torch
     import transformers
 
     import fourbit
 
-    fourbit.install(fourbit.UNIT_EXPERT)
+    fourbit.install(fourbit.FORMAT_BLOCK)
     results = []
     with tempfile.TemporaryDirectory() as tmp:
         for kind, runs in (("glm5", [PROCESSES, 4]), ("qwen35-fused", [PROCESSES]), ("qwen35-one", [PROCESSES])):

@@ -376,7 +376,10 @@ class Jobs:
         if bits == 4:
             if method == "full":
                 raise JobError('"bits": 4 trains an adapter on the weights read at 4 bits: leave out "method", or "lora"', code="bad_setting")
-            problem = hub.four_bit_problem(entry)
+            # Across GPUs a mixture's experts alone are read at 4 bits, from
+            # a checkpoint kept at 8 bits opened to 16 first (hub.py
+            # four_bit_spread_plan).
+            problem = hub.four_bit_problem(entry, opened=n > 1 and hub.experts_whole(entry, n))
             if problem:
                 raise JobError(f"{base} does not train at 4 bits: {problem}", code="bad_setting")
         shape = self._gpu_shape()
@@ -400,9 +403,12 @@ class Jobs:
         # At 4 bits: the weights, their room, and a row of FOUR_BIT_MIN_TOKENS.
         need4 = (hub.four_bit_need(entry) + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
+        spread4 = hub.four_bit_spread_need(entry, n) if n > 1 and hub.experts_whole(entry, n) and hub.experts_at_4_bits(entry) else None
+        spread_words = (f", or about {(spread4 + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9:.0f} GB on each of this machine's {n} GPUs "
+                        "with its experts alone read at 4 bits") if spread4 is not None else ""
         if bits == 4:
-            raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens, more than this machine's GPU holds ({sizes[0]:.0f} GB): "
-                           "a machine with a larger GPU trains it", code="does_not_fit")
+            raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens{spread_words}, more than this machine holds ({have}): "
+                           "a machine with a larger GPU, or more of them, trains it", code="does_not_fit")
         if method == "full":
             raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
@@ -600,8 +606,9 @@ class Jobs:
                 if plan.get("parallel") == "shard":
                     self._log(job_id, f"it is spread across the machine's {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)")
                 if plan.get("bits") == 4:
-                    self._log(job_id, f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)"
-                              + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
+                    where = (f"its experts alone are read at 4 bits, every other weight at 16, to train an adapter spread across its {plan['gpus']} GPUs, about {plan.get('perGpuGb')} GB on each (an estimate)"
+                             if plan.get("parallel") == "shard" else f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
+                    self._log(job_id, where + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:
@@ -646,7 +653,12 @@ class Jobs:
                 # the door's decision from the entry it planned the job on
                 # (door/hub.py experts_four), the one both serving processes
                 # follow; the trainer never decides it from the model's config.
-                "experts_four": bool(job["base"] and (job.get("parallel") or {}).get("bits") == 4 and hub.experts_four(entry)),
+                "experts_four": bool(job["base"] and (job.get("parallel") or {}).get("bits") == 4
+                                     and hub.experts_four(entry, opened=(job.get("parallel") or {}).get("parallel") == "shard")),
+                # The format its experts are made 4 bits in (hub.FORMATS): the
+                # trainer follows it and writes it into model.json, and the
+                # model is served in it.
+                "experts_format": hub.FORMAT_NEW,
                 "image": self.version,
                 "from": job.get("from"),
             }
@@ -841,7 +853,7 @@ class Jobs:
         if self.trainer:
             return [*self.trainer, job_json], str(folder), env
         runner = str(Path(__file__).resolve().parent.parent / "trainer" / "run.py")
-        if (job.get("parallel") or {}).get("bits") == 4:
+        if (job.get("parallel") or {}).get("bits") == 4 and (job.get("parallel") or {}).get("parallel") != "shard":
             # Read at 4 bits, one GPU holds it: one process, on the first.
             if len(self.gpus) > 1:
                 env["CUDA_VISIBLE_DEVICES"] = "0"

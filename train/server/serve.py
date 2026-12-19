@@ -100,6 +100,110 @@ class Inbox:
             self.stops.pop(rid, None)
 
 
+def opened_config(config):
+    """The config that opens a checkpoint kept at fewer bits to 16 as it
+    loads, as the trainer loads it (TRL's create_model_from_path: FP8 and
+    MXFP4), or None for one kept at 16."""
+    quant = getattr(config, "quantization_config", None)
+    method = (quant.get("quant_method") if isinstance(quant, dict) else getattr(quant, "quant_method", None)) if quant is not None else None
+    method = str(getattr(method, "value", method) or "").lower()
+    if method == "fp8":
+        from transformers import FineGrainedFP8Config
+
+        return FineGrainedFP8Config(dequantize=True)
+    if method == "mxfp4":
+        from transformers import Mxfp4Config
+
+        return Mxfp4Config(dequantize=True)
+    return None
+
+
+def alone_device_map(weights) -> dict:
+    """Where a model held "experts alone" goes across the machine's GPUs
+    (trainer/fourbit.py alone_device_map): whole layers in order, each GPU
+    keeping free one layer's experts read back to 16 bits and room for a
+    chat beside the layers it holds."""
+    import torch
+
+    back = fourbit.experts_read_back_bytes(weights)
+    usable = []
+    for i in range(torch.cuda.device_count()):
+        free, _ = torch.cuda.mem_get_info(i)
+        usable.append(max(0, int(free * 0.9) - back - (2 << 30)))
+    placed = fourbit.alone_device_map(weights, usable)
+    say(f"its layers across {len(set(placed.values()))} of {len(usable)} GPUs, its experts at 4 bits, every other weight at 16")
+    return placed
+
+
+def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
+    """The model's weights loaded as the spec says (bf16 on the GPUs, or at
+    4 bits as the model trained), as the trainer loaded them."""
+    import torch
+
+    # Every listed model fits one GPU: "sequential" keeps it on the first
+    # (one GPU answers faster than a model split across them), spilling to
+    # the next only for a model that does not fit.
+    # The owner's ask: the weights read at 4 bits (NF4, the compute in
+    # bf16), as an adapter trained at 4 bits read them.
+    four = {}
+    experts_four = False
+    device_map = "sequential" if cuda else None
+    dtype = torch.bfloat16 if cuda else torch.float32
+    if spec.get("quantize") == "4bit":
+        # Only a mixture's experts at 4 bits, every other weight at 16:
+        # a model trained at 4 bits across GPUs, held as the trainer held
+        # it (trainer/spread.py; the door says so from its model.json).
+        alone = bool(spec.get("experts_four") and spec.get("experts_alone"))
+        if not cuda and not (alone and os.environ.get("AGENTGATES_ALLOW_CPU") == "1"):
+            raise RuntimeError("weights read at 4 bits are served on a GPU alone")
+        # The format its experts are made 4 bits in: the one the model
+        # trained in (its model.json), as the door says.
+        fmt = spec.get("experts_format") or fourbit.FORMAT_LAYER
+        if alone:
+            fourbit.install(fmt)
+            fourbit.install_alone(fmt)
+            four["experts_implementation"] = fourbit.EXPERTS
+            # A checkpoint kept at 8 bits (or 4, MXFP4) is opened to 16
+            # bits as the trainer opens it (TRL's create_model_from_path).
+            opened = opened_config(config)
+            if opened is not None:
+                four["quantization_config"] = opened
+            if cuda:
+                device_map = alone_device_map(weights)
+            dtype = torch.bfloat16
+            experts_four = True
+        else:
+            from transformers import BitsAndBytesConfig
+
+            four = {"quantization_config": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                                                              bnb_4bit_compute_dtype=torch.bfloat16)}
+            # A mixture whose experts the image reads at 4 bits
+            # (trainer/fourbit.py): its experts made 4 bits as they load, as
+            # the trainer made them, where transformers' 4 bits keep them at
+            # 16 (as for any other mixture, served so when asked). The door
+            # decides it (door/serving.py, "experts_four"), from the base
+            # model's entry, as it plans training.
+            if spec.get("experts_four"):
+                fourbit.install(fmt)
+                four["experts_implementation"] = fourbit.EXPERTS
+                experts_four = True
+    model = cls.from_pretrained(weights, dtype=dtype, device_map=device_map, trust_remote_code=False,
+                                # No kernels from Hugging Face: offline they fail to
+                                # download and no model loads on a GPU (the Dockerfile says why).
+                                use_kernels=False, **safe, **four)
+    if experts_four:
+        held, at4 = fourbit.experts_held_at_4_bits(model, fmt)
+        if not held:
+            # (A dense model whose config names experts, as the trainer
+            # trains it: trainer/run.py.)
+            say("its config names experts and it holds no experts layer: it is served as a dense model, its weights read at 4 bits")
+        elif at4 != held:
+            raise RuntimeError(f"{at4} of the model's {held} experts tensors were read at 4 bits")
+        else:
+            say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
+    return model
+
+
 class Served:
     def __init__(self, spec: dict):
         import torch
@@ -133,45 +237,7 @@ class Served:
         # The class the config names, as the trainer loads it (TRL's
         # create_model_from_path): an adapter's weights fit only that class.
         cls = getattr(transformers, (config.architectures or [""])[0], None) or AutoModelForCausalLM
-        # Every listed model fits one GPU: "sequential" keeps it on the first
-        # (one GPU answers faster than a model split across them), spilling to
-        # the next only for a model that does not fit.
-        # The owner's ask: the weights read at 4 bits (NF4, the compute in
-        # bf16), as an adapter trained at 4 bits read them.
-        four = {}
-        experts_four = False
-        if spec.get("quantize") == "4bit":
-            if not cuda:
-                raise RuntimeError("weights read at 4 bits are served on a GPU alone")
-            from transformers import BitsAndBytesConfig
-
-            four = {"quantization_config": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
-                                                              bnb_4bit_compute_dtype=torch.bfloat16)}
-            # A mixture whose experts the image reads at 4 bits
-            # (trainer/fourbit.py): its experts made 4 bits as they load, as
-            # the trainer made them, where transformers' 4 bits keep them at
-            # 16 (as for any other mixture, served so when asked). The door
-            # decides it (door/serving.py, "experts_four"), from the base
-            # model's entry, as it plans training.
-            if spec.get("experts_four"):
-                fourbit.install()
-                four["experts_implementation"] = fourbit.EXPERTS
-                experts_four = True
-        model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
-                                    device_map="sequential" if cuda else None, trust_remote_code=False,
-                                    # No kernels from Hugging Face: offline they fail to
-                                    # download and no model loads on a GPU (the Dockerfile says why).
-                                    use_kernels=False, **safe, **four)
-        if experts_four:
-            held, at4 = fourbit.experts_held_at_4_bits(model)
-            if not held:
-                # (A dense model whose config names experts, as the trainer
-                # trains it: trainer/run.py.)
-                say("its config names experts and it holds no experts layer: it is served as a dense model, its weights read at 4 bits")
-            elif at4 != held:
-                raise RuntimeError(f"{at4} of the model's {held} experts tensors were read at 4 bits")
-            else:
-                say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
+        model = load_model(spec, weights, config, cls, cuda, safe)
         if self.method == "lora":
             from peft import PeftModel
 

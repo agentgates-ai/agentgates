@@ -56,6 +56,7 @@ from door import toolcalls as T  # noqa: E402
 # imported here too, so `engine.py --check` fails at once in a Python that
 # cannot import it.
 from trainer import fourbit  # noqa: E402,F401
+from server.fourbit_engine import FORMAT_KEY  # noqa: E402
 
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # The context the engine reads when the owner names none: a trading swarm's
@@ -383,6 +384,11 @@ class Served:
             # (NF4, as the trainer read them), and sets its own loader.
             **({"quantization": "fp8"} if self.spec.get("quantize") == "fp8" else {}),
             **({"quantization": "bitsandbytes"} if self.spec.get("quantize") == "4bit" else {}),
+            # The format a mixture's experts are made 4 bits in, the door's
+            # (server/fourbit_engine.py reads it in every process the engine
+            # starts): the one the model trained in.
+            **({"model_loader_extra_config": {FORMAT_KEY: self.spec.get("experts_format") or "layer"}}
+               if self.spec.get("quantize") == "4bit" and self.mixture else {}),
             "seed": 0,
             "disable_log_stats": True,
             "enable_log_requests": False,
@@ -687,7 +693,7 @@ def check() -> int:
     fields = {f.name for f in dataclasses.fields(api["AsyncEngineArgs"])}
     missing = [k for k in ("model", "tokenizer", "max_model_len", "gpu_memory_utilization", "tensor_parallel_size", "max_num_seqs", "enable_lora",
                            "max_lora_rank", "max_loras", "max_cpu_loras", "load_format", "enforce_eager", "language_model_only",
-                           "enable_mixed_moe_lora_format", "lora_target_modules") if k not in fields]
+                           "enable_mixed_moe_lora_format", "lora_target_modules", "model_loader_extra_config") if k not in fields]
     if missing:
         print(json.dumps({"ok": False, "missing": missing}))
         return 1

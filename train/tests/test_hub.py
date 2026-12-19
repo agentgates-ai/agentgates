@@ -185,11 +185,16 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.four_bit_problem(qwen36))
         self.assertEqual({k: v for k, v in hub.plan_for(qwen36, [48]).items() if k != "tokens"}, {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 29.5})
         # One layer's experts tensor beyond what bitsandbytes counts (a 32-bit
-        # number of values): refused before money (finding 1). A mixture whose
-        # config does not say how large its experts are: refused too.
+        # number of values) is made 4 bits in runs of whole experts in the
+        # "block" format (Train your AI session 30; train-v0.19.0 refused
+        # it before money, finding 1 of session 28): one expert beyond that
+        # count is refused, and one whose weights are not a whole number of
+        # the code's blocks of 64 values. A mixture whose config does not
+        # say how large its experts are: refused too.
         mimo = {**entry(310), "moe": True, "model_type": "mimo_v2_flash", "experts": 256, "expert_width": 2048, "hidden": 4096}
-        self.assertIn("4,294,967,296 values in one tensor", hub.four_bit_problem(mimo))
-        self.assertIsNone(hub.plan_for(mimo, [268]))
+        self.assertIsNone(hub.four_bit_problem(mimo))
+        self.assertIn("2,147,483,648 values in one tensor", hub.four_bit_problem({**mimo, "expert_width": 2**18}))
+        self.assertIn("blocks of 64", hub.four_bit_problem({**mimo, "expert_width": 2047, "hidden": 4095}))
         self.assertIn("how large its experts are", hub.four_bit_problem({**entry(35), "moe": True, "model_type": "qwen3_5_moe"}))
         for kind in ("qwen3_moe", "gpt_oss", "glm4_moe", "mixtral"):
             self.assertNotIn(kind, hub.architectures()["fourBitExperts"])
@@ -216,7 +221,8 @@ class HubTests(unittest.TestCase):
         self.assertFalse(hub.experts_four({**qwen36, "moe": False}))
         self.assertFalse(hub.experts_four({**qwen36, "model_type": "qwen3_moe"}))
         self.assertFalse(hub.experts_four({**qwen36, "expert_width": None}))
-        self.assertFalse(hub.experts_four({**qwen36, "model_type": "mimo_v2_flash", "expert_width": 2048, "hidden": 4096}))
+        self.assertTrue(hub.experts_four({**qwen36, "model_type": "mimo_v2_flash", "expert_width": 2048, "hidden": 4096}))
+        self.assertFalse(hub.experts_four({**qwen36, "model_type": "mimo_v2_flash", "expert_width": 2**18, "hidden": 4096}))
         # A mixture whose type's name lacks "moe" and whose config writes its
         # count of experts as 128.0: a mixture to the door.
         gemma = {"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
@@ -301,6 +307,51 @@ class HubTests(unittest.TestCase):
         # A listed mixture names its experts.
         listed = {m["id"]: m for m in json.loads((Path(__file__).resolve().parent.parent / "models.json").read_text())["models"]}
         self.assertEqual((listed["qwen3-30b-a3b"]["experts"], listed["qwen3.6-35b-a3b"]["experts"]), (128, 256))
+
+    def test_a_mixture_at_4_bits_across_gpus_reads_its_experts_alone_at_4_bits(self):
+        # Train your AI session 30: a mixture whose experts stay whole on
+        # their GPU trains spread across every GPU with its experts alone at 4
+        # bits ("block" format, 0.5625 bytes a value) and every other weight
+        # at 16, where one GPU does not hold it at 4 bits. Its plan counts its
+        # layers that hold experts, from its config.
+        glm53_config = {"model_type": "glm5_next", "text_config": {"model_type": "glm5_next_text", "num_hidden_layers": 45, "first_k_dense_replace": 3,
+                        "mlp_layer_types": ["dense"] * 3 + ["sparse"] * 42, "num_nextn_predict_layers": 1, "n_routed_experts": 288,
+                        "moe_intermediate_size": 2048, "hidden_size": 4096}}
+        self.assertEqual(hub.moe_layers_of(glm53_config), 42)
+        self.assertEqual(hub.moe_layers_of({"model_type": "glm5_next", "text_config": {"num_hidden_layers": 45}}), 42, "the type's own rule: three dense first")
+        self.assertEqual(hub.moe_layers_of({"model_type": "qwen3_5_moe", "text_config": {"num_hidden_layers": 40}}), 40)
+        self.assertEqual(hub.moe_layers_of({"model_type": "qwen3_moe", "num_hidden_layers": 48, "decoder_sparse_step": 1, "mlp_only_layers": []}), 48)
+        self.assertEqual(hub.moe_layers_of({"model_type": "flint", "num_hidden_layers": 49, "decoder_sparse_step": 1, "mlp_only_layers": [0, 1]}), 47)
+        self.assertEqual(hub.moe_layers_of({"model_type": "kimi_linear", "num_hidden_layers": 27, "first_k_dense_replace": 1, "moe_layer_freq": 1}), 26)
+        self.assertEqual(hub.moe_layers_of({"model_type": "minimax_m3_vl", "num_hidden_layers": 4, "moe_layer_freq": [0, 1, 1, 1]}), 3)
+        self.assertIsNone(hub.moe_layers_of({"model_type": "jamba", "num_hidden_layers": 32}), "a type whose rule the door does not know")
+        qwen36 = {"params": 35_951_822_704, "layers": 40, "moe": True, "experts": 256, "expert_width": 512, "hidden": 2048, "vocab": 248320,
+                  "model_type": "qwen3_5_moe", "architecture": "Qwen3_5MoeForConditionalGeneration", "moe_layers": 40}
+        # Two 24 GB cards: one does not hold it at 4 bits, two do with its
+        # experts alone at 4 bits.
+        self.assertIsNone(hub.four_bit_plan(qwen36, [24]))
+        self.assertEqual(hub.plan_for(qwen36, [24, 24]), {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 1792})
+        self.assertEqual(hub.plan_for(qwen36, [24, 24], bits=4)["parallel"], "shard")
+        self.assertIsNone(hub.plan_for(qwen36, [24, 24], bits=16))
+        # One GPU that holds it at 4 bits is still planned first.
+        self.assertEqual(hub.plan_for(qwen36, [48, 48])["parallel"], "one")
+        # Its experts' layers unknown, or more than its parameters: no plan.
+        self.assertIsNone(hub.plan_for({**qwen36, "moe_layers": None}, [24, 24]))
+        self.assertIsNone(hub.plan_for({**qwen36, "moe_layers": 400}, [24, 24]))
+        # Its experts divided unevenly across the GPUs, or gathered: no plan.
+        self.assertIsNone(hub.plan_for(qwen36, [24, 24, 24]))
+        self.assertIsNone(hub.plan_for({**qwen36, "model_type": "qwen3_moe"}, [24, 24]))
+        # GLM-5.3 Flash, kept at 8 bits in its files (opened to 16 bits first),
+        # on eight 80 GB GPUs: about 37 GB a GPU. Not on one GPU at 4 bits.
+        glm53 = {"params": 321_323_031_390, "layers": 45, "moe": True, "experts": 288, "expert_width": 2048, "hidden": 4096, "vocab": 154880,
+                 "model_type": "glm5_next", "architecture": "Glm5NextForConditionalGeneration", "quantized": "fp8", "moe_layers": 42}
+        self.assertIn("fp8", hub.four_bit_problem(glm53))
+        self.assertIsNone(hub.four_bit_problem(glm53, opened=True))
+        self.assertEqual({k: v for k, v in hub.plan_for(glm53, [80] * 8).items() if k != "tokens"}, {"parallel": "shard", "gpus": 8, "bits": 4, "perGpuGb": 37.2})
+        self.assertTrue(hub.experts_four(glm53, opened=True))
+        self.assertFalse(hub.experts_four(glm53))
+        # Its size served so: experts at 0.5625 bytes a value, the rest at 2.
+        self.assertEqual(hub.alone_bytes(glm53), int(304_405_807_104 * 0.5625 + (321_323_031_390 - 304_405_807_104) * 2))
 
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):

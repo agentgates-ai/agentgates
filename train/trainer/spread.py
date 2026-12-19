@@ -55,9 +55,11 @@ _BLOCK: tuple[int, int] | None = None
 _INSTALLED = False
 # A mixture's routed experts at 4 bits while the model is spread (the door's
 # decision, the job's "experts_four"): each process makes its own experts 4
-# bits one expert at a time as they load (trainer/fourbit.py
-# quantize_experts), and FSDP2 leaves them alone; every other weight stays at
-# 16 bits, spread as without it. Set by install().
+# bits as they load, in the "block" format (trainer/fourbit.py
+# quantize_blocks: each block of 64 values its own scale, so a GPU's experts
+# are the bytes one process would make of them), and FSDP2 leaves them
+# alone; every other weight stays at 16 bits, spread as without it. Set by
+# install().
 _EXPERTS_FOUR = False
 # How a block's scale is stored, as the safetensors header names it.
 SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
@@ -321,11 +323,8 @@ def _fourbit():
 def experts_to_four_bits(model, target_name: str) -> bool:
     """After a weight is set as it loads spread: a mixture's experts tensor
     (this process's own experts, kept whole on its GPU by expert
-    parallelism) made 4 bits one expert at a time, in place of the 16-bit
+    parallelism) made 4 bits in the "block" format, in place of the 16-bit
     one. True when it was."""
-    import torch
-    from transformers.distributed.utils import is_dtensor
-
     fourbit = _fourbit()
     module_path, _, name = target_name.rpartition(".")
     try:
@@ -338,17 +337,13 @@ def experts_to_four_bits(model, target_name: str) -> bool:
     if p is None or fourbit.is_quantized(p):
         return False
     if not getattr(module, "_is_expert_parallel", False):
-        # Cut by rows across the GPUs, a tensor holds parts of every expert:
-        # its experts cannot be made 4 bits one at a time (the door plans
+        # Cut by rows across the GPUs, a tensor holds parts of every expert,
+        # and its blocks of 64 values could straddle the cut (the door plans
         # 4 bits across GPUs only where each GPU keeps whole experts).
         raise SystemExit(f"{target_name} is cut across the GPUs, not kept whole expert by expert: its experts are not read at 4 bits here")
-    local = p.to_local() if is_dtensor(p) else p
-    # 16 bits (bf16) as the engine reads them, whatever the files held.
-    packed, state = fourbit.quantize_experts(local.detach().to(torch.bfloat16).contiguous())
-    held = fourbit.held_at_4_bits(packed, state)
-    held._is_hf_initialized = True
-    module._parameters[name] = held
-    return True
+    # Its own experts, from 16 bits (bf16) as the engine reads them,
+    # whatever the files held.
+    return fourbit.set_four_bits(module, name, fourbit.FORMAT_BLOCK)
 
 
 def install(model_path, experts_four: bool = False) -> None:

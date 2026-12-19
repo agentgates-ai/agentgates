@@ -69,6 +69,25 @@ FOUR_BIT_BYTES = 0.6
 # whole, holds at most this many (the second model's review of Train your
 # AI session 28, finding 1).
 FOUR_BIT_MAX_VALUES = 2**31 - 1
+# The format a mixture's experts are made 4 bits in (trainer/fourbit.py
+# FORMATS): "block", each block of 64 values its own 32-bit scale, the same
+# bytes however the experts are cut into calls or spread across GPUs, on any
+# GPU; or "layer", a layer's tensor in one call, its scales quantized again
+# around their mean over the layer (train-v0.19.0). A model trained at 4 bits
+# is served in the format it trained in (its model.json; one that names none
+# trained on train-v0.19.0, "layer"); anything trained from this image on,
+# and a base read at 4 bits, in FORMAT_NEW (the second model's decision of
+# Train your AI session 30).
+FORMAT_BLOCK = "block"
+FORMAT_LAYER = "layer"
+FORMATS = (FORMAT_BLOCK, FORMAT_LAYER)
+FORMAT_NEW = FORMAT_BLOCK
+# bitsandbytes' blocks: an expert's weights a whole number of them, or a
+# block would hold two experts' values.
+FOUR_BIT_BLOCK = 64
+# Bytes a value of a mixture's experts takes in the "block" format: half a
+# byte, and its block's scale in 32 bits shared by 64 values.
+EXPERT_BLOCK_BYTES = 0.5 + 4 / FOUR_BIT_BLOCK
 # Where a config names the width of one expert: its own key for it, else
 # the model's intermediate size (Mixtral's way).
 EXPERT_WIDTH_KEYS = ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
@@ -206,6 +225,44 @@ def expert_width_of(config: dict) -> int | None:
     return None
 
 
+# Model types whose config names no list of its mixture's layers, by how
+# their own code (transformers) places them: how many first layers are dense,
+# every other layer a mixture.
+DENSE_FIRST_BY_TYPE = {"qwen3_5_moe": 0, "qwen3_5_moe_text": 0, "glm5_next": 3, "glm5_next_text": 3}
+
+
+def moe_layers_of(config: dict) -> int | None:
+    """How many of the model's layers hold routed experts, from its config
+    (a list of the layers' kinds, a count of dense first layers, a list of
+    dense layers, or its type's own rule), or None when it does not say. A
+    layer for predicting further tokens (num_nextn_predict_layers) is not
+    loaded to train and not counted."""
+    t = text_config(config)
+    layers = t.get("num_hidden_layers")
+    if not isinstance(layers, int) or isinstance(layers, bool) or layers < 1:
+        return None
+    kinds = t.get("mlp_layer_types")
+    if isinstance(kinds, list) and len(kinds) == layers:
+        return sum(1 for k in kinds if str(k).lower() in ("sparse", "moe"))
+    freq = t.get("moe_layer_freq")
+    if isinstance(freq, list) and len(freq) == layers:
+        return sum(1 for f in freq if f)
+    first = t.get("first_k_dense_replace")
+    if isinstance(first, int) and not isinstance(first, bool) and first >= 0:
+        step = freq if isinstance(freq, int) and not isinstance(freq, bool) and freq > 0 else 1
+        return sum(1 for i in range(layers) if i >= first and i % step == 0)
+    if "mlp_only_layers" in t or "decoder_sparse_step" in t:
+        only = set(t.get("mlp_only_layers") or [])
+        step = t.get("decoder_sparse_step") or 1
+        if not isinstance(step, int) or step < 1:
+            return None
+        return sum(1 for i in range(layers) if i not in only and (i + 1) % step == 0)
+    for model_type in (config.get("model_type"), t.get("model_type")):
+        if model_type in DENSE_FIRST_BY_TYPE:
+            return max(0, layers - DENSE_FIRST_BY_TYPE[model_type])
+    return None
+
+
 def is_moe(config: dict) -> bool:
     t = text_config(config)
     if experts_of(config):
@@ -288,7 +345,8 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "vocab": t.get("vocab_size") if isinstance(t.get("vocab_size"), int) else None,
         "hidden": t.get("hidden_size") if isinstance(t.get("hidden_size"), int) else None,
         "quantized": quant, "moe": is_moe(config), "experts": experts_of(config),
-        "expert_width": expert_width_of(config) if is_moe(config) else None, "listed": False, **support,
+        "expert_width": expert_width_of(config) if is_moe(config) else None,
+        "moe_layers": moe_layers_of(config) if is_moe(config) else None, "listed": False, **support,
         "files": sorted(files, key=lambda f: f["name"]),
     }
 
@@ -328,7 +386,7 @@ def experts_at_4_bits(entry: dict) -> bool:
     return bool(entry.get("moe")) and entry.get("model_type") in architectures().get("fourBitExperts", ())
 
 
-def experts_four(entry: dict) -> bool:
+def experts_four(entry: dict, opened: bool = False) -> bool:
     """The door's one decision, from the base model's entry: whether a
     mixture's experts are made 4 bits wherever its weights are read at 4
     bits (its type listed, its experts' size known and within what
@@ -337,7 +395,18 @@ def experts_four(entry: dict) -> bool:
     none of them reads it from the model's own config, which can name
     experts a dense model has none of, or write their count as 128.0 (the
     second model's review of Train your AI session 28, third pass)."""
-    return experts_at_4_bits(entry) and four_bit_problem(entry) is None
+    return experts_at_4_bits(entry) and four_bit_problem(entry, opened) is None
+
+
+def alone_bytes(entry: dict) -> int:
+    """The weights' size with a mixture's experts alone at 4 bits (the
+    "block" format) and every other weight at 16 bits, as a model trained
+    spread at 4 bits is served; four_bit_bytes when the entry does not say
+    its experts' size."""
+    experts = experts_values(entry)
+    if experts is None:
+        return four_bit_bytes(entry)
+    return int(experts * EXPERT_BLOCK_BYTES + (entry["params"] - experts) * 2)
 
 
 def experts_layer_values(entry: dict) -> int | None:
@@ -350,9 +419,11 @@ def experts_layer_values(entry: dict) -> int | None:
     return None
 
 
-def four_bit_problem(entry: dict) -> str | None:
+def four_bit_problem(entry: dict, opened: bool = False) -> str | None:
     """Why an adapter on this model cannot train on its weights read at 4
-    bits, or None."""
+    bits, or None. `opened`: its experts alone at 4 bits, spread across GPUs
+    (four_bit_spread_plan), where a checkpoint kept at 8 bits (or MXFP4) is
+    opened to 16 bits first, as at full width."""
     if entry.get("moe") and not experts_at_4_bits(entry):
         why = architectures().get("notFourBit", {}).get(entry.get("model_type") or "")
         return why or "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
@@ -360,12 +431,70 @@ def four_bit_problem(entry: dict) -> str | None:
         values = experts_layer_values(entry)
         if values is None:
             return "its config does not say how large its experts are, so the room they need at 4 bits is not known"
-        if values * 2 // 3 > FOUR_BIT_MAX_VALUES:
-            return (f"one layer's experts hold {values * 2 // 3:,} values in one tensor, more than the 4-bit code takes at once "
+        # The "block" format (FORMAT_NEW) makes a layer's experts 4 bits in
+        # runs of whole experts: one expert's weights (its gate and up
+        # together the largest) are a whole number of blocks and fit one
+        # call (the second model's decision of Train your AI session 30;
+        # train-v0.19.0 took the whole layer in one call).
+        width, hidden = entry["expert_width"], entry["hidden"]
+        if (width * hidden) % FOUR_BIT_BLOCK:
+            return f"one expert's weights are not a whole number of the 4-bit code's blocks of {FOUR_BIT_BLOCK} values"
+        if 2 * width * hidden > FOUR_BIT_MAX_VALUES:
+            return (f"one expert's weights hold {2 * width * hidden:,} values in one tensor, more than the 4-bit code takes at once "
                     f"({FOUR_BIT_MAX_VALUES:,})")
-    if entry.get("quantized"):
+    if entry.get("quantized") and not (opened and str(entry["quantized"]).lower() in OPENED_QUANT):
         return f"its weights are kept as {entry['quantized']}, which is read at full width, not at 4 bits"
     return None
+
+
+def experts_values(entry: dict) -> int | None:
+    """How many values the model's routed experts hold in all (one layer's
+    times the layers that hold experts), or None when the entry does not
+    say, or says more than the model's parameters."""
+    layer, layers, params = experts_layer_values(entry), entry.get("moe_layers"), entry.get("params")
+    if layer is None or not isinstance(layers, int) or isinstance(layers, bool) or layers < 1:
+        return None
+    total = layer * layers
+    if not (isinstance(params, int) and 0 < total <= params):
+        return None
+    return total
+
+
+def four_bit_spread_need(entry: dict, gpus: int) -> float | None:
+    """The GPU memory each of `gpus` GPUs needs beside its rows to train an
+    adapter on a mixture whose experts alone are read at 4 bits, spread
+    across them (trainer/spread.py with experts_four): its share of the
+    experts at 4 bits (EXPERT_BLOCK_BYTES a value: the "block" format) and of
+    every other weight at 16 bits, a quarter more, the layers being worked on
+    gathered whole at 16 bits, and one layer's own experts read back to 16
+    bits twice over (the layer computing, and its copy for the backward
+    pass). None when the entry does not say its experts' size."""
+    experts = experts_values(entry)
+    if experts is None:
+        return None
+    rest = entry["params"] - experts
+    layers = entry.get("layers") or 32
+    share = (experts * EXPERT_BLOCK_BYTES + rest * 2) / gpus * LORA_ROOM
+    return share + LAYERS_HELD * rest * 2 / layers + 2 * 2 * experts_layer_values(entry) / gpus
+
+
+def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
+    """An adapter on a mixture spread across every GPU of the machine with
+    its routed experts alone read at 4 bits (each GPU its own whole experts,
+    the rest at 16 bits spread as at full width), or None: one GPU, a model
+    whose experts are not kept whole on their GPUs, or one whose experts'
+    size the entry does not say, or no room for a row of
+    FOUR_BIT_MIN_TOKENS. `tokens`: about the longest row each GPU holds."""
+    n = len(gpus_gb)
+    if n < 2 or not entry_spreads(entry) or not experts_at_4_bits(entry) or not experts_whole(entry, n) or four_bit_problem(entry, opened=True):
+        return None
+    need = four_bit_spread_need(entry, n)
+    if need is None:
+        return None
+    tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
+    if tokens < FOUR_BIT_MIN_TOKENS:
+        return None
+    return {"parallel": "shard", "gpus": n, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
 
 
 def token_bytes(entry: dict) -> int:
@@ -427,18 +556,22 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int 
       shard    the weights are spread across every GPU (FSDP2), each holding
                its share and the layers being worked on;
       bits 4   an adapter on the weights read at 4 bits, on one GPU, where
-               none of the above fits (or where the settings ask it).
+               none of the above fits (or where the settings ask it); else,
+               for a mixture whose experts are kept whole on their GPUs,
+               spread across every GPU with its experts alone at 4 bits.
 
     An estimate (scripts/catalog.py's room for one GPU; for a spread model
     each GPU's share of the weights with the same room, plus two layers in
     full); the first run of each size on its machine is what proves it.
     `bits` 16 never reads the weights at 4 bits, 4 always does, None does
     when nothing at full width fits."""
+    if method == "full":
+        return _plan_full_width(entry, gpus_gb, method) if bits != 4 else None
     if bits == 4:
-        return four_bit_plan(entry, gpus_gb) if method != "full" else None
+        return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
     plan = _plan_full_width(entry, gpus_gb, method)
-    if plan is None and bits is None and method != "full":
-        return four_bit_plan(entry, gpus_gb)
+    if plan is None and bits is None:
+        return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
     return plan
 
 

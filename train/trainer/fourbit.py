@@ -86,56 +86,67 @@ def too_large(values: int) -> None:
         raise ValueError(f"an experts tensor of {values:,} values: bitsandbytes counts at most {MAX_VALUES:,} in one call")
 
 
-# The unit a layer's experts tensor is made 4 bits in. "layer": the whole
-# tensor in one call (train-v0.19.0; its scales' own scales are made over the
-# whole layer). "expert": each expert's slice of the tensor, `tensor[e]`, in
-# a call of its own, so an expert's bytes are the same whichever GPU holds it
-# and however many hold the layer, and no call counts more than one expert's
-# values. A model trained at 4 bits is served in the unit it trained in.
-UNIT_LAYER = "layer"
-UNIT_EXPERT = "expert"
-UNITS = (UNIT_LAYER, UNIT_EXPERT)
+# How a layer's experts tensor is made 4 bits (NF4, blocks of 64), the
+# model's "experts_format" (its model.json, the job, the serving spec):
+#
+# - "block": each block of 64 values keeps its own scale in 32 bits (its
+#   largest value), with no scales of the scales. Nothing is worked out over
+#   more than one block, so the bytes and the 16-bit values read back are the
+#   same however the experts are cut into calls or spread across GPUs, on any
+#   GPU (the second model's decision of Train your AI session 30). Every
+#   mixture trained from this image on, one GPU or spread, and a base read at
+#   4 bits.
+# - "layer": a layer's whole tensor in one call, its scales quantized again
+#   to 8 bits around their mean over the layer (train-v0.19.0): a model
+#   trained so is served so, on one GPU.
+FORMAT_BLOCK = "block"
+FORMAT_LAYER = "layer"
+FORMATS = (FORMAT_BLOCK, FORMAT_LAYER)
+# A block's scale in 32 bits, beside its 64 values at half a byte each.
+BLOCK_BYTES = 0.5 + 4 / BLOCKSIZE
 
 
-def quantize_experts(tensor):
+def pieces(experts: int, per: int) -> list[tuple[int, int]]:
+    """Runs of whole experts, `(first, last + 1)`, of at most MAX_VALUES
+    values each, `per` values an expert: the calls a tensor is made 4 bits
+    and read back in."""
+    if per % BLOCKSIZE:
+        raise ValueError(f"one expert's tensor holds {per:,} values, not a whole number of blocks of {BLOCKSIZE}: its experts are not read at 4 bits")
+    too_large(per)
+    k = max(1, MAX_VALUES // per)
+    return [(a, min(a + k, experts)) for a in range(0, experts, k)]
+
+
+def quantize_blocks(tensor):
     """The 4-bit bytes and quantization state of a layer's experts tensor
-    `[experts, ...]` (or one GPU's experts of it), made 4 bits one expert at
-    a time by the call `quantize` makes, each expert's scales' own scales
-    read back at once exactly as bitsandbytes reads them back (its
-    dequantize_4bit: those scales read back, the expert's offset added, in
-    32 bits): one state for the whole tensor, its scales in 32 bits, so one
-    dequantize_4bit call reads every expert back as its own call would. The
-    engine's loader makes the same call on the same tensor."""
+    `[experts, ...]` (or one GPU's experts of it) in the "block" format: NF4
+    in blocks of 64, each block's scale in 32 bits, made in runs of whole
+    experts that bitsandbytes counts in one call. One state for the whole
+    tensor. The engine's loader makes the same call on the same tensor."""
+    import bitsandbytes as bnb
     import torch
-    from bitsandbytes.functional import QuantState, dequantize_blockwise
+    from bitsandbytes.functional import QuantState
 
     if tensor.dim() < 2 or tensor.shape[0] < 1:
         raise ValueError("an experts tensor holds its experts along its first dimension")
-    per = tensor[0].numel()
-    # One call reads the whole tensor back: each expert must start a block of
-    # 64 values (and a byte), or a block would mix two experts' values.
-    if per % BLOCKSIZE:
-        raise ValueError(f"one expert's tensor holds {per:,} values, not a whole number of blocks of {BLOCKSIZE}: its experts are not made 4 bits one at a time")
-    too_large(per)
-    packed, scales, code = [], [], None
-    for e in range(tensor.shape[0]):
-        p, s = quantize(tensor[e])
-        a = dequantize_blockwise(s.absmax, s.state2)
-        a += s.offset
-        packed.append(p.reshape(-1))
-        scales.append(a if a.dtype == torch.float32 else a.float())
-        code = s.code if code is None else code
+    codes, scales, code = [], [], None
+    for a, b in pieces(tensor.shape[0], tensor[0].numel()):
+        packed, state = bnb.functional.quantize_4bit(tensor[a:b].contiguous(), blocksize=BLOCKSIZE, compress_statistics=False,
+                                                     quant_type=QUANT_TYPE, quant_storage=torch.uint8)
+        codes.append(packed.reshape(-1))
+        scales.append(state.absmax.float())
+        code = state.code if code is None else code
     state = QuantState(absmax=torch.cat(scales), shape=tensor.shape, code=code, blocksize=BLOCKSIZE, quant_type=QUANT_TYPE, dtype=tensor.dtype)
-    return torch.cat(packed).reshape(-1, 1), state
+    return torch.cat(codes).reshape(-1, 1), state
 
 
-def quantize_as(tensor, unit: str):
-    """A layer's experts tensor made 4 bits in `unit` (UNITS)."""
-    if unit == UNIT_EXPERT:
-        return quantize_experts(tensor)
-    if unit == UNIT_LAYER:
+def quantize_as(tensor, fmt: str):
+    """A layer's experts tensor made 4 bits in `fmt` (FORMATS)."""
+    if fmt == FORMAT_BLOCK:
+        return quantize_blocks(tensor)
+    if fmt == FORMAT_LAYER:
         return quantize(tensor)
-    raise ValueError(f"no unit {unit!r} to make experts 4 bits in: {', '.join(UNITS)}")
+    raise ValueError(f"no format {fmt!r} to make experts 4 bits in: {', '.join(FORMATS)}")
 
 
 def held_at_4_bits(packed, state, like=None):
@@ -174,15 +185,135 @@ def fused_experts(one_by_one: dict, experts: int) -> dict:
     return out
 
 
+def set_four_bits(module, name: str, fmt: str) -> bool:
+    """A loaded experts tensor of `module` made 4 bits in `fmt`, in place of
+    its 16 bits (from bf16, as the engine reads them; one GPU's own experts
+    when the tensor is cut across GPUs by experts). True when it was."""
+    import torch
+
+    p = module._parameters.get(name)
+    if p is None or is_quantized(p) or not is_expert_param(module, name):
+        return False
+    local = p.to_local() if hasattr(p, "to_local") else p
+    held = held_at_4_bits(*quantize_as(local.detach().to(torch.bfloat16).contiguous(), fmt))
+    held._is_hf_initialized = True
+    module._parameters[name] = held
+    return True
+
+
+# "Experts alone": a mixture whose experts are 4 bits and every other weight
+# 16 bits, as a mixture trained at 4 bits across GPUs holds it
+# (trainer/spread.py), loaded in one process whose GPUs each hold whole
+# layers (server/serve.py). Each experts tensor is made 4 bits as it is set,
+# in the format install_alone() names.
+_ALONE: str | None = None
+_ALONE_INSTALLED = False
+
+
+def install_alone(fmt: str) -> None:
+    """Teaches transformers' loading to make each experts tensor 4 bits in
+    `fmt` as it is set, with no 4-bit config (every other weight stays as it
+    loads). Once a process."""
+    global _ALONE, _ALONE_INSTALLED
+    if fmt not in FORMATS:
+        raise ValueError(f"no format {fmt!r} to make experts 4 bits in: {', '.join(FORMATS)}")
+    _ALONE = fmt
+    if _ALONE_INSTALLED:
+        return
+    from transformers import core_model_loading as loading
+
+    plain_set = loading.set_param_for_module
+
+    def set_param_for_module(model, target_name, param_value, loading_info, hf_quantizer):
+        result = plain_set(model, target_name, param_value, loading_info, hf_quantizer)
+        if _ALONE:
+            module_path, _, name = target_name.rpartition(".")
+            try:
+                module = model.get_submodule(module_path) if module_path else model
+            except AttributeError:
+                return result
+            set_four_bits(module, name, _ALONE)
+        return result
+
+    loading.set_param_for_module = set_param_for_module
+    _ALONE_INSTALLED = True
+
+
+def alone_device_map(model_path, gpu_bytes: list[int]) -> dict:
+    """Where each part of a model loaded "experts alone" goes, across GPUs of
+    `gpu_bytes` usable bytes each: whole layers, filled in order, its experts
+    counted at 4 bits (BLOCK_BYTES a value) and every other weight at its
+    16 bits. Built from the model made empty on no device."""
+    import torch
+    import transformers
+    from accelerate import infer_auto_device_map
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
+    arch = (getattr(cfg, "architectures", None) or [None])[0]
+    cls = getattr(transformers, arch, None) if arch else None
+    if cls is None:
+        raise ValueError(f"this image's transformers has no class {arch!r} to place the model's parts with")
+    with torch.device("meta"):
+        model = cls(cfg).to(torch.bfloat16)
+    # Each experts tensor counted at its 4-bit size: a tensor of bytes in
+    # its place, on no device.
+    for module in model.modules():
+        for name in EXPERT_PARAMS:
+            if is_expert_param(module, name):
+                values = module._parameters[name].numel()
+                module._parameters[name] = torch.nn.Parameter(torch.empty(int(values * BLOCK_BYTES), dtype=torch.uint8, device="meta"), requires_grad=False)
+    no_split = set()
+    for m in model.modules():
+        if isinstance(m, transformers.PreTrainedModel):
+            no_split |= set(getattr(m, "_no_split_modules", None) or [])
+    placed = infer_auto_device_map(model, max_memory={i: int(b) for i, b in enumerate(gpu_bytes)}, no_split_module_classes=sorted(no_split))
+    off = sorted({str(v) for v in placed.values() if not isinstance(v, int)})
+    if off:
+        raise ValueError(f"the model at 4 bits (its experts) does not fit this machine's GPUs: parts would go to {', '.join(off)}")
+    return placed
+
+
+def experts_read_back_bytes(model_path) -> int:
+    """The GPU memory one layer's experts take read back to 16 bits as they
+    compute (every expert of the layer): kept free on each GPU beside the
+    layers it holds."""
+    import json
+    from pathlib import Path
+
+    cfg = json.loads(Path(model_path, "config.json").read_text("utf-8"))
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    experts = next((int(text[k]) for k in EXPERT_KEYS if isinstance(text.get(k), (int, float)) and not isinstance(text.get(k), bool) and text[k] > 1), 0)
+    width = next((int(text[k]) for k in ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size") if isinstance(text.get(k), int) and text[k] > 0), 0)
+    hidden = int(text.get("hidden_size") or 0)
+    return 3 * experts * width * hidden * 2
+
+
 def dequantized(p, dtype):
     """A parameter read back to `dtype`: its 4-bit bytes through its own
-    quantization state, or the parameter itself when it is not 4 bits."""
+    quantization state, or the parameter itself when it is not 4 bits. A
+    tensor of the "block" format more than bitsandbytes counts in one call
+    is read back in runs of whole experts (each block's scale is its own, so
+    the values are those of one call)."""
     if not is_quantized(p):
         return p
-    from bitsandbytes.functional import dequantize_4bit
+    import torch
+    from bitsandbytes.functional import QuantState, dequantize_4bit
 
-    too_large(int(p.data.numel()) * 2)
-    return dequantize_4bit(p.data, p.quant_state).to(dtype)
+    state = p.quant_state
+    values = int(p.data.numel()) * 2
+    if values <= MAX_VALUES or state.nested:
+        too_large(values)
+        return dequantize_4bit(p.data, state).to(dtype)
+    shape = tuple(state.shape)
+    per = values // shape[0]
+    codes, scales = p.data.reshape(-1), state.absmax
+    out = []
+    for a, b in pieces(shape[0], per):
+        part = QuantState(absmax=scales[a * per // BLOCKSIZE:b * per // BLOCKSIZE], shape=(b - a, *shape[1:]), code=state.code, blocksize=state.blocksize,
+                          quant_type=state.quant_type, dtype=state.dtype)
+        out.append(dequantize_4bit(codes[a * per // 2:b * per // 2].reshape(-1, 1), part).to(dtype))
+    return torch.cat(out)
 
 
 class _Read:
@@ -212,21 +343,21 @@ def experts_forward(self, hidden_states, top_k_index, top_k_weights):
 
 
 _INSTALLED = False
-# The unit a layer's experts are made 4 bits in as they load (UNITS). Set by
-# install().
-_UNIT = UNIT_LAYER
+# The format a layer's experts are made 4 bits in as they load (FORMATS). Set
+# by install().
+_FORMAT = FORMAT_LAYER
 
 
-def install(unit: str = UNIT_LAYER) -> None:
+def install(fmt: str = FORMAT_LAYER) -> None:
     """Teaches transformers' 4-bit loading to make a layer's experts 4 bits
-    as they load, in `unit`, and registers the experts implementation that
+    as they load, in `fmt`, and registers the experts implementation that
     reads them back. Once per process, before the model loads; a model then
     loads with `experts_implementation=EXPERTS` beside its
     BitsAndBytesConfig."""
-    global _INSTALLED, _UNIT
-    if unit not in UNITS:
-        raise ValueError(f"no unit {unit!r} to make experts 4 bits in: {', '.join(UNITS)}")
-    _UNIT = unit
+    global _INSTALLED, _FORMAT
+    if fmt not in FORMATS:
+        raise ValueError(f"no format {fmt!r} to make experts 4 bits in: {', '.join(FORMATS)}")
+    _FORMAT = fmt
     if _INSTALLED:
         return
     import bitsandbytes as bnb
@@ -258,10 +389,10 @@ def install(unit: str = UNIT_LAYER) -> None:
         for param_name, value in experts.items():
             value = value[0] if isinstance(value, list) else value
             module, _ = get_module_from_name(model, param_name)
-            if _UNIT == UNIT_EXPERT:
-                # One expert at a time, from its 16 bits (bf16) as the engine
-                # reads them.
-                result[param_name] = held_at_4_bits(*quantize_experts(value.to(torch.bfloat16).contiguous()))
+            if _FORMAT == FORMAT_BLOCK:
+                # Each block its own scale, from its 16 bits (bf16) as the
+                # engine reads them.
+                result[param_name] = held_at_4_bits(*quantize_blocks(value.to(torch.bfloat16).contiguous()))
             else:
                 too_large(value.numel())
                 # Params4bit makes it 4 bits as it moves to its device: the same
@@ -288,10 +419,24 @@ def install(unit: str = UNIT_LAYER) -> None:
     _INSTALLED = True
 
 
-def experts_held_at_4_bits(model) -> tuple[int, int]:
+def format_of(p) -> str | None:
+    """The format an experts parameter is held in at 4 bits (FORMATS), or
+    None: "layer" with its scales quantized again, "block" with a 32-bit
+    scale for each block of 64 of its values."""
+    if not is_quantized(p):
+        return None
+    state = p.quant_state
+    if state.nested:
+        return FORMAT_LAYER
+    values = int(p.data.numel()) * 2
+    return FORMAT_BLOCK if state.absmax.dtype.is_floating_point and int(state.absmax.numel()) * BLOCKSIZE == values else None
+
+
+def experts_held_at_4_bits(model, fmt: str | None = None) -> tuple[int, int]:
     """How many experts parameters a loaded model holds, and how many of
-    them at 4 bits: said in the log, and a model that holds any at full
-    width is not served or trained as 4 bits."""
+    them at 4 bits (in `fmt`, when named): said in the log, and a model that
+    holds any at full width, or in another format, is not served or trained
+    as 4 bits."""
     held = at4 = 0
     for module in model.modules():
         for name in EXPERT_PARAMS:
@@ -299,5 +444,5 @@ def experts_held_at_4_bits(model) -> tuple[int, int]:
             if p is None:
                 continue
             held += 1
-            at4 += 1 if is_quantized(p) else 0
+            at4 += 1 if is_quantized(p) and (fmt is None or format_of(p) == fmt) else 0
     return held, at4

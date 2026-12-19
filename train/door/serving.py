@@ -271,6 +271,24 @@ def files_digest(folder: Path) -> str:
     return h.hexdigest()
 
 
+def trained_four_bits(record: dict) -> dict:
+    """What an adapter's model.json says of the 4 bits it trained at: its
+    bits, and for a mixture whose experts were made 4 bits, their format
+    (hub.FORMATS; train-v0.19.0 wrote none: "layer") and whether they alone
+    were (every other weight at 16 bits, trained across GPUs). It is served
+    at 4 bits as it trained. A format this image does not know is refused
+    before anything loads."""
+    out = {"trained_bits": 4 if record.get("bits") == 4 else 16}
+    fmt = record.get("experts_format")
+    if fmt is not None and fmt not in hub.FORMATS:
+        raise ServeError(f"its model.json says its experts were made 4 bits as {str(fmt)[:40]!r}, a format this machine's image does not read", 409, "experts_format")
+    if fmt is not None:
+        out["experts_format"] = fmt
+    if record.get("experts_alone") is True:
+        out["experts_alone"] = True
+    return out
+
+
 def identity_of(model: str, target: dict, thinking: bool, files: str, quantize: str | None = None) -> str:
     """What is served, as one sha256: its name, how, and its files; and the
     engine's 8-bit reading of the weights when asked (the same files, other
@@ -403,7 +421,7 @@ class Serving:
                 raise ServeError(f"{model} was trained as an adapter, and holds no adapter_config.json", 409, "no_model")
             if not base or self._base_entry(base) is None:
                 raise ServeError(f"{model} is an adapter, and its base model ({base or 'none named in its model.json'}) is neither listed nor named on Hugging Face by its revision", 409, "unknown_base")
-            return {"kind": kind, "method": "lora", "path": str(folder), "base": base}
+            return {"kind": kind, "method": "lora", "path": str(folder), "base": base, **trained_four_bits(record)}
         if not (folder / "config.json").is_file():
             raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
         return {"kind": kind, "method": "full", "path": str(folder), "base": base}
@@ -528,6 +546,19 @@ class Serving:
             return msg
         return None
 
+    def experts_reading(self, target: dict, experts_four: bool) -> dict:
+        """How a mixture's experts are read at 4 bits for this target, the
+        serving spec's: the format they are made 4 bits in, and whether they
+        alone are (every other weight at 16 bits). An adapter trained at 4
+        bits is read as it trained (its model.json; train-v0.19.0's names no
+        format, and made a layer's experts 4 bits in one call, "layer");
+        anything else in the format a new training uses."""
+        if not experts_four:
+            return {"experts_format": None, "experts_alone": False}
+        if target.get("trained_bits") == 4:
+            return {"experts_format": target.get("experts_format") or hub.FORMAT_LAYER, "experts_alone": bool(target.get("experts_alone"))}
+        return {"experts_format": hub.FORMAT_NEW, "experts_alone": False}
+
     def four_bits_needed(self, target: dict) -> bool:
         """Whether this model is read at 4 bits with nothing asked: a base
         (dense, or a mixture whose experts the image reads at 4 bits) whose
@@ -537,12 +568,17 @@ class Serving:
         if not self.gpus or not target.get("base"):
             return False
         entry = self.models.entry(target["base"])
-        if entry is None or hub.four_bit_problem(entry):
+        # A model trained with its experts alone at 4 bits (spread across
+        # GPUs) is read so: its other weights at 16 bits, a checkpoint kept
+        # at 8 bits opened to 16 first.
+        alone = bool(target.get("trained_bits") == 4 and target.get("experts_alone"))
+        if entry is None or hub.four_bit_problem(entry, opened=alone):
             return False
         total = sum(float(g.get("memoryGb") or 0) for g in self.gpus) * 1e9
         if not total:
             return False
-        return hub.train_bytes(entry) * SERVE_ROOM > total and hub.four_bit_bytes(entry) * SERVE_ROOM <= total
+        four = hub.alone_bytes(entry) if alone else hub.four_bit_bytes(entry)
+        return hub.train_bytes(entry) * SERVE_ROOM > total and four * SERVE_ROOM <= total
 
     def engine_refusal(self, target: dict, asked: dict | None = None) -> str | None:
         """Why the inference engine does not serve this model as asked, or
@@ -566,12 +602,19 @@ class Serving:
         if (asked or {}).get("quantize") == "4bit":
             if entry is None:
                 return "at 4 bits the engine reads a base model whose size is known, on one GPU"
+            if target.get("trained_bits") == 4 and target.get("experts_alone"):
+                return "this model trained with only its experts at 4 bits, across GPUs, and the engine reads every weight at 4 bits: transformers serves it as it trained"
             problem = hub.four_bit_problem(entry)
             if problem:
                 return f"the engine does not read this model at 4 bits: {problem}"
             one = min(float(g.get("memoryGb") or 0) for g in self.gpus) * 1e9
             if hub.four_bit_bytes(entry) * SERVE_ROOM > one:
                 return "at 4 bits the engine reads a model on one GPU, and one of this machine's does not hold it"
+            if hub.experts_four(entry) and (hub.experts_layer_values(entry) or 0) * 2 // 3 > hub.FOUR_BIT_MAX_VALUES:
+                # vllm-bnb-plugin reads a layer's experts back in one call,
+                # which counts at most FOUR_BIT_MAX_VALUES values (transformers'
+                # serving reads them in runs of whole experts).
+                return "at 4 bits the engine reads a layer's experts back in one call, and this model's layers hold more values than that call counts"
         # An adapter on a mixture of experts (attention, linear-attention and
         # shared layers, as the trainer makes it) is the engine's too: proven
         # on a GPU with Qwen3.6 35B-A3B, 17 of 18 trained answers (Train your
@@ -682,7 +725,9 @@ class Serving:
             # trained in full; the second model's review of Train your AI
             # session 28, second pass).
             base_entry = self.models.entry(target["base"]) if target.get("base") else None
-            experts_four = bool(asked.get("quantize") == "4bit" and base_entry is not None and hub.experts_four(base_entry))
+            alone = bool(target.get("trained_bits") == 4 and target.get("experts_alone"))
+            experts_four = bool(asked.get("quantize") == "4bit" and base_entry is not None and hub.experts_four(base_entry, opened=alone))
+            reading = self.experts_reading(target, experts_four)
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,
@@ -692,7 +737,7 @@ class Serving:
                     # many chats it answers at once, what the owner asked of it,
                     # where it keeps what it builds, and the weights' size.
                     "gpu_list": self.gpus, "slots": ENGINE_SLOTS, "eager": asked.get("eager", False), "context": asked.get("context"), "quantize": asked.get("quantize"),
-                    "experts_four": experts_four,
+                    "experts_four": experts_four, **reading,
                     "cache": str(self.engine_cache), "bytes": (self.models.entry(target["base"]) or {}).get("bytes") if target["base"] else None}
             write_json(self.spec_path, spec)
             with self.lock:

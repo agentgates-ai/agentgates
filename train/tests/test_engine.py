@@ -131,6 +131,7 @@ class AsyncEngineArgs:
     quantization: str = ""
     enable_mixed_moe_lora_format: bool = False
     lora_target_modules: list = None
+    model_loader_extra_config: dict = None
 
 
 class Out:
@@ -409,6 +410,11 @@ class ServedTests(unittest.TestCase):
         # it has none of, a dense Nemotron-H trained in full).
         s = self.served("mixture", method="lora", quantize="4bit", experts_four=True, path=adapter(keys))
         self.assertEqual((s.engine.args.quantization, s.engine.args.lora_target_modules), ("bitsandbytes", ["gate_proj", "in_proj_qkv", "q_proj"]))
+        # The experts' format reaches the engine's loader in every process it
+        # starts: the spec's, else train-v0.19.0's "layer".
+        self.assertEqual(s.engine.args.model_loader_extra_config, {"agentgates_experts_format": "layer"})
+        block = self.served("mixture", method="lora", quantize="4bit", experts_four=True, experts_format="block", path=adapter(keys))
+        self.assertEqual(block.engine.args.model_loader_extra_config, {"agentgates_experts_format": "block"})
         # Where the door did not decide so (full width, a dense model, or a
         # mixture it does not read at 4 bits), nothing is named, as before.
         self.assertIsNone(self.served("mixture", method="lora", path=adapter(keys)).engine.args.lora_target_modules)
@@ -635,11 +641,21 @@ class QuantizeTests(EngineDoorCase):
         self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, s)
         self.assertIs(json.loads(self.door.serving.spec_path.read_text())["experts_four"], True, "the door's decision, in the spec")
         self.call("DELETE", "/serve")
-        # One whose experts tensor is beyond what bitsandbytes counts: the
-        # door does not read its experts at 4 bits, and says so to both
-        # processes (transformers serves it with its experts at 16 bits, as
-        # before).
+        # One whose layer's experts tensor is beyond what bitsandbytes counts
+        # in one call: its experts are read at 4 bits in the "block" format
+        # (Train your AI session 30), by transformers, which reads them back
+        # in runs of whole experts; the engine reads a layer back in one call
+        # and is not asked, in words.
         catalog["models"][0].update(experts=256, expert_width=2048, hidden=4096)
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        spec = json.loads(self.door.serving.spec_path.read_text())
+        self.assertEqual((spec["experts_four"], spec["experts_format"], spec["experts_alone"]), (True, "block", False))
+        self.assertTrue(s["engine"].startswith("transformers") and "back in one call" in s["engineWhy"], s)
+        self.call("DELETE", "/serve")
+        # One whose single expert is beyond that count: not at 4 bits.
+        catalog["models"][0].update(expert_width=2**18)
         status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit"})
         self.assertEqual(status, 202, body)
         s = self.wait_serving()

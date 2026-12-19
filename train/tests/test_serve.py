@@ -224,6 +224,48 @@ class ServeCase(unittest.TestCase):
 
 
 class ServeTests(ServeCase):
+    def test_a_model_trained_at_4_bits_is_served_as_its_record_says(self):
+        # Train your AI session 30: a mixture's experts are read at 4 bits in
+        # the format its model.json names ("block" from train 0.20.0, and
+        # whether they alone were, trained across GPUs); a record at 4 bits
+        # that names none trained on train-v0.19.0 ("layer"); a base, or an
+        # adapter trained at 16 bits, in the format a new training uses; a
+        # format this image does not know is refused before anything loads.
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0].update(params=35_951_822_704, layers=40, moe=True, model_type="qwen3_5_moe", experts=256, expert_width=512,
+                                    hidden=2048, moe_layers=40)
+        self.door.models.catalog = catalog
+        job_id = self.done_job()
+        out = self.root / "data" / "jobs" / job_id / "output"
+        record = {"method": "lora", "base": {"id": "toy-1b"}, "goal": "imitate"}
+
+        def served(extra: dict) -> dict:
+            (out / "model.json").write_text(json.dumps({**record, **extra}))
+            status, body = self.post("/serve", {"model": job_id, "quantize": "4bit", "engine": "transformers"})
+            self.assertEqual(status, 202, body)
+            s = self.wait_serving()
+            self.assertEqual(s["state"], "ready", s)
+            spec = json.loads(self.door.serving.spec_path.read_text())
+            self.call("DELETE", "/serve")
+            self.wait_serving(("stopped", "failed", None))
+            return {k: spec.get(k) for k in ("experts_four", "experts_format", "experts_alone")}
+
+        self.assertEqual(served({"bits": 4, "experts_format": "block", "experts_alone": True}), {"experts_four": True, "experts_format": "block", "experts_alone": True})
+        self.assertEqual(served({"bits": 4, "experts_format": "block", "experts_alone": False}), {"experts_four": True, "experts_format": "block", "experts_alone": False})
+        self.assertEqual(served({"bits": 4}), {"experts_four": True, "experts_format": "layer", "experts_alone": False})
+        self.assertEqual(served({"bits": 16}), {"experts_four": True, "experts_format": "block", "experts_alone": False})
+        (out / "model.json").write_text(json.dumps({**record, "bits": 4, "experts_format": "half"}))
+        status, body = self.post("/serve", {"model": job_id, "quantize": "4bit"})
+        self.assertEqual((status, body.get("code")), (409, "experts_format"), body)
+        self.assertIn("format this machine's image does not read", body["error"])
+        # Trained with its experts alone at 4 bits: never the engine, in words.
+        target = {"kind": "job", "method": "lora", "path": str(out), "base": "toy-1b", "trained_bits": 4, "experts_alone": True}
+        self.door.serving.engine = ["engine"]
+        try:
+            self.assertIn("only its experts at 4 bits", self.door.serving.engine_refusal(target, {"quantize": "4bit"}))
+        finally:
+            self.door.serving.engine = None
+
     def test_a_base_model_is_served_to_its_owner_and_answers_with_its_tool_calls(self):
         status, body = self.post("/serve", {"model": "toy-1b"})
         self.assertEqual(status, 202, body)

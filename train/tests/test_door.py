@@ -1503,6 +1503,60 @@ class DoorTests(DoorCase):
         log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
         self.assertIn("its weights are read at 4 bits to train an adapter on one GPU, about 6.0 GB", log)
 
+    def test_a_mixture_trains_at_4_bits_across_gpus_its_experts_alone(self):
+        # Train your AI session 30: Qwen3.6 35B-A3B on two 24 GB cards. One
+        # does not hold it at 4 bits; two do with its experts alone at 4 bits
+        # (each GPU its own whole experts, "block" format), every other
+        # weight at 16 bits spread across both.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0].update(params=35_951_822_704, layers=40, vocab=248320, moe=True, model_type="qwen3_5_moe", experts=256,
+                                    expert_width=512, hidden=2048, moe_layers=40, architecture="Qwen3_5MoeForConditionalGeneration")
+        catalog["models"][0].pop("fits", None)
+        self.door.models.catalog = catalog
+        self.door.jobs.gpus = [{"name": "NVIDIA L4", "memoryGb": 24}, {"name": "NVIDIA L4", "memoryGb": 24}]
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}
+        status, body = self.post_json("/jobs/check", spec)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"], {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 1792})
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
+        self.assertEqual((status, body["job"]["parallel"]["parallel"]), (200, "shard"), body)
+        # Its activations worked out again on the way back, as on one GPU.
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4, "gradient_checkpointing": False}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+        # The reward goal does not train spread.
+        self.put_file("reward.jsonl", b'{"prompt":"a","outcomes":{"up":1,"down":-1}}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "reward", "base": "toy-1b", "data": ["reward.jsonl"]})
+        self.assertEqual((status, body["code"]), (400, "reward_spread"), body)
+        # The trainer is told: spread, 4 bits, its experts at 4 bits in the
+        # "block" format; the log says how it is held.
+        job = self.wait_state(self.post_json("/jobs", spec)[1]["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual((told["parallel"], told["bits"], told["experts_four"], told["experts_format"]), ("shard", 4, True, "block"))
+        log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
+        self.assertIn("its experts alone are read at 4 bits, every other weight at 16, to train an adapter spread across its 2 GPUs, about 18.0 GB on each", log)
+        # One process a GPU, as a model spread at 16 bits (one GPU alone only
+        # where one GPU holds it at 4 bits).
+        trainer, self.door.jobs.trainer = self.door.jobs.trainer, None
+        try:
+            folder = self.root / "data" / "jobs" / job["id"]
+            cmd, _, env = self.door.jobs._command(job["id"], {"goal": "imitate", "parallel": {"parallel": "shard", "bits": 4}}, told, None, folder / "data")
+            self.assertEqual(cmd[:4], ["accelerate", "launch", "--num_processes", "2"])
+            self.assertNotEqual(env.get("CUDA_VISIBLE_DEVICES"), "0")
+            cmd, _, env = self.door.jobs._command(job["id"], {"goal": "imitate", "parallel": {"parallel": "one", "bits": 4}}, told, None, folder / "data")
+            self.assertEqual((cmd[0], env.get("CUDA_VISIBLE_DEVICES")), (sys.executable, "0"))
+        finally:
+            self.door.jobs.trainer = trainer
+        # A mixture whose experts are gathered (its adapter trains them), or
+        # whose layers that hold experts the door cannot count: none fits.
+        catalog["models"][0]["moe_layers"] = None
+        status, body = self.post_json("/jobs/check", spec)
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"), body)
+        catalog["models"][0].update(moe_layers=40, model_type="qwen3_moe")
+        status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+
     def test_every_weight_trains_only_where_it_fits(self):
         catalog = json.loads((self.root / "models.json").read_text())
         catalog["models"][0]["full_fits"] = ["1xb300"]

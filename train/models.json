@@ -159,6 +159,7 @@
    "moe": true,
    "experts": 128,
    "expert_width": 768,
+   "moe_layers": 48,
    "files": [
     {
      "name": "LICENSE",
@@ -694,6 +695,7 @@
    "moe": true,
    "experts": 256,
    "expert_width": 512,
+   "moe_layers": 40,
    "files": [
     {
      "name": "LICENSE",

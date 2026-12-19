@@ -11,10 +11,12 @@ mixture whose files hold each layer's experts as one tensor, transformers
 session 28, Qwen3.6 35B-A3B on one L40S).
 
 This loader takes the plugin's place for the same load format. Each such
-tensor is made 4 bits whole with trainer/fourbit.py's call, the one the
-trainer makes on it, so the engine holds the trainer's bytes: a layer's gate
-and up, expert after expert, are the bytes vLLM keeps in its `w13_weight`,
-and its down those of `w2_weight`. The plugin's own 4-bit experts method
+tensor is made 4 bits with trainer/fourbit.py's call for the format the
+model trained in (`quantize_as`: "block", each block of 64 values its own
+32-bit scale, or train-v0.19.0's "layer", the whole tensor in one call), the
+one the trainer makes on it, so the engine holds the trainer's bytes: a
+layer's gate and up, expert after expert, are the bytes vLLM keeps in its
+`w13_weight`, and its down those of `w2_weight`. The plugin's own 4-bit experts method
 reads them back to 16 bits each time the layer computes. Every other weight
 is read as the plugin reads it.
 
@@ -32,6 +34,10 @@ from pathlib import Path
 
 # A layer's experts held as one tensor in a model's files.
 FUSED = re.compile(r"(?:^|\.)experts\.(gate_up_proj|up_proj|down_proj)$")
+# The key of vLLM's loader settings (model_loader_extra_config) the engine
+# names the experts' format by (server/engine.py): "block" or "layer"
+# (trainer/fourbit.py FORMATS), the one the model trained in.
+FORMAT_KEY = "agentgates_experts_format"
 # One expert's weight, as a model saved by transformers writes them.
 ONE = re.compile(r"^(?P<layer>.*\.experts)\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$")
 
@@ -104,11 +110,14 @@ def loader_class():
             if self.pre_quant:
                 raise ValueError("a mixture kept at 4 bits in its files is not read here")
             # The trainer's tensor: 16 bits (bf16, as transformers loads it
-            # for training), on the GPU, as one block of bytes.
+            # for training), on the GPU, made 4 bits in the format the model
+            # trained in (the engine's loader settings; "layer" when none is
+            # named, as train-v0.19.0 made them).
+            fmt = (self.load_config.model_loader_extra_config or {}).get(FORMAT_KEY) or fourbit.FORMAT_LAYER
             tensor = tensor.to(device=current_platform.device_type, dtype=torch.bfloat16)
             experts = tensor.shape[0]
             with set_default_torch_dtype(torch.float32), bnb_quantize_stream():
-                packed, state = fourbit.quantize(tensor)
+                packed, state = fourbit.quantize_as(tensor, fmt)
             del tensor
             self.expert_states[org_name] = (self._layer_of(org_name), FUSED.search(org_name).group(1), state)
             return packed.reshape(experts, -1, 1)

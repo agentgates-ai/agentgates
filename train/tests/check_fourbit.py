@@ -20,7 +20,14 @@ experts made 4 bits as they load. Checked:
 4. the trainer's adapter leaves the experts alone and trains: a step moves
    its weights, and the experts stay at 4 bits;
 5. a dense model loaded the same way, its experts implementation named (a
-   dense model whose saved config names experts), loads and holds none.
+   dense model whose saved config names experts), loads and holds none;
+6. in the "block" format (each block of 64 values its own 32-bit scale), the
+   bytes and scales are the same made whole, an expert at a time, two at a
+   time or half the experts at a time, and read back alone or in runs of
+   experts they are what one call reads.
+
+1 to 4 hold for both formats the image reads: "block" (from train 0.20.0)
+and train-v0.19.0's "layer".
 
     python3 tests/check_fourbit.py
 """
@@ -85,38 +92,46 @@ def main() -> int:
         print(json.dumps({"ok": False, "why": "the door would not make this mixture's experts 4 bits (architectures.json fourBitExperts, or its experts' size)"}))
         return 1
 
-    fourbit.install()
+    # Each format the image reads (fourbit.FORMATS): "block", every mixture
+    # trained from train 0.20.0 on, and "layer", train-v0.19.0's.
     # The trainer's own settings (trainer/run.py): the shared experts' gate
     # stays at 16 bits by fourbit.KEEP_16, as vLLM keeps it.
     q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
-    for folder, layout in ((one_folder, "one expert at a time"), (fused_folder, "one tensor a projection")):
-        four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
-        held, at4 = fourbit.experts_held_at_4_bits(four)
-        out[layout]["experts"] = {"held": held, "at4Bits": at4}
-        if held != 2 * config.num_hidden_layers or at4 != held:
-            problems.append(f"{layout}: {at4} of {held} experts tensors at 4 bits")
-        # The layers that weigh experts stay at 16 bits (vLLM's way); the
-        # attention and the shared experts' own layers are 4 bits.
-        gate = four.model.layers[0].mlp.shared_expert_gate
-        shared = four.model.layers[0].mlp.shared_expert.up_proj
-        out[layout]["kinds"] = {"shared_expert_gate": type(gate).__name__, "shared_expert.up_proj": type(shared).__name__}
-        if type(gate).__name__ != "Linear" or gate.weight.dtype != torch.bfloat16 or type(shared).__name__ != "Linear4bit":
-            problems.append(f"{layout}: shared_expert_gate is {type(gate).__name__}, shared_expert.up_proj {type(shared).__name__}")
-        files = {}
-        for f in folder.glob("*.safetensors"):
-            files.update(load_file(str(f)))
-        problems += same_bytes(four, files, config, layout)
-    # `four` is now the model read from the folder of one tensor a
-    # projection, `files` that folder's tensors.
-
+    for fmt in (fourbit.FORMAT_LAYER, fourbit.FORMAT_BLOCK):
+        fourbit.install(fmt)
+        for folder, base_layout in ((one_folder, "one expert at a time"), (fused_folder, "one tensor a projection")):
+            layout = f"{base_layout}, {fmt}"
+            out.setdefault(layout, {})
+            four = Qwen3_5MoeForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
+            held, at4 = fourbit.experts_held_at_4_bits(four, fmt)
+            out[layout]["experts"] = {"held": held, "at4Bits": at4}
+            if held != 2 * config.num_hidden_layers or at4 != held:
+                problems.append(f"{layout}: {at4} of {held} experts tensors at 4 bits as {fmt}")
+            # The layers that weigh experts stay at 16 bits (vLLM's way); the
+            # attention and the shared experts' own layers are 4 bits.
+            gate = four.model.layers[0].mlp.shared_expert_gate
+            shared = four.model.layers[0].mlp.shared_expert.up_proj
+            out[layout]["kinds"] = {"shared_expert_gate": type(gate).__name__, "shared_expert.up_proj": type(shared).__name__}
+            if type(gate).__name__ != "Linear" or gate.weight.dtype != torch.bfloat16 or type(shared).__name__ != "Linear4bit":
+                problems.append(f"{layout}: shared_expert_gate is {type(gate).__name__}, shared_expert.up_proj {type(shared).__name__}")
+            files = {}
+            for f in folder.glob("*.safetensors"):
+                files.update(load_file(str(f)))
+            problems += same_bytes(four, files, config, layout, fmt)
+        # `four` is now the model read from the folder of one tensor a
+        # projection in this format, `files` that folder's tensors.
+        try:
+            problems += computes(four, full, config, out.setdefault(fmt, {}))
+        except Exception as err:  # noqa: BLE001 - said, with the parts before it
+            problems.append(f"3, computing ({fmt}): {type(err).__name__}: {str(err)[:300]}")
+        try:
+            problems += adapter_trains(four, config, out.setdefault(fmt, {}), fmt)
+        except Exception as err:  # noqa: BLE001 - said, with the parts before it
+            problems.append(f"4, the adapter ({fmt}): {type(err).__name__}: {str(err)[:300]}")
     try:
-        problems += computes(four, full, config, out)
+        problems += blocks_cut_alike(files, config, out)
     except Exception as err:  # noqa: BLE001 - said, with the parts before it
-        problems.append(f"3, computing: {type(err).__name__}: {str(err)[:300]}")
-    try:
-        problems += adapter_trains(four, config, out)
-    except Exception as err:  # noqa: BLE001 - said, with the parts before it
-        problems.append(f"4, the adapter: {type(err).__name__}: {str(err)[:300]}")
+        problems.append(f"6, the block format cut in pieces: {type(err).__name__}: {str(err)[:300]}")
     try:
         problems += dense_with_experts_named(out)
     except Exception as err:  # noqa: BLE001 - said, with the parts before it
@@ -188,7 +203,7 @@ def computes(four, full, config, out: dict) -> list[str]:
     return problems
 
 
-def adapter_trains(four, config, out: dict) -> list[str]:
+def adapter_trains(four, config, out: dict, fmt: str) -> list[str]:
     """4: the trainer's adapter leaves the experts alone and trains; the
     experts stay at 4 bits."""
     import torch
@@ -212,13 +227,13 @@ def adapter_trains(four, config, out: dict) -> list[str]:
     out["adapter"] = {"layers": len(adapted), "trainedTensors": len(before), "moved": moved, "loss": round(float(loss), 4)}
     if not before or moved == 0:
         problems.append("a training step moved no weight of the adapter")
-    held, at4 = fourbit.experts_held_at_4_bits(model)
+    held, at4 = fourbit.experts_held_at_4_bits(model, fmt)
     if at4 != held:
         problems.append("the experts left 4 bits while training")
     return problems
 
 
-def same_bytes(four, files: dict, config, layout: str) -> list[str]:
+def same_bytes(four, files: dict, config, layout: str, fmt: str) -> list[str]:
     """1 and 2: each experts tensor the trainer holds at 4 bits is, byte for
     byte and in its state, what `fourbit.quantize` makes from the layer's
     tensor of the files (for experts given one at a time, the tensor
@@ -242,9 +257,13 @@ def same_bytes(four, files: dict, config, layout: str) -> list[str]:
         for name in ("gate_up_proj", "down_proj"):
             p = getattr(experts, name)
             source = sources[name].to(torch.bfloat16)
-            packed, state = fourbit.quantize(source)
-            same = (torch.equal(p.data, packed) and torch.equal(p.quant_state.absmax, state.absmax) and p.quant_state.offset.item() == state.offset.item()
-                    and torch.equal(p.quant_state.state2.absmax, state.state2.absmax) and tuple(p.quant_state.shape) == tuple(source.shape))
+            packed, state = fourbit.quantize_as(source, fmt)
+            if fmt == fourbit.FORMAT_LAYER:
+                same = (torch.equal(p.data, packed) and torch.equal(p.quant_state.absmax, state.absmax) and p.quant_state.offset.item() == state.offset.item()
+                        and torch.equal(p.quant_state.state2.absmax, state.state2.absmax) and tuple(p.quant_state.shape) == tuple(source.shape))
+            else:
+                same = (torch.equal(p.data, packed) and not p.quant_state.nested and not state.nested and p.quant_state.absmax.dtype == torch.float32
+                        and torch.equal(p.quant_state.absmax, state.absmax) and tuple(p.quant_state.shape) == tuple(source.shape))
             if not same:
                 problems.append(f"{layout}, layer {layer} {name}: the trainer's 4-bit bytes are not the engine's")
             # The engine: [experts, bytes of one expert, 1], cut as vLLM's
@@ -262,11 +281,57 @@ def same_bytes(four, files: dict, config, layout: str) -> list[str]:
                     store[e] = one_expert
             if not torch.equal(store.reshape(-1, 1), packed):
                 problems.append(f"{layout}, layer {layer} {name}: the bytes vLLM keeps are not the trainer's")
-            absmax = dequantize_blockwise(state.absmax, state.state2) + state.offset
+            # The plugin reads scales quantized again back at once; a state
+            # with none ("block") it keeps as it is.
+            absmax = (dequantize_blockwise(state.absmax, state.state2) + state.offset) if state.nested else state.absmax
             plugin_state = QuantState(absmax=absmax.float(), shape=state.shape, code=state.code, blocksize=state.blocksize, quant_type="nf4", dtype=state.dtype)
             engine_weights = dequantize_4bit(store.reshape(-1, 1), plugin_state).reshape(source.shape)
             if not torch.equal(engine_weights, fourbit.dequantized(p, torch.bfloat16)):
                 problems.append(f"{layout}, layer {layer} {name}: the engine's 16-bit experts are not the trainer's")
+    return problems
+
+
+def blocks_cut_alike(files: dict, config, out: dict) -> list[str]:
+    """6: the "block" format's bytes and scales are the same made whole, an
+    expert at a time, two at a time, or a GPU's half of the experts at a
+    time; one call reads every expert back as its own call would, and a
+    tensor read back in runs of experts (as one past bitsandbytes' count is)
+    reads the same."""
+    import torch
+    from bitsandbytes.functional import dequantize_4bit
+
+    problems = []
+    E = config.num_experts
+    compared = 0
+    for layer in range(config.num_hidden_layers):
+        prefix = f"model.layers.{layer}.mlp.experts"
+        for name in ("gate_up_proj", "down_proj"):
+            t = files[f"{prefix}.{name}"].to(torch.bfloat16).contiguous()
+            whole, state = fourbit.quantize_blocks(t)
+            per_bytes, per_scales = whole.numel() // E, state.absmax.numel() // E
+            for k in (1, 2, E // 2):
+                for a in range(0, E, k):
+                    part, ps = fourbit.quantize_blocks(t[a:a + k].contiguous())
+                    if not (torch.equal(part.reshape(-1), whole.reshape(-1)[a * per_bytes:(a + k) * per_bytes])
+                            and torch.equal(ps.absmax, state.absmax[a * per_scales:(a + k) * per_scales])):
+                        problems.append(f"layer {layer} {name}: experts {a} to {a + k - 1} made apart are other bytes than made whole")
+                    compared += 1
+            held = fourbit.held_at_4_bits(whole, state)
+            read = dequantize_4bit(whole, state)
+            for e in range(E):
+                one, os_ = fourbit.quantize_blocks(t[e:e + 1].contiguous())
+                if not torch.equal(dequantize_4bit(one, os_), read[e:e + 1]):
+                    problems.append(f"layer {layer} {name}: expert {e} read back alone is not what one call reads for it")
+            # Read back in runs of experts, as fourbit.dequantized reads a
+            # tensor past bitsandbytes' count (here, runs of three).
+            saved = fourbit.MAX_VALUES
+            try:
+                fourbit.MAX_VALUES = 3 * t[0].numel()
+                if not torch.equal(fourbit.dequantized(held, torch.bfloat16), read):
+                    problems.append(f"layer {layer} {name}: read back in runs of experts it is not what one call reads")
+            finally:
+                fourbit.MAX_VALUES = saved
+    out["blocksCutAlike"] = {"compared": compared, "problems": len(problems)}
     return problems
 
 
