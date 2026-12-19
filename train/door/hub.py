@@ -298,11 +298,20 @@ def train_bytes(entry: dict) -> int:
     return weights * 2 if entry.get("quantized") else weights
 
 
+def experts_at_4_bits(entry: dict) -> bool:
+    """Whether this mixture's experts are read at 4 bits by the trainer and
+    both serving processes (trainer/fourbit.py): its model type is listed
+    in architectures.json's fourBitExperts (transformers holds its experts
+    as one tensor a projection, laid out as the engine keeps them, and the
+    adapter leaves them alone)."""
+    return bool(entry.get("moe")) and entry.get("model_type") in architectures().get("fourBitExperts", ())
+
+
 def four_bit_problem(entry: dict) -> str | None:
     """Why an adapter on this model cannot train on its weights read at 4
     bits, or None."""
-    if entry.get("moe"):
-        return "a mixture of experts keeps its experts' weights at full width at 4 bits"
+    if entry.get("moe") and not experts_at_4_bits(entry):
+        return "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
     if entry.get("quantized"):
         return f"its weights are kept as {entry['quantized']}, which is read at full width, not at 4 bits"
     return None

@@ -173,6 +173,19 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(hub.plan_for(entry(8), [80], "full", bits=4))
         self.assertIsNone(hub.plan_for({**entry(27), "moe": True}, [24]))
         self.assertIn("experts", hub.four_bit_problem({**entry(27), "moe": True}))
+        # A mixture whose experts the image reads at 4 bits (session 28): its
+        # model type in fourBitExperts (transformers holds its experts as one
+        # tensor a projection, the adapter leaves them alone). Qwen3.6
+        # 35B-A3B on one 48 GB card; not Qwen3 30B-A3B, whose adapter trains
+        # its experts, nor gpt-oss, whose experts lie transposed.
+        qwen36 = {**entry(35), "moe": True, "model_type": "qwen3_5_moe"}
+        self.assertIsNone(hub.four_bit_problem(qwen36))
+        self.assertEqual({k: v for k, v in hub.plan_for(qwen36, [48]).items() if k != "tokens"}, {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": 26.2})
+        for kind in ("qwen3_moe", "gpt_oss", "glm4_moe", "mixtral"):
+            self.assertNotIn(kind, hub.architectures()["fourBitExperts"])
+            self.assertIn("experts", hub.four_bit_problem({**entry(30), "moe": True, "model_type": kind}))
+        for kind in ("qwen3_5_moe", "qwen3_5_moe_text", "qwen4_moe", "glm5_next", "gemma4"):
+            self.assertIn(kind, hub.architectures()["fourBitExperts"])
         self.assertIsNone(hub.plan_for(entry(27, quantized="fp8"), [24]))
         self.assertIsNone(hub.plan_for(entry(40), [24]))
         self.assertEqual(hub.four_bit_bytes(entry(10, params=False)), 6 * 10**9)

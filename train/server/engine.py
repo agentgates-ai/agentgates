@@ -52,6 +52,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from door import toolcalls as T  # noqa: E402
+from trainer import fourbit  # noqa: E402
 
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # The context the engine reads when the owner names none: a trading swarm's
@@ -195,6 +196,17 @@ def adapter_has_fused_experts(folder: Path) -> bool:
     return False
 
 
+def adapter_targets(folder: Path) -> list[str] | None:
+    """The layers an adapter trained, by name, from its adapter_config.json:
+    None where it names them by a pattern, or trains a mixture's experts
+    themselves (its target parameters)."""
+    cfg = json.loads((folder / "adapter_config.json").read_text("utf-8"))
+    targets = cfg.get("target_modules")
+    if cfg.get("target_parameters") or not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t for t in targets):
+        return None
+    return sorted(set(targets))
+
+
 def room_for(rank: int) -> int:
     for r in LORA_RANKS:
         if rank <= r:
@@ -233,6 +245,7 @@ class Served:
         config = AutoConfig.from_pretrained(weights, trust_remote_code=False)
         text = getattr(config, "text_config", None) or config
         self.multimodal = getattr(config, "vision_config", None) is not None
+        self.mixture = fourbit.is_mixture_config(text)
         self.model_context = int(getattr(text, "max_position_embeddings", 0) or DEFAULT_CONTEXT)
         asked = spec.get("context")
         self.context = min(int(asked), self.model_context) if asked else min(DEFAULT_CONTEXT, self.model_context)
@@ -296,9 +309,20 @@ class Served:
         self.lora = None
         self.rank = None
         self.fused_experts = False
+        # A mixture read at 4 bits (server/fourbit_engine.py): vLLM wraps
+        # every layer an adapter could touch, a mixture's experts among them,
+        # and its wrapper of the experts takes no 4-bit layer ("Old-style
+        # modular kernel not supported"). The adapter's own layers are named
+        # to it instead, so the experts, which the adapter leaves alone, are
+        # not wrapped.
+        self.lora_targets = None
         if self.method == "lora":
             self.rank = room_for(lora_rank(Path(spec["path"])))
             self.fused_experts = adapter_has_fused_experts(Path(spec["path"]))
+            if spec.get("quantize") == "4bit" and self.mixture:
+                self.lora_targets = adapter_targets(Path(spec["path"]))
+                if self.lora_targets is None or self.fused_experts:
+                    raise NotServed("at 4 bits the engine serves an adapter on a mixture of experts that names the layers it trained and leaves the experts alone")
             # An adapter with fused experts says so on its request too, beside
             # the engine's mixed format (vLLM reads both).
             self.lora = api["LoRARequest"](lora_name="owner", lora_int_id=1, lora_path=spec["path"],
@@ -341,6 +365,8 @@ class Served:
             want.update(enable_lora=True, max_lora_rank=self.rank, max_loras=1, max_cpu_loras=1)
             if self.fused_experts:
                 want["enable_mixed_moe_lora_format"] = True
+            if self.lora_targets:
+                want["lora_target_modules"] = list(self.lora_targets)
         known = {f.name for f in dataclasses.fields(AsyncEngineArgs)}
         for k in [k for k in want if k not in known]:
             if k in ("enable_log_requests", "language_model_only"):
@@ -632,7 +658,7 @@ def check() -> int:
     fields = {f.name for f in dataclasses.fields(api["AsyncEngineArgs"])}
     missing = [k for k in ("model", "tokenizer", "max_model_len", "gpu_memory_utilization", "tensor_parallel_size", "max_num_seqs", "enable_lora",
                            "max_lora_rank", "max_loras", "max_cpu_loras", "load_format", "enforce_eager", "language_model_only",
-                           "enable_mixed_moe_lora_format") if k not in fields]
+                           "enable_mixed_moe_lora_format", "lora_target_modules") if k not in fields]
     if missing:
         print(json.dumps({"ok": False, "missing": missing}))
         return 1
@@ -650,7 +676,15 @@ def check() -> int:
         from vllm.plugins import load_general_plugins
 
         load_general_plugins()
-        four_bits = f"{get_quantization_config('bitsandbytes').__name__}, vllm-bnb-plugin {installed('vllm-bnb-plugin')}"
+        # The image's own loader in the plugin's place (server/fourbit_engine.py,
+        # through the entry point the image's build writes): a mixture's
+        # experts made 4 bits as the trainer makes them.
+        from server import fourbit_engine
+
+        loader = fourbit_engine.registered()
+        if loader != "FourBitExpertsLoader":
+            raise RuntimeError(f"the bitsandbytes load format is read by {loader}, not the image's own loader")
+        four_bits = f"{get_quantization_config('bitsandbytes').__name__}, vllm-bnb-plugin {installed('vllm-bnb-plugin')}, {loader}"
     except Exception as err:  # noqa: BLE001 - said, and the build stops
         print(json.dumps({"ok": False, "fourBits": f"{type(err).__name__}: {str(err)[:300]}"}))
         return 1

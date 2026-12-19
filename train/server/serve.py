@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from door import toolcalls as T  # noqa: E402
+from trainer import fourbit  # noqa: E402
 
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 
@@ -138,6 +139,7 @@ class Served:
         # The owner's ask: the weights read at 4 bits (NF4, the compute in
         # bf16), as an adapter trained at 4 bits read them.
         four = {}
+        experts_four = False
         if spec.get("quantize") == "4bit":
             if not cuda:
                 raise RuntimeError("weights read at 4 bits are served on a GPU alone")
@@ -145,11 +147,24 @@ class Served:
 
             four = {"quantization_config": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
                                                               bnb_4bit_compute_dtype=torch.bfloat16)}
+            # A mixture whose experts the image reads at 4 bits
+            # (trainer/fourbit.py): its experts made 4 bits as they load, as
+            # the trainer made them, where transformers' 4 bits keep them at
+            # 16 (as for any other mixture, served so when asked).
+            if fourbit.mixture_at_4_bits(config.to_dict()):
+                fourbit.install()
+                four["experts_implementation"] = fourbit.EXPERTS
+                experts_four = True
         model = cls.from_pretrained(weights, dtype=torch.bfloat16 if cuda else torch.float32,
                                     device_map="sequential" if cuda else None, trust_remote_code=False,
                                     # No kernels from Hugging Face: offline they fail to
                                     # download and no model loads on a GPU (the Dockerfile says why).
                                     use_kernels=False, **safe, **four)
+        if experts_four:
+            held, at4 = fourbit.experts_held_at_4_bits(model)
+            if not held or at4 != held:
+                raise RuntimeError(f"{at4} of the model's {held} experts tensors were read at 4 bits")
+            say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
         if self.method == "lora":
             from peft import PeftModel
 

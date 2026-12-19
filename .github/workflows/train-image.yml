@@ -103,6 +103,25 @@ jobs:
       # answers as trained.
       - run: cd train && python3 tests/check_adapter_reload.py
 
+  fourbit:
+    name: A mixture of experts at 4 bits, the trainer's bytes the engine's, on CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # The trainer's PyTorch (its base image's) built for CPU, and its
+      # Hugging Face libraries and bitsandbytes at the versions
+      # requirements.lock holds.
+      - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|peft|accelerate|safetensors|huggingface-hub|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
+      # A tiny Qwen3.5 mixture loaded the trainer's way at 4 bits: its
+      # experts' bytes are those the engine's loader gives vLLM, read back
+      # the same, and the trainer's adapter trains beside them.
+      - run: cd train && python3 tests/check_fourbit.py
+
   rows:
     name: Every row trained as it is served, on CPU
     runs-on: ubuntu-latest

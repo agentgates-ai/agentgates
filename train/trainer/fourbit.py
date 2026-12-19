@@ -1,0 +1,195 @@
+"""A mixture of experts at 4 bits: its experts made 4 bits the same way in the
+trainer, in transformers' serving (server/serve.py) and in the inference
+engine (server/fourbit_engine.py), so an adapter trained on them meets the
+same weights wherever it is served.
+
+transformers 5 holds each layer's experts as one parameter per projection
+(`gate_up_proj`, `[experts, 2 x width, hidden]`, and `down_proj`), and its
+4 bits (bitsandbytes) turn only linear layers into 4 bits: Qwen3.6
+35B-A3B's experts, 32 of its 35 billion parameters, stayed at 16 bits, and
+the model did not fit a 48 GB card at "4 bits" (Train your AI session 28,
+measurement 1). Here such a parameter is made 4 bits whole as it loads, by
+the call bitsandbytes makes for a linear layer's weight (NF4, blocks of 64,
+their scales quantized again, `quantize_4bit` on the 16-bit tensor), and a
+layer's experts are read back to 16 bits for the moment they compute. The
+engine's loader makes the same call on the same tensor from the model's
+files, so both hold the same bytes.
+
+Only for a model type whose experts the adapter leaves alone
+(architectures.json `fourBitExperts`): an adapter that trains the experts
+themselves cannot sit on 4-bit ones.
+"""
+
+from __future__ import annotations
+
+# What bitsandbytes is asked for, for an expert parameter as for a linear
+# layer's weight (the trainer's and serve.py's BitsAndBytesConfig: NF4, the
+# scales quantized again, bitsandbytes' own blocks of 64).
+BLOCKSIZE = 64
+QUANT_TYPE = "nf4"
+DOUBLE_QUANT = True
+# The experts implementation registered with transformers: the layer's
+# experts read back to 16 bits, then transformers' own grouped computation.
+EXPERTS = "agentgates_nf4"
+# A layer's experts held as one tensor, by transformers' names.
+EXPERT_PARAMS = ("gate_up_proj", "up_proj", "down_proj")
+
+
+# The keys a model's config names its routed experts by (door/hub.py's).
+EXPERT_KEYS = ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "num_routed_experts")
+
+
+def _get(config, key):
+    return config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+
+
+def is_mixture_config(text_config) -> bool:
+    """Whether a model's text config (a dict, or transformers' config) is a
+    mixture of experts."""
+    for key in EXPERT_KEYS:
+        value = _get(text_config, key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+            return True
+    return "moe" in str(_get(text_config, "model_type") or "").lower()
+
+
+def mixture_at_4_bits(config: dict) -> bool:
+    """Whether a model (its config.json as a dict) is a mixture whose
+    experts the image reads at 4 bits: its model type, or its text part's,
+    in architectures.json's `fourBitExperts`."""
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    if not is_mixture_config(text):
+        return False
+    from door import hub
+
+    listed = set(hub.architectures().get("fourBitExperts", ()))
+    return bool({str(config.get("model_type")), str(text.get("model_type"))} & listed)
+
+
+def is_expert_param(module, name: str) -> bool:
+    """Whether `name` on `module` is a layer's experts held as one 3-D
+    tensor: a module transformers dispatches its experts through
+    (@use_experts_implementation sets has_gate and is_transposed on it)."""
+    if name not in EXPERT_PARAMS or not (hasattr(module, "has_gate") and hasattr(module, "is_transposed")):
+        return False
+    p = getattr(module, name, None)
+    return p is not None and getattr(p, "dim", lambda: 0)() == 3
+
+
+def is_quantized(p) -> bool:
+    return getattr(p, "quant_state", None) is not None and bool(getattr(p, "bnb_quantized", False))
+
+
+def quantize(tensor):
+    """The 4-bit bytes and their quantization state of one 16-bit tensor,
+    exactly as bitsandbytes' Params4bit makes them for the trainer: the
+    engine calls this on the tensor read from the model's files."""
+    import bitsandbytes as bnb
+    import torch
+
+    return bnb.functional.quantize_4bit(tensor.contiguous(), blocksize=BLOCKSIZE, compress_statistics=DOUBLE_QUANT,
+                                        quant_type=QUANT_TYPE, quant_storage=torch.uint8)
+
+
+def dequantized(p, dtype):
+    """A parameter read back to `dtype`: its 4-bit bytes through its own
+    quantization state, or the parameter itself when it is not 4 bits."""
+    if not is_quantized(p):
+        return p
+    from bitsandbytes.functional import dequantize_4bit
+
+    return dequantize_4bit(p.data, p.quant_state).to(dtype)
+
+
+class _Read:
+    """An experts module seen with its 4-bit parameters read back: the rest
+    (its flags, its activation, its own gate rule) is the module's own."""
+
+    def __init__(self, module, weights: dict):
+        self.__dict__["_module"] = module
+        self.__dict__["_weights"] = weights
+
+    def __getattr__(self, name):
+        weights = self.__dict__["_weights"]
+        if name in weights:
+            return weights[name]
+        return getattr(self.__dict__["_module"], name)
+
+
+def experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """transformers' grouped computation of a layer's experts (the one it
+    picks for these classes when nothing is asked), on the layer's experts
+    read back from 4 bits for this call alone."""
+    from transformers.integrations.moe import grouped_mm_experts_forward
+
+    weights = {name: dequantized(getattr(self, name), hidden_states.dtype)
+               for name in EXPERT_PARAMS if getattr(self, name, None) is not None and is_quantized(getattr(self, name))}
+    return grouped_mm_experts_forward(_Read(self, weights), hidden_states, top_k_index, top_k_weights)
+
+
+_INSTALLED = False
+
+
+def install() -> None:
+    """Teaches transformers' 4-bit loading to make a layer's experts 4 bits
+    as they load, and registers the experts implementation that reads them
+    back. Once per process, before the model loads; a model then loads with
+    `experts_implementation=EXPERTS` beside its BitsAndBytesConfig."""
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    import bitsandbytes as bnb
+    import torch
+    from transformers.integrations import bitsandbytes as tbnb
+    from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+    from transformers.quantizers import quantizer_bnb_4bit as q4
+    from transformers.quantizers.quantizers_utils import get_module_from_name
+
+    needs = q4.Bnb4BitHfQuantizer.param_needs_quantization
+
+    def param_needs_quantization(self, model, param_name: str, **kwargs) -> bool:
+        if needs(self, model, param_name, **kwargs):
+            return True
+        module, name = get_module_from_name(model, param_name)
+        return is_expert_param(module, name)
+
+    convert = tbnb.Bnb4bitQuantize.convert
+
+    def convert_with_experts(self, input_dict, full_layer_name=None, model=None, **kwargs):
+        experts, rest = {}, {}
+        for param_name, value in input_dict.items():
+            module, name = get_module_from_name(model, param_name)
+            (experts if is_expert_param(module, name) else rest)[param_name] = value
+        result = convert(self, rest, full_layer_name=full_layer_name, model=model, **kwargs) if rest else {}
+        cfg = self.hf_quantizer.quantization_config
+        if (cfg.bnb_4bit_quant_type, bool(cfg.bnb_4bit_use_double_quant)) != (QUANT_TYPE, DOUBLE_QUANT):
+            raise ValueError("a mixture's experts are read at 4 bits as NF4 with its scales quantized again, as the trainer's")
+        for param_name, value in experts.items():
+            value = value[0] if isinstance(value, list) else value
+            module, _ = get_module_from_name(model, param_name)
+            # Params4bit makes it 4 bits as it moves to its device: the same
+            # call as `quantize` (blocks of 64, NF4, scales quantized again).
+            result[param_name] = bnb.nn.Params4bit(value.contiguous(), requires_grad=False, blocksize=BLOCKSIZE, compress_statistics=DOUBLE_QUANT,
+                                                   quant_type=QUANT_TYPE, quant_storage=torch.uint8).to(value.device)
+            module._is_hf_initialized = True
+        return result
+
+    q4.Bnb4BitHfQuantizer.param_needs_quantization = param_needs_quantization
+    tbnb.Bnb4bitQuantize.convert = convert_with_experts
+    ALL_EXPERTS_FUNCTIONS.register(EXPERTS, experts_forward)
+    _INSTALLED = True
+
+
+def experts_held_at_4_bits(model) -> tuple[int, int]:
+    """How many experts parameters a loaded model holds, and how many of
+    them at 4 bits: said in the log, and a model that holds any at full
+    width is not served or trained as 4 bits."""
+    held = at4 = 0
+    for module in model.modules():
+        for name in EXPERT_PARAMS:
+            p = getattr(module, name, None) if hasattr(module, "has_gate") and hasattr(module, "is_transposed") else None
+            if p is None:
+                continue
+            held += 1
+            at4 += 1 if is_quantized(p) else 0
+    return held, at4

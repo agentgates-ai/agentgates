@@ -47,6 +47,7 @@ from door import toolcalls as T  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adapter  # noqa: E402
+import fourbit  # noqa: E402
 import spread  # noqa: E402
 
 DEFAULTS = {
@@ -759,6 +760,14 @@ def main(job_path: str) -> None:
 
         quantization = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
                                           bnb_4bit_compute_dtype=torch.bfloat16)
+    # A mixture of experts at 4 bits (fourbit.py): its experts made 4 bits as
+    # they load, the way the engine makes them from the same files, where
+    # transformers' 4 bits would keep them at 16. The door plans 4 bits for
+    # a mixture only where architectures.json lists its type.
+    experts_four = False
+    if bits == 4 and fourbit.mixture_at_4_bits(json.loads(Path(job["base"]["path"], "config.json").read_text("utf-8"))):
+        fourbit.install()
+        experts_four = True
     # "shard": the model spread across every GPU as it loads (FSDP2, each
     # process reading only its own share of the model's files, spread.py),
     # its activations worked out again on the way back as on one GPU.
@@ -944,7 +953,8 @@ def main(job_path: str) -> None:
         # own GPU; a spread model is spread as it loads, each process
         # reading its own share.
         model_init_kwargs={"dtype": dtype, "use_kernels": False, **({"device_map": None} if processes > 1 else {}),
-                           **({"distributed_config": spread_config} if shard else {})},
+                           **({"distributed_config": spread_config} if shard else {}),
+                           **({"experts_implementation": fourbit.EXPERTS} if experts_four else {})},
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 
@@ -1005,6 +1015,11 @@ def main(job_path: str) -> None:
             raise SystemExit(f"the adapter of {start_from['model']} does not fit this model: {len(unread)} of its weights found no place, the first {unread[0]}")
         say(f"its adapter's {len(state)} weights loaded")
 
+    if experts_four:
+        held, at4 = fourbit.experts_held_at_4_bits(trainer.model)
+        if not held or at4 != held:
+            raise SystemExit(f"{at4} of the model's {held} experts tensors were read at 4 bits")
+        say(f"its experts read at 4 bits as the engine reads them: {held} tensors")
     routers = adapter.routers_trained(trainer.model)
     if routers:
         say(f"its router trained too, as the adapter it goes on from was ({', '.join(routers)})")

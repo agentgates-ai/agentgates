@@ -71,7 +71,8 @@ def hf(mode=""):
     class AutoConfig:
         @staticmethod
         def from_pretrained(path, trust_remote_code=False):
-            return types.SimpleNamespace(max_position_embeddings=8192 if mode == "small" else 4096, num_attention_heads=8)
+            return types.SimpleNamespace(max_position_embeddings=8192 if mode == "small" else 4096, num_attention_heads=8,
+                                         **({"num_experts": 8} if mode == "mixture" else {}))
 
     class AutoTokenizer:
         @staticmethod
@@ -129,6 +130,7 @@ class AsyncEngineArgs:
     max_cpu_loras: int = 1
     quantization: str = ""
     enable_mixed_moe_lora_format: bool = False
+    lora_target_modules: list = None
 
 
 class Out:
@@ -385,6 +387,26 @@ class ServedTests(unittest.TestCase):
         s = self.served(method="lora", path=plain)
         self.assertEqual((s.engine.args.enable_mixed_moe_lora_format, s.lora.is_3d_lora_weight), (False, False))
 
+    def test_an_adapter_on_a_mixture_at_4_bits_names_its_layers_to_the_engine(self):
+        # Session 28: vLLM wraps a mixture's experts for adapters, and its
+        # wrapper takes no 4-bit layer ("Old-style modular kernel not
+        # supported"); the adapter's own layers are named instead, so the
+        # experts it leaves alone stay as the image's loader made them.
+        folder = Path(tempfile.mkdtemp())
+        (folder / "adapter_config.json").write_text(json.dumps({"r": 16, "target_modules": ["q_proj", "in_proj_qkv", "gate_proj", "q_proj"]}))
+        s = self.served("mixture", method="lora", path=str(folder), quantize="4bit")
+        self.assertEqual((s.engine.args.quantization, s.engine.args.lora_target_modules), ("bitsandbytes", ["gate_proj", "in_proj_qkv", "q_proj"]))
+        # At full width, or on a dense model, nothing is named, as before.
+        self.assertIsNone(self.served("mixture", method="lora", path=str(folder)).engine.args.lora_target_modules)
+        self.assertIsNone(self.served(method="lora", path=str(folder), quantize="4bit").engine.args.lora_target_modules)
+        # An adapter that names its layers by a pattern, or trains the
+        # experts themselves: not the engine's on 4-bit experts.
+        for cfg in ({"r": 16, "target_modules": "all-linear"}, {"r": 16, "target_modules": ["q_proj"], "target_parameters": ["experts.gate_up_proj"]}):
+            (folder / "adapter_config.json").write_text(json.dumps(cfg))
+            with self.assertRaises(E.NotServed) as caught:
+                self.served("mixture", method="lora", path=str(folder), quantize="4bit")
+            self.assertIn("leaves the experts alone", str(caught.exception))
+
     def test_a_rank_beyond_the_engines_room_is_said(self):
         folder = Path(tempfile.mkdtemp())
         (folder / "adapter_config.json").write_text(json.dumps({"r": 1024}))
@@ -588,6 +610,17 @@ class QuantizeTests(EngineDoorCase):
         self.assertEqual((s["state"], s["slots"]), ("ready", 1), s)
         self.assertTrue(s["engine"].startswith("transformers") and "does not read this model at 4 bits" in s["engineWhy"], s)
         self.call("DELETE", "/serve")
+        # A mixture whose experts the image reads at 4 bits (its type in
+        # architectures.json's fourBitExperts, session 28): the engine's,
+        # many chats at once.
+        catalog["models"][0]["model_type"] = "qwen3_5_moe"
+        self.door.models.catalog = catalog
+        status, body = self.post("/serve", {"model": "toy-1b", "quantize": "4bit", "engine": "vllm"})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertTrue(s["engine"].startswith("vllm") and s["slots"] > 1, s)
+        self.call("DELETE", "/serve")
+        catalog["models"][0].pop("model_type")
         # A dense model one GPU does not hold at 4 bits: transformers', which
         # reads it across the GPUs.
         catalog["models"][0]["moe"] = False
@@ -616,12 +649,18 @@ class QuantizeTests(EngineDoorCase):
         # The same ask again is the same serving (rent out asks nothing).
         status, body = self.post("/serve", {"model": "toy-1b"})
         self.assertEqual(status, 202, body)
-        # A mixture of experts is never read at 4 bits.
+        # A mixture of experts is never read at 4 bits, but one whose
+        # experts the image reads at 4 bits (session 28).
         self.call("DELETE", "/serve")
         catalog["models"][0]["moe"] = True
         self.post("/serve", {"model": "toy-1b"})
         s = self.wait_serving()
         self.assertIsNone(s.get("bits"), s)
+        self.call("DELETE", "/serve")
+        catalog["models"][0]["model_type"] = "qwen3_5_moe"
+        self.post("/serve", {"model": "toy-1b"})
+        s = self.wait_serving()
+        self.assertEqual((s["state"], s.get("bits")), ("ready", 4), s)
 
 
 if __name__ == "__main__":

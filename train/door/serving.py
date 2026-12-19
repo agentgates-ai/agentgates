@@ -529,10 +529,11 @@ class Serving:
         return None
 
     def four_bits_needed(self, target: dict) -> bool:
-        """Whether this model is read at 4 bits with nothing asked: a dense
-        base whose weights at full width do not fit the machine's GPUs, and
-        at 4 bits do (an adapter trained at 4 bits on a small card is served
-        on that card; the second model's review of session 21, finding 6)."""
+        """Whether this model is read at 4 bits with nothing asked: a base
+        (dense, or a mixture whose experts the image reads at 4 bits) whose
+        weights at full width do not fit the machine's GPUs, and at 4 bits
+        do (an adapter trained at 4 bits on a small card is served on that
+        card; the second model's review of session 21, finding 6)."""
         if not self.gpus or not target.get("base"):
             return False
         entry = self.models.entry(target["base"])
@@ -546,10 +547,11 @@ class Serving:
     def engine_refusal(self, target: dict, asked: dict | None = None) -> str | None:
         """Why the inference engine does not serve this model as asked, or
         None. With its weights read at 4 bits (`asked`'s "quantize") the
-        engine serves a dense model that one GPU holds, on that GPU: a
-        mixture of experts keeps its experts at full width at 4 bits, which
-        the engine's 4 bits do not, and 4 bits across several GPUs is proven
-        nowhere (the second model's review, Train your AI session 24)."""
+        engine serves a model that one GPU holds, on that GPU: a dense one,
+        or a mixture whose experts the image reads at 4 bits as the trainer
+        does (server/fourbit_engine.py, Train your AI session 28); 4 bits
+        across several GPUs is proven nowhere (the second model's review,
+        Train your AI session 24)."""
         if self.engine is None:
             return "this machine's image has no inference engine"
         if not self.gpus:

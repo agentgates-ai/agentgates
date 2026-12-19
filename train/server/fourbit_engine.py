@@ -1,0 +1,136 @@
+"""The inference engine's 4 bits for a mixture of experts (Train your AI
+session 28), a vLLM plugin of the image's own.
+
+vLLM's bitsandbytes plugin (vllm-bnb-plugin 0.0.3) reads a dense model at 4
+bits as the trainer reads it (NF4, its scales quantized again), but not a
+mixture whose files hold each layer's experts as one tensor, transformers
+5's own way (Qwen3.5 and 3.6: `mlp.experts.gate_up_proj` and
+`mlp.experts.down_proj`). It makes only one expert's weight at a time 4 bits
+(`experts.<n>.gate_proj.weight`), so vLLM 0.35's expert loader handed its
+4-bit storage a 16-bit expert and the engine stopped (measurement 1 of
+session 28, Qwen3.6 35B-A3B on one L40S).
+
+This loader takes the plugin's place for the same load format. Each such
+tensor is made 4 bits whole with trainer/fourbit.py's call, the one the
+trainer makes on it, so the engine holds the trainer's bytes: a layer's gate
+and up, expert after expert, are the bytes vLLM keeps in its `w13_weight`,
+and its down those of `w2_weight`. The plugin's own 4-bit experts method
+reads them back to 16 bits each time the layer computes. Every other weight
+is read as the plugin reads it.
+
+Registered as a vLLM general plugin (the entry point `agentgates_four_bits`
+the image's build writes into the engine's Python), so every process the
+engine starts uses it. One GPU only: the door serves a model read at 4 bits
+on one GPU.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+# A layer's experts held as one tensor in a model's files.
+FUSED = re.compile(r"(?:^|\.)experts\.(gate_up_proj|up_proj|down_proj)$")
+
+
+def register() -> None:
+    """vLLM's general plugin hook: the bitsandbytes plugin registered first
+    (it registers once), then this loader in its loader's place."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import vllm_bnb_plugin
+    from vllm.model_executor.model_loader import register_model_loader
+
+    vllm_bnb_plugin.register()
+    register_model_loader("bitsandbytes")(loader_class())
+
+
+_CLASS = None
+
+
+def loader_class():
+    global _CLASS
+    if _CLASS is not None:
+        return _CLASS
+    import torch
+    from vllm.distributed import get_tensor_model_parallel_world_size
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm_bnb_plugin.bitsandbytes_loader import BitsAndBytesModelLoader
+    from vllm_bnb_plugin.quantization.utils import bnb_quantize_stream
+
+    from trainer import fourbit
+
+    class FourBitExpertsLoader(BitsAndBytesModelLoader):
+        """The plugin's loader, with a layer's experts held as one tensor
+        made 4 bits whole, as the trainer makes them."""
+
+        def __init__(self, load_config):
+            super().__init__(load_config)
+            # Each experts tensor made 4 bits, by its name in the files: the
+            # experts layer it goes to, which tensor it is, and its state.
+            self.expert_states: dict = {}
+            # The model's experts layers, by name.
+            self.expert_layers: list[str] = []
+
+        def _initialize_loader_state(self, model, model_config) -> None:
+            super()._initialize_loader_state(model, model_config)
+            self.expert_layers = [name for name, module in model.named_modules() if isinstance(module, RoutedExperts)]
+
+        def _layer_of(self, org_name: str) -> str | None:
+            """The model's experts layer a tensor of the files belongs to, or
+            None (a part the engine does not build, the next-token head's
+            layer among them)."""
+            mapped = self.weight_mapper(org_name)
+            if not mapped:
+                return None
+            holder = mapped.rpartition(".")[0]
+            return next((name for name in self.expert_layers if name == holder or name.startswith(holder + ".")), None)
+
+        def _unquantized_generator(self, hf_weights_files, use_safetensors, quant_state_dict):
+            for org_name, weight in super()._unquantized_generator(hf_weights_files, use_safetensors, quant_state_dict):
+                if not FUSED.search(org_name) or getattr(weight, "dim", lambda: 0)() != 3 or self._layer_of(org_name) is None:
+                    yield org_name, weight
+                    continue
+                if get_tensor_model_parallel_world_size() > 1:
+                    raise ValueError("a mixture's experts read at 4 bits are served on one GPU")
+                if self.pre_quant:
+                    raise ValueError("a mixture kept at 4 bits in its files is not read here")
+                # The trainer's tensor: 16 bits (bf16, as transformers loads
+                # it for training), on the GPU, as one block of bytes.
+                tensor = weight.to(device=current_platform.device_type, dtype=torch.bfloat16)
+                experts = tensor.shape[0]
+                with set_default_torch_dtype(torch.float32), bnb_quantize_stream():
+                    packed, state = fourbit.quantize(tensor)
+                del tensor
+                self.expert_states[org_name] = (self._layer_of(org_name), FUSED.search(org_name).group(1), state)
+                # [experts, bytes of one expert, 1]: vLLM's loader cuts a
+                # layer's gate and up apart (the halves of each expert's
+                # bytes) and puts each expert in its place.
+                yield org_name, packed.reshape(experts, -1, 1)
+
+        def _fuse_moe_quant_states(self, model, quant_states_dict):
+            if not self.expert_states:
+                return super()._fuse_moe_quant_states(model, quant_states_dict)
+            found: dict = {}
+            for mapped, (layer, which, state) in self.expert_states.items():
+                found[f"{layer}.{'w2_weight' if which == 'down_proj' else 'w13_weight'}"] = state
+            # Every experts layer has both its tensors: a layer whose
+            # experts came one at a time is not this loader's to read.
+            for layer in self.expert_layers:
+                for param in ("w13_weight", "w2_weight"):
+                    if f"{layer}.{param}" not in found:
+                        raise ValueError(f"the model's files do not hold {layer}'s experts as one tensor")
+            return found
+
+    _CLASS = FourBitExpertsLoader
+    return _CLASS
+
+
+def registered() -> str:
+    """The loader vLLM holds for the bitsandbytes load format, by its class
+    name (engine.py --check)."""
+    from vllm.model_executor.model_loader import _LOAD_FORMAT_TO_MODEL_LOADER
+
+    return getattr(_LOAD_FORMAT_TO_MODEL_LOADER.get("bitsandbytes"), "__name__", "none")

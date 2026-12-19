@@ -58,7 +58,17 @@ COPY server /opt/train/server
 COPY models.json /opt/train/models.json
 COPY architectures.json /opt/train/architectures.json
 COPY tools/agentgates-data /usr/local/bin/agentgates-data
-RUN chmod 0755 /usr/local/bin/agentgates-data && python3 -m compileall -q /opt/train
+# The engine's own 4-bit loader for a mixture of experts
+# (server/fourbit_engine.py), a vLLM general plugin: the image's code on the
+# engine's path, and its entry point, so every process the engine starts
+# registers it in the bitsandbytes plugin's place.
+RUN chmod 0755 /usr/local/bin/agentgates-data && python3 -m compileall -q /opt/train \
+ && site="$(/opt/engine/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" \
+ && echo /opt/train > "$site/agentgates_train.pth" \
+ && mkdir -p "$site/agentgates_four_bits-1.dist-info" \
+ && printf 'Metadata-Version: 2.1\nName: agentgates-four-bits\nVersion: 1\n' > "$site/agentgates_four_bits-1.dist-info/METADATA" \
+ && printf '[vllm.general_plugins]\nagentgates_four_bits = server.fourbit_engine:register\n' > "$site/agentgates_four_bits-1.dist-info/entry_points.txt" \
+ && : > "$site/agentgates_four_bits-1.dist-info/RECORD"
 
 LABEL org.opencontainers.image.source="https://github.com/agentgates-ai/agentgates" \
       org.opencontainers.image.title="Agentgates training machine" \

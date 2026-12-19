@@ -14,6 +14,11 @@ Read from the two libraries' own source files, parsed and never run:
 - serves: the architectures vLLM serves (its registry's text and multimodal
   models), and whether its class takes an adapter (SupportsLoRA among its
   bases, followed through the classes it builds on);
+- fourBitExperts: the model types whose experts the trainer and both
+  serving processes read at 4 bits (trainer/fourbit.py): every experts
+  class of the model's modeling file is one transformers dispatches, with
+  the layout the engine keeps, holding only its gate-and-up (or up) and its
+  down tensors, and PEFT's adapter leaves the experts alone;
 - expertsWhole: the model types (a config.json's "model_type", which one
   class can serve several of) whose experts the trainer keeps whole on
   their own GPU when it spreads the model (trainer/spread.py): the model's
@@ -264,6 +269,84 @@ def experts_whole(tf: Path, peft: Path) -> set[str]:
     return {t for t in planned if family.get(t) not in adapted}
 
 
+def peft_leaves_alone(tf: Path, peft: Path, types: set[str]) -> set[str]:
+    """Of these model types, those whose experts PEFT's adapter leaves alone
+    (the same reading as experts_whole's)."""
+    conversion = peft / "utils" / "transformers_weight_conversion.py"
+    family = module_dict(tf / "conversion_mapping.py", "_MODEL_TO_CONVERSION_PATTERN")
+    family.update(module_dict(conversion, "_MODEL_TO_CONVERSION_PATTERN"))
+    tree = ast.parse(conversion.read_text("utf-8"))
+    found: dict[str, set[str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id in ("_MOE_TARGET_MODULE_MAPPING", "_MOE_FUSED_TARGETS") and isinstance(node.value, ast.Dict):
+                    found[t.id] = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+    adapted = found.get("_MOE_TARGET_MODULE_MAPPING", set()) & found.get("_MOE_FUSED_TARGETS", set())
+    if not adapted:
+        raise SystemExit(f"{conversion}: no families whose experts PEFT adapts")
+    return {t for t in types if family.get(t) not in adapted}
+
+
+# What trainer/fourbit.py and server/fourbit_engine.py read at 4 bits: an
+# experts class transformers dispatches (@use_experts_implementation) with
+# its own layout, the gate and up of each expert one after the other in one
+# tensor (or an up alone), no bias, no norm after each expert, the weights
+# not transposed; and holding no other weight.
+FOUR_BIT_LAYOUT = {"is_transposed": False, "is_concatenated": True, "has_bias": False, "has_post_expert_norm": False}
+FOUR_BIT_PARAMS = {"gate_up_proj", "up_proj", "down_proj"}
+
+
+def four_bit_experts(tf: Path, peft: Path) -> set[str]:
+    """The model types whose experts the image reads at 4 bits
+    (architectures.json fourBitExperts): every experts class of the model's
+    modeling file has the layout FOUR_BIT_LAYOUT names and the parameters
+    FOUR_BIT_PARAMS, and PEFT's adapter leaves the experts alone."""
+    readable: set[str] = set()
+    for folder in sorted(p for p in (tf / "models").iterdir() if p.is_dir()):
+        classes, bad = 0, False
+        for path in sorted(folder.glob("modeling_*.py")):
+            tree = ast.parse(path.read_text("utf-8"))
+            for c in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+                marks = [d for d in c.decorator_list
+                         if (isinstance(d, ast.Name) and d.id == "use_experts_implementation")
+                         or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "use_experts_implementation")]
+                if not marks:
+                    continue
+                classes += 1
+                layout = dict(FOUR_BIT_LAYOUT)
+                for d in marks:
+                    for kw in getattr(d, "keywords", []):
+                        if kw.arg in layout:
+                            if not isinstance(kw.value, ast.Constant):
+                                bad = True
+                            elif kw.value.value != layout[kw.arg]:
+                                bad = True
+                params = set()
+                for node in ast.walk(c):
+                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                        func = node.value.func
+                        called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+                        if called == "Parameter":
+                            for t in node.targets:
+                                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                                    params.add(t.attr)
+                if not params or not params <= FOUR_BIT_PARAMS or "down_proj" not in params:
+                    bad = True
+        if not classes or bad:
+            continue
+        for path in sorted(folder.glob("configuration_*.py")):
+            tree = ast.parse(path.read_text("utf-8"))
+            for c in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+                for node in c.body:
+                    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        if any(isinstance(t, ast.Name) and t.id == "model_type" for t in targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            readable.add(node.value.value)
+    return peft_leaves_alone(tf, peft, readable)
+
+
 def main() -> None:
     if len(sys.argv) != 4:
         raise SystemExit("usage: architectures.py <transformers source folder> <vllm source folder> <peft source folder>")
@@ -295,6 +378,7 @@ def main() -> None:
         "spreads": sorted((trains & spreading(tf)) - NOT_SPREAD.keys() - NEEDS_LIBRARY.keys()),
         "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},
         "expertsWhole": sorted(experts_whole(tf, pf)),
+        "fourBitExperts": sorted(four_bit_experts(tf, pf)),
         "serves": {k: serves[k] for k in sorted(serves)},
     }
     json.dump(out, sys.stdout, indent=1)
