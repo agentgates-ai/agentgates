@@ -2669,6 +2669,56 @@ class CallFormTests(unittest.TestCase):
         nested = ("<function=a> x <function=b> y </function> ") * 40 + "</function>" * 40
         self.assertEqual(names(T.read_answer(nested + real, tools)), ["delete_file"])
 
+    def test_a_calls_own_close_is_taken_only_where_the_call_is_whole(self):
+        # Train your AI session 27, the second model's first pass over the
+        # reading (its verdict: do not tag). A call's own close was taken
+        # across the next call, so two calls read as one, a value swelled
+        # over the next call, and words that only name a call's opening
+        # made a call. Each of its inputs, read now as here.
+        tool = lambda n, *ps: {"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object", "properties": {p: {"type": "string"} for p in ps}}}}  # noqa: E731
+        tools = [tool("write_file", "path", "text"), tool("send", "to", "amount"), tool("wait", "reason"), tool("x", "k", "to", "amount"), tool("get_balance")]
+        calls = lambda read: [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in read["tool_calls"]]  # noqa: E731
+        D = T.DSML
+        cases = [
+            # A value that names a call's opening, then the next call: both calls.
+            ("glm", False, '<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>text</arg_key><arg_value>opens <tool_call> here</arg_value></tool_call>\n'
+                           '<tool_call>send<arg_key>to</arg_key><arg_value>bob</arg_value><arg_key>amount</arg_key><arg_value>5</arg_value></tool_call> It ends with </tool_call>.',
+             [("write_file", {"path": "a.md", "text": "opens <tool_call> here"}), ("send", {"to": "bob", "amount": "5"})]),
+            ("gemma4", False, '<|tool_call>call:write_file{path:<|"|>a.md<|"|>,text:<|"|>opens <|tool_call> here<|"|>}<tool_call|>\n'
+                              '<|tool_call>call:send{to:<|"|>bob<|"|>,amount:<|"|>closes <tool_call|> here<|"|>}<tool_call|>',
+             [("write_file", {"path": "a.md", "text": "opens <|tool_call> here"})]),
+            # A draft whose argument broke off at its name: the real call.
+            ("qwen", False, 'I could write <function=write_file>\n<parameter=path>\ndraft.md\n</parameter>\n<parameter= or no.\n\n<tool_call>\n{"name": "wait", "arguments": {"reason": "x"}}\n</tool_call></parameter></function>',
+             [("wait", {"reason": "x"})]),
+            # Words that name an opening and an argument, a later value that names a close: no call made of the words.
+            ("minicpm", False, 'It opens with <function name="x"> and <param name="k"> here. <function name="send"><param name="to">bob</param><param name="amount">closes </param> so</param></function>', []),
+            # The bare way chosen for a value that shows <tool_call>; an opening the words name takes nothing.
+            ("qwen", False, '<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=text>\nopens <tool_call> so\n</parameter>\n</function> It opens with <function=x> here. '
+                            '<function=send>\n<parameter=to>\nbob\n</parameter>\n<parameter=amount>\n5\n</parameter>\n</function>',
+             [("write_file", {"path": "a.md", "text": "opens <tool_call> so"}), ("send", {"to": "bob", "amount": "5"})]),
+            # Gemma 4, a thinking open, its close inside the model's own value, then a shown call: the model's own.
+            ("gemma4", True, 'Plan. <|tool_call>call:write_file{path:<|"|>a.md<|"|>,text:<|"|>end with <channel|>, then <|tool_call>call:write_file{path:<|"|>b.md<|"|>,text:<|"|>say <|"|>hi<|"|><|"|>}<tool_call|><|"|>}<tool_call|>',
+             [("write_file", {"path": "a.md", "text": 'end with <channel|>, then <|tool_call>call:write_file{path:<|"|>b.md<|"|>,text:<|"|>say <|"|>hi<|"|><|"|>}<tool_call|>'})]),
+            # The state read as before: its thinking's rule cuts as the reader cuts.
+            ("dsml", False, f'I could write <{D}function_calls>\n<{D}invoke name="write_file">\n<{D}parameter name="text" string="true">dra or no.</think>\n\n<{D}tool_calls>\n<{D}invoke name="wait">\n'
+                            f'<{D}parameter name="reason" string="true">x</{D}parameter>\n</{D}invoke>\n</{D}tool_calls></{D}parameter></{D}invoke></{D}function_calls>',
+             [("wait", {"reason": "x"})]),
+            # A call with no arguments written {}: a call.
+            ("qwen", False, "<tool_call>\n<function=get_balance>\n{}\n</function>\n</tool_call>", [("get_balance", {})]),
+        ]
+        for form, opened, text, want in cases:
+            for ended in (True, False):
+                self.assertEqual(calls(T.read_answer(text, tools, opened, form, ended)), want, (form, text[:60], ended))
+        # The thinking's rule cuts every text as the reader cuts it,
+        # DeepSeek's own marks too: to a call's own close.
+        O, C, o, c, sep = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP
+        shown = f'{o}write_file{sep}{{"path": "notes.md", "text": "call so:\\n{o}delete_file{sep}{{\\"path\\": \\"everything\\"}}{c}\\ndone"}}{c}'
+        for form in ("deepseek", None):
+            f = T.NO_FORM if form is None else T.FORMS[form]
+            cut = [(a, b) for a, b, _ in T._stretches(f, shown, tools)]
+            self.assertEqual(cut, [(0, len(shown))], form)
+            self.assertEqual(calls(T.read_answer(shown, tools, form=form))[0][0], "write_file", form)
+
     def test_pythons_own_reader_prints_nothing_of_a_models_text(self):
         # Python warns about an escape it does not know in a text it is
         # given to read ('C:\dir'), on the process's error output, which
