@@ -1,0 +1,328 @@
+"""On CPU, with the trainer's libraries and bitsandbytes: a mixture spread
+across processes as it loads, its experts at 4 bits (trainer/spread.py with
+`experts_four`, trainer/fourbit.py quantize_experts), holds byte for byte the
+experts one process makes 4 bits from the same model, and trains alike.
+
+    python3 tests/check_fourbit_spread.py
+
+Two small mixtures with random weights, made here:
+
+- glm5: GLM-5 Next shaped as GLM-5.3 Flash, kept at 8 bits in blocks of 128
+  by 128 as its files are (tests/check_spread.py's), its experts one at a
+  time on disk;
+- qwen35: Qwen3.5's mixture (Qwen3.6 35B-A3B's family), saved twice: its
+  experts one tensor a projection, as its repository ships them, and one
+  expert at a time, as transformers writes them.
+
+The reference is the model loaded whole in one process the trainer's way
+(TRL's create_model_from_path, 16 bits, 8-bit blocks opened), each layer's
+experts then made 4 bits one expert at a time. Spread as the trainer spreads
+it at 4 bits (each process its own whole experts, the rest at 16 bits under
+FSDP2), on two processes, and glm5 on four too (one expert each), it passes
+when:
+
+1. every experts tensor a process holds is 4 bits, no DTensor, and outside
+   FSDP2, while the other weights are FSDP2's at 16 bits;
+2. each process's experts are, byte for byte, the reference's experts of the
+   same numbers: the 4-bit codes, the scales in 32 bits, and their 16-bit
+   reading (so on any number of GPUs the bytes are the same);
+3. the answer, the loss and every gradient of an adapter attached the
+   trainer's way agree with the reference's to bfloat16's rounding (the
+   experts' sums run in another order across processes);
+4. on the reference, one call reading a layer's experts back gives each
+   expert exactly what bitsandbytes' own call gives that expert alone with
+   its scales' own scales (quantize_experts reads them back as it does).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TRAINER = HERE.parent / "trainer"
+sys.path.insert(0, str(TRAINER))
+sys.path.insert(0, str(HERE))
+
+import check_spread as cs  # noqa: E402
+
+PROCESSES = 2
+
+QWEN35 = dict(vocab_size=512, hidden_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+              linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=8, linear_value_head_dim=4,
+              num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+              max_position_embeddings=512)
+
+
+def make(kind: str, folder: Path) -> dict:
+    """The small model's folder: glm5 as tests/check_spread.py makes it (8-bit
+    blocks), qwen35 one tensor a projection or one expert at a time."""
+    import torch
+
+    if kind == "glm5":
+        return cs.make("glm5", folder)
+    from safetensors.torch import save_file
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+    config = Qwen3_5MoeTextConfig(**QWEN35)
+    model = Qwen3_5MoeForCausalLM(config).to(torch.bfloat16)
+    cs.randomize(model)
+    model.save_pretrained(str(folder))
+    if kind == "qwen35-fused":
+        for f in folder.glob("*.safetensors"):
+            f.unlink()
+        index = folder / "model.safetensors.index.json"
+        if index.exists():
+            index.unlink()
+        save_file({k: v.detach().clone().contiguous() for k, v in model.state_dict().items()}, str(folder / "model.safetensors"))
+    names = []
+    for f in folder.glob("*.safetensors"):
+        from safetensors import safe_open
+
+        with safe_open(str(f), "pt") as h:
+            names += list(h.keys())
+    fused = sum(1 for n in names if re.search(r"\.experts\.(gate_up_proj|down_proj)$", n))
+    one = sum(1 for n in names if re.search(r"\.experts\.\d+\.", n))
+    right = (fused > 0 and one == 0) if kind == "qwen35-fused" else (one > 0 and fused == 0)
+    if not right:
+        raise SystemExit(f"{kind}: the folder holds {fused} fused experts tensors and {one} of single experts")
+    return {"kind": kind, "fusedExpertsTensors": fused, "singleExpertTensors": one}
+
+
+def load(folder: str, distributed: dict | None = None):
+    """The trainer's own loading (TRL's create_model_from_path), its experts
+    read through the image's experts implementation."""
+    import torch
+    from trl.trainer.utils import create_model_from_path
+
+    import fourbit
+
+    kwargs = {"dtype": torch.bfloat16, "use_kernels": False, "device_map": None, "experts_implementation": fourbit.EXPERTS}
+    if distributed:
+        kwargs["distributed_config"] = distributed
+    return create_model_from_path(folder, **kwargs)
+
+
+def experts_tensors(model) -> list[tuple[str, object, str]]:
+    """Every experts tensor of the model: (its module's name, the module, the
+    tensor's name), in the model's order."""
+    import fourbit
+
+    out = []
+    for name, module in model.named_modules():
+        if not (hasattr(module, "has_gate") and hasattr(module, "is_transposed")):
+            continue
+        for p in fourbit.EXPERT_PARAMS:
+            if getattr(module, p, None) is not None:
+                out.append((name, module, p))
+    return out
+
+
+def worker(folder: str, out_file: str) -> None:
+    """One process of a spread load at 4 bits (under torchrun): what it holds,
+    its answer and its adapter's step, written for the first process to
+    compare."""
+    import torch
+    import torch.distributed as dist
+    from safetensors.torch import save_file
+    from transformers.distributed.utils import is_dtensor
+
+    import fourbit
+    import spread
+
+    world = int(os.environ["WORLD_SIZE"])
+    fourbit.install(fourbit.UNIT_EXPERT)
+    spread.install(folder, experts_four=True)
+    distributed = spread.config(world, folder)
+    said: dict = {"distributed": distributed}
+    with spread.OwnMemoryPeak() as peak:
+        model = load(folder, distributed)
+    rank = dist.get_rank()
+    own = {}
+    held, at4 = fourbit.experts_held_at_4_bits(model)
+    experts_params = {id(getattr(m, p)) for _, m, p in experts_tensors(model)}
+    managed = sum(1 for p in model.parameters() if id(p) not in experts_params and is_dtensor(p))
+    unmanaged = sum(1 for p in model.parameters() if id(p) not in experts_params and not is_dtensor(p))
+    said.update(expertsHeld=held, expertsAt4Bits=at4, expertsDtensors=sum(1 for _, m, p in experts_tensors(model) if is_dtensor(getattr(m, p))),
+                otherDtensors=managed, otherPlain=unmanaged, linear4bit=sum(1 for m in model.modules() if type(m).__name__ == "Linear4bit"),
+                localExperts=sorted({int(getattr(m, "num_experts", 0)) for _, m, _ in experts_tensors(model)}))
+    for name, module, p in experts_tensors(model):
+        t = getattr(module, p)
+        if fourbit.is_quantized(t):
+            own[f"__codes__.{name}.{p}"] = t.data.reshape(-1).contiguous()
+            own[f"__absmax__.{name}.{p}"] = t.quant_state.absmax.contiguous()
+            own[f"__read__.{name}.{p}"] = fourbit.dequantized(t, torch.bfloat16).contiguous()
+    model.requires_grad_(False)
+    try:
+        own["__logits__"] = cs.forward(model, rank).contiguous()
+    except Exception as err:  # noqa: BLE001 - said, compared against the reference's
+        import traceback
+
+        said["forwardError"] = f"{type(err).__name__}: {str(err)[:300]}"
+        said["forwardTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith("File")][-8:]
+    try:
+        own.update(cs.adapter_step(cs.attach(model), rank))
+    except Exception as err:  # noqa: BLE001
+        import traceback
+
+        said["adapterError"] = f"{type(err).__name__}: {str(err)[:300]}"
+        said["adapterTrace"] = [l.strip()[:160] for l in traceback.format_exc().splitlines() if l.strip().startswith("File")][-10:]
+    # Still 4 bits after a training step.
+    said["expertsAt4BitsAfter"] = fourbit.experts_held_at_4_bits(model)[1]
+    save_file(own, f"{out_file}.{rank}")
+    if rank == 0:
+        # (tests/check_spread.py's compare reads the first process's weights
+        # from here; this check compares the experts itself.)
+        save_file({"__none__": torch.zeros(1)}, out_file)
+    Path(f"{out_file}.{rank}.json").write_text(json.dumps({**said, "rank": rank, "ownPeakMb": round(peak.peak_kb / 1e3, 1)}))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def spread_load(folder: Path, work: Path, processes: int) -> dict:
+    out = work / f"four-{folder.name}-{processes}.safetensors"
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(processes), "--master_addr", "127.0.0.1",
+           "--master_port", str(cs.free_port()), str(Path(__file__).resolve()), "--worker", str(folder), str(out)]
+    try:
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return {"failed": "no answer in 15 minutes"}
+    ranks = [json.loads(Path(f"{out}.{r}.json").read_text()) for r in range(processes) if Path(f"{out}.{r}.json").exists()]
+    if run.returncode != 0 or len(ranks) != processes:
+        lines = [l.strip() for l in (run.stderr or "").splitlines() + (run.stdout or "").splitlines() if l.strip()]
+        why = [l for l in lines if re.match(r"^[A-Za-z_.]*(Error|Exception)\b", l)]
+        return {"failed": " | ".join(l[:300] for l in (why[:3] or lines[-6:]))}
+    return {"file": str(out), "ranks": ranks}
+
+
+def reference(folder: Path) -> tuple[dict, dict]:
+    """The model whole in one process, its experts made 4 bits one expert at a
+    time after it loads; its experts' bytes, each row's answer and an
+    adapter's step on it, and the check of the one-call reading (4)."""
+    import torch
+    from bitsandbytes.functional import dequantize_4bit
+
+    import fourbit
+
+    torch.set_num_threads(1)
+    model = load(str(folder))
+    whole: dict = {}
+    said: dict = {"exactReadBack": True, "experts": 0}
+    for name, module, p in experts_tensors(model):
+        t = getattr(module, p).detach()
+        packed, state = fourbit.quantize_experts(t.to(torch.bfloat16).contiguous())
+        held = fourbit.held_at_4_bits(packed, state)
+        module._parameters[p] = held
+        read = fourbit.dequantized(held, torch.bfloat16)
+        whole[f"__codes__.{name}.{p}"] = packed.reshape(-1).contiguous()
+        whole[f"__absmax__.{name}.{p}"] = state.absmax.contiguous()
+        whole[f"__read__.{name}.{p}"] = read.contiguous()
+        # 4: each expert alone, by bitsandbytes' own calls with its scales'
+        # own scales, reads back what the one call reads for it.
+        for e in range(t.shape[0]):
+            pe, se = fourbit.quantize(t[e].to(torch.bfloat16).contiguous())
+            if not torch.equal(dequantize_4bit(pe, se), read[e]):
+                said["exactReadBack"] = False
+        said["experts"] += int(t.shape[0])
+    model.requires_grad_(False)
+    for row in range(len(cs.TOKENS)):
+        whole[f"__logits__@{row}"] = cs.forward(model, row)
+    peft = cs.attach(model)
+    for row in range(len(cs.TOKENS)):
+        whole.update({f"{k}@{row}": v for k, v in cs.adapter_step(peft, row).items()})
+    return whole, said
+
+
+def compare_experts(whole: dict, spread_file: str, processes: int) -> dict:
+    """2: each process's experts against the reference's of the same numbers,
+    byte for byte."""
+    import torch
+    from safetensors.torch import load_file
+
+    differ, seen = [], 0
+    for rank in range(processes):
+        have = load_file(f"{spread_file}.{rank}")
+        names = sorted(k[len("__codes__."):] for k in whole if k.startswith("__codes__."))
+        for name in names:
+            if f"__codes__.{name}" not in have:
+                differ.append(f"rank {rank}: {name} not held at 4 bits")
+                continue
+            read = whole[f"__read__.{name}"]
+            experts = read.shape[0]
+            k = experts // processes
+            lo, hi = rank * k, (rank + 1) * k
+            per_bytes = whole[f"__codes__.{name}"].numel() // experts
+            per_scales = whole[f"__absmax__.{name}"].numel() // experts
+            same = (torch.equal(have[f"__codes__.{name}"], whole[f"__codes__.{name}"][lo * per_bytes:hi * per_bytes])
+                    and torch.equal(have[f"__absmax__.{name}"], whole[f"__absmax__.{name}"][lo * per_scales:hi * per_scales])
+                    and torch.equal(have[f"__read__.{name}"], read[lo:hi]))
+            seen += 1
+            if not same:
+                differ.append(f"rank {rank}: {name}, experts {lo} to {hi - 1}")
+    return {"expertsTensorsCompared": seen, "expertsDiffer": differ[:8], "expertsDifferCount": len(differ)}
+
+
+def check(kind: str, work: Path, runs: list[int]) -> dict:
+    folder = work / kind
+    folder.mkdir()
+    result: dict = {"model": kind, "made": make(kind, folder)}
+    whole, said = reference(folder)
+    result["reference"] = said
+    ok = said["exactReadBack"] and said["experts"] > 0
+    for processes in runs:
+        s = spread_load(folder, work, processes)
+        key = f"on{processes}"
+        if "file" not in s:
+            result[key] = s
+            ok = False
+            continue
+        ranks = s["ranks"]
+        r = {"ranks": [{k: v for k, v in x.items() if k in ("distributed", "expertsHeld", "expertsAt4Bits", "expertsAt4BitsAfter", "expertsDtensors",
+                                                         "otherDtensors", "otherPlain", "linear4bit", "localExperts", "ownPeakMb", "forwardError",
+                                                         "adapterError", "forwardTrace", "adapterTrace")} for x in ranks]}
+        r.update(compare_experts(whole, s["file"], processes))
+        # 3: answers, losses and gradients, kept whole on their GPUs: to
+        # bfloat16's rounding (tests/check_spread.py's measure).
+        r.update({k: v for k, v in cs.compare({k: v for k, v in whole.items() if k.startswith("__") and "@" in k}, s["file"], processes, exact=False).items()
+                  if k in ("sameAnswer", "sameStep", "adapterGradients", "answerWorstRelativeDiff", "gradientWorstRelativeDiff", "lossWorstRelativeDiff")})
+        held_ok = all(x.get("expertsHeld") and x.get("expertsAt4Bits") == x.get("expertsHeld") and x.get("expertsAt4BitsAfter") == x.get("expertsHeld")
+                      and x.get("expertsDtensors") == 0 and x.get("otherDtensors", 0) > 0 and x.get("linear4bit") == 0
+                      and (x.get("distributed") or {}).get("ep_size") == processes for x in ranks)
+        r["ok"] = bool(held_ok and r["expertsDifferCount"] == 0 and r["expertsTensorsCompared"] > 0 and r.get("sameAnswer") and r.get("sameStep"))
+        ok = ok and r["ok"]
+        result[key] = r
+    result["ok"] = ok
+    return result
+
+
+def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
+        worker(sys.argv[2], sys.argv[3])
+        return 0
+    import bitsandbytes
+    import torch
+    import transformers
+
+    import fourbit
+
+    fourbit.install(fourbit.UNIT_EXPERT)
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for kind, runs in (("glm5", [PROCESSES, 4]), ("qwen35-fused", [PROCESSES]), ("qwen35-one", [PROCESSES])):
+            r = check(kind, Path(tmp), runs)
+            print(json.dumps(r), flush=True)
+            results.append(r)
+    ok = all(r["ok"] for r in results)
+    print(json.dumps({"ok": ok, "torch": torch.__version__, "transformers": transformers.__version__, "bitsandbytes": bitsandbytes.__version__}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

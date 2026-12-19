@@ -86,6 +86,68 @@ def too_large(values: int) -> None:
         raise ValueError(f"an experts tensor of {values:,} values: bitsandbytes counts at most {MAX_VALUES:,} in one call")
 
 
+# The unit a layer's experts tensor is made 4 bits in. "layer": the whole
+# tensor in one call (train-v0.19.0; its scales' own scales are made over the
+# whole layer). "expert": each expert's slice of the tensor, `tensor[e]`, in
+# a call of its own, so an expert's bytes are the same whichever GPU holds it
+# and however many hold the layer, and no call counts more than one expert's
+# values. A model trained at 4 bits is served in the unit it trained in.
+UNIT_LAYER = "layer"
+UNIT_EXPERT = "expert"
+UNITS = (UNIT_LAYER, UNIT_EXPERT)
+
+
+def quantize_experts(tensor):
+    """The 4-bit bytes and quantization state of a layer's experts tensor
+    `[experts, ...]` (or one GPU's experts of it), made 4 bits one expert at
+    a time by the call `quantize` makes, each expert's scales' own scales
+    read back at once exactly as bitsandbytes reads them back (its
+    dequantize_4bit: those scales read back, the expert's offset added, in
+    32 bits): one state for the whole tensor, its scales in 32 bits, so one
+    dequantize_4bit call reads every expert back as its own call would. The
+    engine's loader makes the same call on the same tensor."""
+    import torch
+    from bitsandbytes.functional import QuantState, dequantize_blockwise
+
+    if tensor.dim() < 2 or tensor.shape[0] < 1:
+        raise ValueError("an experts tensor holds its experts along its first dimension")
+    per = tensor[0].numel()
+    # One call reads the whole tensor back: each expert must start a block of
+    # 64 values (and a byte), or a block would mix two experts' values.
+    if per % BLOCKSIZE:
+        raise ValueError(f"one expert's tensor holds {per:,} values, not a whole number of blocks of {BLOCKSIZE}: its experts are not made 4 bits one at a time")
+    too_large(per)
+    packed, scales, code = [], [], None
+    for e in range(tensor.shape[0]):
+        p, s = quantize(tensor[e])
+        a = dequantize_blockwise(s.absmax, s.state2)
+        a += s.offset
+        packed.append(p.reshape(-1))
+        scales.append(a if a.dtype == torch.float32 else a.float())
+        code = s.code if code is None else code
+    state = QuantState(absmax=torch.cat(scales), shape=tensor.shape, code=code, blocksize=BLOCKSIZE, quant_type=QUANT_TYPE, dtype=tensor.dtype)
+    return torch.cat(packed).reshape(-1, 1), state
+
+
+def quantize_as(tensor, unit: str):
+    """A layer's experts tensor made 4 bits in `unit` (UNITS)."""
+    if unit == UNIT_EXPERT:
+        return quantize_experts(tensor)
+    if unit == UNIT_LAYER:
+        return quantize(tensor)
+    raise ValueError(f"no unit {unit!r} to make experts 4 bits in: {', '.join(UNITS)}")
+
+
+def held_at_4_bits(packed, state, like=None):
+    """A parameter holding 4-bit bytes and their state, as Params4bit holds a
+    linear layer's weight once it is 4 bits (frozen)."""
+    import bitsandbytes as bnb
+    import torch
+
+    return bnb.nn.Params4bit(packed, requires_grad=False, quant_state=state, blocksize=BLOCKSIZE, compress_statistics=state.nested,
+                             quant_type=QUANT_TYPE, quant_storage=torch.uint8, bnb_quantized=True)
+
+
 def fused_experts(one_by_one: dict, experts: int) -> dict:
     """A layer's experts given one at a time, `{(projection, expert):
     tensor}` with transformers' per-expert names (gate_proj, up_proj,
@@ -150,14 +212,21 @@ def experts_forward(self, hidden_states, top_k_index, top_k_weights):
 
 
 _INSTALLED = False
+# The unit a layer's experts are made 4 bits in as they load (UNITS). Set by
+# install().
+_UNIT = UNIT_LAYER
 
 
-def install() -> None:
+def install(unit: str = UNIT_LAYER) -> None:
     """Teaches transformers' 4-bit loading to make a layer's experts 4 bits
-    as they load, and registers the experts implementation that reads them
-    back. Once per process, before the model loads; a model then loads with
-    `experts_implementation=EXPERTS` beside its BitsAndBytesConfig."""
-    global _INSTALLED
+    as they load, in `unit`, and registers the experts implementation that
+    reads them back. Once per process, before the model loads; a model then
+    loads with `experts_implementation=EXPERTS` beside its
+    BitsAndBytesConfig."""
+    global _INSTALLED, _UNIT
+    if unit not in UNITS:
+        raise ValueError(f"no unit {unit!r} to make experts 4 bits in: {', '.join(UNITS)}")
+    _UNIT = unit
     if _INSTALLED:
         return
     import bitsandbytes as bnb
@@ -188,12 +257,17 @@ def install() -> None:
             raise ValueError("a mixture's experts are read at 4 bits as NF4 with its scales quantized again, as the trainer's")
         for param_name, value in experts.items():
             value = value[0] if isinstance(value, list) else value
-            too_large(value.numel())
             module, _ = get_module_from_name(model, param_name)
-            # Params4bit makes it 4 bits as it moves to its device: the same
-            # call as `quantize` (blocks of 64, NF4, scales quantized again).
-            result[param_name] = bnb.nn.Params4bit(value.contiguous(), requires_grad=False, blocksize=BLOCKSIZE, compress_statistics=DOUBLE_QUANT,
-                                                   quant_type=QUANT_TYPE, quant_storage=torch.uint8).to(value.device)
+            if _UNIT == UNIT_EXPERT:
+                # One expert at a time, from its 16 bits (bf16) as the engine
+                # reads them.
+                result[param_name] = held_at_4_bits(*quantize_experts(value.to(torch.bfloat16).contiguous()))
+            else:
+                too_large(value.numel())
+                # Params4bit makes it 4 bits as it moves to its device: the same
+                # call as `quantize` (blocks of 64, NF4, scales quantized again).
+                result[param_name] = bnb.nn.Params4bit(value.contiguous(), requires_grad=False, blocksize=BLOCKSIZE, compress_statistics=DOUBLE_QUANT,
+                                                       quant_type=QUANT_TYPE, quant_storage=torch.uint8).to(value.device)
             module._is_hf_initialized = True
         return result
 

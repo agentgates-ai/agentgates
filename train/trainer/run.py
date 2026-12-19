@@ -748,18 +748,32 @@ def main(job_path: str) -> None:
         s["learning_rate"] = s["full_learning_rate"]
     start_from = job.get("from") or None
     # The base weights read at 4 bits (NF4 with its own scales, the compute in
-    # bf16), for an adapter on one GPU: set by the door's plan.
+    # bf16), for an adapter on one GPU, or a mixture's experts alone across
+    # GPUs: set by the door's plan.
     bits = int(job.get("bits") or 16)
     quantization = None
+    # "shard": the model spread across every GPU as it loads (FSDP2, each
+    # process reading only its own share of the model's files, spread.py).
+    shard = job.get("parallel") == "shard"
     if bits == 4:
         if method != "lora":
             raise SystemExit("at 4 bits an adapter trains: every weight trains at full width")
         if not cuda:
             raise SystemExit("weights read at 4 bits train on a GPU alone")
-        from transformers import BitsAndBytesConfig
+        if shard:
+            # Spread across GPUs at 4 bits: a mixture's experts alone, each
+            # GPU its own experts made 4 bits one expert at a time
+            # (spread.py), every other weight at 16 bits spread as without
+            # them (FSDP2 and bitsandbytes' 4-bit linear layers do not fit
+            # together: FSDP2 records each weight's 16-bit shape before it
+            # loads).
+            if job.get("experts_four") is not True:
+                raise SystemExit("at 4 bits a model is spread across GPUs only when it is a mixture whose experts are read at 4 bits")
+        else:
+            from transformers import BitsAndBytesConfig
 
-        quantization = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
-                                          bnb_4bit_compute_dtype=torch.bfloat16)
+            quantization = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                                              bnb_4bit_compute_dtype=torch.bfloat16)
     # A mixture of experts at 4 bits (fourbit.py): its experts made 4 bits as
     # they load, the way the engine makes them from the same files, where
     # transformers' 4 bits would keep them at 16. The door decides it, from
@@ -768,8 +782,15 @@ def main(job_path: str) -> None:
     # never read again here from the model's own config, which could part
     # from the plan and run a paid job out of memory.
     experts_four = False
+    experts_unit = None
     if bits == 4 and job.get("experts_four") is True:
-        fourbit.install()
+        # The unit its experts are made 4 bits in (fourbit.UNITS): across GPUs
+        # each GPU's own experts, one expert at a time; on one GPU the job's,
+        # the door's decision.
+        experts_unit = fourbit.UNIT_EXPERT if shard else (job.get("experts_unit") or fourbit.UNIT_LAYER)
+        if experts_unit not in fourbit.UNITS:
+            raise SystemExit(f"no unit {experts_unit!r} to make a mixture's experts 4 bits in")
+        fourbit.install(experts_unit)
         experts_four = True
         # Each layer's experts are read back to 16 bits as it computes:
         # its activations are worked out again on the way back, so no layer
@@ -778,20 +799,24 @@ def main(job_path: str) -> None:
         if cuda and s.get("gradient_checkpointing") is False:
             raise SystemExit("a mixture at 4 bits trains with its activations worked out again on the way back")
         s["gradient_checkpointing"] = True
-    # "shard": the model spread across every GPU as it loads (FSDP2, each
-    # process reading only its own share of the model's files, spread.py),
-    # its activations worked out again on the way back as on one GPU.
-    shard = job.get("parallel") == "shard"
+    # Spread, the activations are worked out again on the way back as on one
+    # GPU.
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
     spread_config = None
     if shard:
         read_from = start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"]
-        spread.install(read_from)
+        spread.install(read_from, experts_four=bits == 4 and experts_four)
         spread_config = spread.config(processes, read_from)
         if spread_config.get("ep_size"):
             experts = spread.experts_of(read_from)
             say(f"its {experts} experts a layer kept whole, {experts // processes} on each GPU, the tokens sent to them")
-    say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{', its weights read at 4 bits' if bits == 4 else ''}, "
+        elif bits == 4:
+            # Its experts cut by rows across the GPUs cannot be made 4 bits
+            # one at a time: the door plans no such job; stopped before the
+            # model loads.
+            raise SystemExit("at 4 bits across GPUs each GPU keeps whole experts, and this model's experts would be cut across them")
+    four_words = (", its experts read at 4 bits, every other weight at 16" if shard else ", its weights read at 4 bits") if bits == 4 else ""
+    say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{four_words}, "
         f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
 
@@ -1061,6 +1086,9 @@ def main(job_path: str) -> None:
             "goal": goal,
             "method": method,
             "bits": bits,
+            # The unit its experts were made 4 bits in (fourbit.UNITS): it is
+            # served in the same unit, so it meets the bytes it trained on.
+            **({"experts_unit": experts_unit} if experts_four else {}),
             "base": job["base"],
             "from": start_from["model"] if start_from else None,
             "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],

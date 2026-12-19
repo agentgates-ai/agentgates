@@ -17,7 +17,9 @@
 # process's way answers as trained, every row of every shape is read as the
 # served prompt by each family's chat template, and each family's calls, as
 # its template writes them, are read back by the serving process as the same
-# calls (tests/check_rows_served.py).
+# calls (tests/check_rows_served.py); and a mixture spread across processes
+# with its experts at 4 bits holds the bytes one process makes
+# (tests/check_fourbit_spread.py).
 # A GPU run is not part of the build.
 #
 # What the image installs on its base is train/requirements.lock: exact files
@@ -122,6 +124,26 @@ jobs:
       # the same, and the trainer's adapter trains beside them.
       - run: cd train && python3 tests/check_fourbit.py
 
+  fourbit-spread:
+    name: A mixture spread across processes, its experts at 4 bits, on CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # The trainer's PyTorch (its base image's) built for CPU, and its
+      # Hugging Face libraries and bitsandbytes at the versions
+      # requirements.lock holds.
+      - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
+      # Each process makes its own whole experts 4 bits one expert at a time
+      # as it loads: the same bytes as one process makes, on two processes
+      # and on four, the rest at 16 bits under FSDP2, and an adapter trains
+      # alike.
+      - run: cd train && python3 tests/check_fourbit_spread.py
+
   rows:
     name: Every row trained as it is served, on CPU
     runs-on: ubuntu-latest
@@ -176,7 +198,7 @@ jobs:
 
   image:
     name: Build, check, publish
-    needs: [door, seal, spread, rows, fourbit]
+    needs: [door, seal, spread, rows, fourbit, fourbit-spread]
     if: "!(github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine))"
     runs-on: ubuntu-latest
     timeout-minutes: 120

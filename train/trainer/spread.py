@@ -53,6 +53,12 @@ from pathlib import Path
 # bits in blocks; None otherwise. Set by install().
 _BLOCK: tuple[int, int] | None = None
 _INSTALLED = False
+# A mixture's routed experts at 4 bits while the model is spread (the door's
+# decision, the job's "experts_four"): each process makes its own experts 4
+# bits one expert at a time as they load (trainer/fourbit.py
+# quantize_experts), and FSDP2 leaves them alone; every other weight stays at
+# 16 bits, spread as without it. Set by install().
+_EXPERTS_FOUR = False
 # How a block's scale is stored, as the safetensors header names it.
 SCALE_DTYPES = ("F32", "BF16", "F16", "U8", "F8_E8M0")
 # A weight joined from pieces on disk is read whole on every GPU (its share
@@ -302,17 +308,62 @@ def _expand(scales, rows: int, cols: int):
     return (scales.view(kept) if one_byte else scales).contiguous()
 
 
-def install(model_path) -> None:
+def _fourbit():
+    """trainer/fourbit.py, imported as the process imported it: the trainer
+    from its own folder, the serving process as the trainer package."""
+    try:
+        import fourbit
+    except ImportError:
+        from trainer import fourbit
+    return fourbit
+
+
+def experts_to_four_bits(model, target_name: str) -> bool:
+    """After a weight is set as it loads spread: a mixture's experts tensor
+    (this process's own experts, kept whole on its GPU by expert
+    parallelism) made 4 bits one expert at a time, in place of the 16-bit
+    one. True when it was."""
+    import torch
+    from transformers.distributed.utils import is_dtensor
+
+    fourbit = _fourbit()
+    module_path, _, name = target_name.rpartition(".")
+    try:
+        module = model.get_submodule(module_path) if module_path else model
+    except AttributeError:
+        return False
+    if not fourbit.is_expert_param(module, name):
+        return False
+    p = module._parameters.get(name)
+    if p is None or fourbit.is_quantized(p):
+        return False
+    if not getattr(module, "_is_expert_parallel", False):
+        # Cut by rows across the GPUs, a tensor holds parts of every expert:
+        # its experts cannot be made 4 bits one at a time (the door plans
+        # 4 bits across GPUs only where each GPU keeps whole experts).
+        raise SystemExit(f"{target_name} is cut across the GPUs, not kept whole expert by expert: its experts are not read at 4 bits here")
+    local = p.to_local() if is_dtensor(p) else p
+    # 16 bits (bf16) as the engine reads them, whatever the files held.
+    packed, state = fourbit.quantize_experts(local.detach().to(torch.bfloat16).contiguous())
+    held = fourbit.held_at_4_bits(packed, state)
+    held._is_hf_initialized = True
+    module._parameters[name] = held
+    return True
+
+
+def install(model_path, experts_four: bool = False) -> None:
     """The two corrections, for loading the model at `model_path` spread
-    across GPUs (once a process; the block size is the model's own)."""
-    global _BLOCK, _INSTALLED
+    across GPUs (once a process; the block size is the model's own), and,
+    with `experts_four`, the mixture's experts at 4 bits."""
+    global _BLOCK, _INSTALLED, _EXPERTS_FOUR
     _BLOCK = block_of(model_path)
+    _EXPERTS_FOUR = bool(experts_four)
     if _INSTALLED:
         return
     import torch
     from torch.distributed.tensor.placement_types import Shard
     from transformers import core_model_loading as loading
-    from transformers.distributed import mixin, sharding_utils
+    from transformers.distributed import fsdp, mixin, sharding_utils
     from transformers.distributed.parallel_utils import _get_parameter_plan
     from transformers.distributed.utils import is_dtensor
     from transformers.integrations import finegrained_fp8
@@ -322,6 +373,7 @@ def install(model_path) -> None:
     plain_set = loading.set_param_for_module
     plain_open = finegrained_fp8.Fp8Dequantize._dequantize_one
     plain_plans = mixin.DistributedMixin._resolve_parallel_plans
+    plain_fsdp = mixin.apply_fully_sharded_data_parallelism
 
     def init(self, param):
         plain_init(self, param)
@@ -363,7 +415,38 @@ def install(model_path) -> None:
         if (ref is not None and is_dtensor(ref) and isinstance(param_value, torch.Tensor)
                 and tuple(param_value.shape) == tuple(ref.shape) and tuple(ref._local_tensor.shape) != tuple(ref.shape)):
             param_value = plain_shard(op_class(ref), param_value.detach())
-        return plain_set(model, target_name, param_value, loading_info, hf_quantizer)
+        result = plain_set(model, target_name, param_value, loading_info, hf_quantizer)
+        if _EXPERTS_FOUR:
+            experts_to_four_bits(model, target_name)
+        return result
+
+    def apply_fsdp(model, mesh_manager, fsdp_plan, ep_plan):
+        # With the experts at 4 bits, FSDP2 leaves them alone: their modules
+        # get no fully_shard of their own, and every fully_shard over a part
+        # that holds them is told to ignore their parameters (FSDP2 records a
+        # weight's 16-bit shape before it loads, and a GPU's experts, whole
+        # on it, are made 4 bits after). They do not train, so no gradient of
+        # theirs is reduced; everything else is spread as without them.
+        if not _EXPERTS_FOUR:
+            return plain_fsdp(model, mesh_manager, fsdp_plan, ep_plan)
+        experts = [m for name, m in model.named_modules() if ep_plan.get(name) == "ep_dispatch_experts"]
+        if not experts:
+            raise SystemExit("this model's experts are not kept whole on their GPUs, so they are not read at 4 bits across them")
+        held = {id(p): p for m in experts for p in m.parameters(recurse=False)}
+        real = fsdp.fully_shard
+
+        def fully_shard(module, *args, **kwargs):
+            parts = module if isinstance(module, (list, tuple)) else [module]
+            inside = {id(p): p for m in parts for p in m.parameters() if id(p) in held}
+            if inside:
+                kwargs["ignored_params"] = set(kwargs.get("ignored_params") or ()) | set(inside.values())
+            return real(module, *args, **kwargs)
+
+        fsdp.fully_shard = fully_shard
+        try:
+            return plain_fsdp(model, mesh_manager, fsdp_plan, {k: v for k, v in ep_plan.items() if v != "ep_dispatch_experts"})
+        finally:
+            fsdp.fully_shard = real
 
     def dequantize_one(self, quantized, scales, output_dtype=None):
         # A GPU whose share of a weight is no rows at all.
@@ -401,6 +484,7 @@ def install(model_path) -> None:
     loading.set_param_for_module = set_param_for_module
     finegrained_fp8.Fp8Dequantize._dequantize_one = dequantize_one
     mixin.DistributedMixin._resolve_parallel_plans = resolve_parallel_plans
+    mixin.apply_fully_sharded_data_parallelism = apply_fsdp
     _INSTALLED = True
 
 
