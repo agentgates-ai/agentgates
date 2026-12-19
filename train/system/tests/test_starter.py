@@ -213,7 +213,12 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(body["settings"]), self.DOC)
             self.assertEqual(client.call("GET", "/v1/info"), (200, {"gpu": {"ok": True}}))
             self.assertEqual(client.call("POST", "/v1/report", {"nonces": ["x"]})[0], 400)
-            self.assertEqual(client.call("POST", "/v1/other", {})[0], 404)
+            # (No body: the starter answers another path before it reads
+            # one and closes, and a body still being sent then broke on the
+            # closed socket, one run in about thirty: Train your AI session
+            # 29. The starter is on the machine's measured disk; its test is
+            # not.)
+            self.assertEqual(client.call("POST", "/v1/other")[0], 404)
             self.assertEqual(client.call("GET", "/v1/report")[0], 404)
         finally:
             server.shutdown()
