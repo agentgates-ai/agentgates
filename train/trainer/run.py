@@ -1027,9 +1027,17 @@ def main(job_path: str) -> None:
 
     if experts_four:
         held, at4 = fourbit.experts_held_at_4_bits(trainer.model)
-        if not held or at4 != held:
+        if not held:
+            # Its config names experts and it holds no experts layer: a
+            # dense model saved with its config class's defaults (Nemotron-H
+            # names 8); the door planned it with a mixture's room, so it fits,
+            # and it trains as the dense model it is (the second model's
+            # review of Train your AI session 29: the job stopped here).
+            say("its config names experts and it holds no experts layer: it trains as a dense model, its weights read at 4 bits")
+        elif at4 != held:
             raise SystemExit(f"{at4} of the model's {held} experts tensors were read at 4 bits")
-        say(f"its experts read at 4 bits as the engine reads them: {held} tensors")
+        else:
+            say(f"its experts read at 4 bits as the engine reads them: {held} tensors")
     routers = adapter.routers_trained(trainer.model)
     if routers:
         say(f"its router trained too, as the adapter it goes on from was ({', '.join(routers)})")

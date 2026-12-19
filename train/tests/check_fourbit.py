@@ -18,7 +18,9 @@ experts made 4 bits as they load. Checked:
 3. the layer computes as transformers computes it on those 16-bit experts,
    and close to the full-width model;
 4. the trainer's adapter leaves the experts alone and trains: a step moves
-   its weights, and the experts stay at 4 bits.
+   its weights, and the experts stay at 4 bits;
+5. a dense model loaded the same way, its experts implementation named (a
+   dense model whose saved config names experts), loads and holds none.
 
     python3 tests/check_fourbit.py
 """
@@ -115,10 +117,40 @@ def main() -> int:
         problems += adapter_trains(four, config, out)
     except Exception as err:  # noqa: BLE001 - said, with the parts before it
         problems.append(f"4, the adapter: {type(err).__name__}: {str(err)[:300]}")
+    try:
+        problems += dense_with_experts_named(out)
+    except Exception as err:  # noqa: BLE001 - said, with the parts before it
+        problems.append(f"5, a dense model: {type(err).__name__}: {str(err)[:300]}")
     out["ok"] = not problems
     out["problems"] = problems
     print(json.dumps(out))
     return 0 if not problems else 1
+
+
+def dense_with_experts_named(out: dict) -> list[str]:
+    """5: a dense model the door took for a mixture (its saved config names
+    experts its class has by default: a dense Nemotron-H) loads the
+    trainer's way, its experts implementation named, and holds no experts
+    tensors: the trainer and serve.py then train and serve it as the dense
+    model it is (the second model's review of Train your AI session 29)."""
+    import torch
+    from transformers import BitsAndBytesConfig, Qwen3Config, Qwen3ForCausalLM
+
+    folder = Path(tempfile.mkdtemp())
+    # Every linear layer's output a multiple of 32 (bitsandbytes' CPU path).
+    config = Qwen3Config(vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=2, head_dim=32, max_position_embeddings=512)
+    Qwen3ForCausalLM(config).to(torch.bfloat16).save_pretrained(folder)
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
+    model = Qwen3ForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, quantization_config=q, experts_implementation=fourbit.EXPERTS)
+    held, at4 = fourbit.experts_held_at_4_bits(model)
+    linear4 = sum(type(m).__name__ == "Linear4bit" for m in model.modules())
+    out["dense"] = {"expertsHeld": held, "linear4bit": linear4}
+    with torch.no_grad():
+        logits = model(input_ids=torch.tensor([[1, 2, 3]])).logits
+    if held or not linear4 or not torch.isfinite(logits).all():
+        return [f"5, a dense model: {held} experts tensors, {linear4} 4-bit linear layers, logits finite {bool(torch.isfinite(logits).all())}"]
+    return []
 
 
 def computes(four, full, config, out: dict) -> list[str]:

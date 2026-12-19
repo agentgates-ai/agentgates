@@ -164,9 +164,14 @@ class Served:
                                     use_kernels=False, **safe, **four)
         if experts_four:
             held, at4 = fourbit.experts_held_at_4_bits(model)
-            if not held or at4 != held:
+            if not held:
+                # (A dense model whose config names experts, as the trainer
+                # trains it: trainer/run.py.)
+                say("its config names experts and it holds no experts layer: it is served as a dense model, its weights read at 4 bits")
+            elif at4 != held:
                 raise RuntimeError(f"{at4} of the model's {held} experts tensors were read at 4 bits")
-            say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
+            else:
+                say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
         if self.method == "lora":
             from peft import PeftModel
 
