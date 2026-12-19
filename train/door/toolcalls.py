@@ -1084,6 +1084,9 @@ def _fn_whole(b: str) -> bool:
     if gt < 0 or end < gt or b[end + len(FUNCTION_CLOSE):].strip():
         return False
     values, pos = _Pairs(b, PARAMETER_OPEN, PARAMETER_CLOSE), gt + 1
+    lead = b.find("<", pos, end)
+    if lead > pos and b[pos:lead].strip() and "\n" in b[pos:lead]:
+        pos = lead  # (a line of words before the first argument, as the readers always read it)
     while True:
         while pos < end and b[pos].isspace():
             pos += 1
@@ -1097,7 +1100,11 @@ def _fn_whole(b: str) -> bool:
 
 
 def _tags_whole(body: str, pos: int, end: int, pairs, close_tag: str, inside=None) -> bool:
-    """body[pos:end] is nothing but tags of one kind, each closed by its own close, and space."""
+    """body[pos:end] is nothing but tags of one kind, each closed by its own close, and space (a line of words before
+    the first, as the readers always read it)."""
+    lead = body.find("<", pos, end)
+    if lead > pos and body[pos:lead].strip() and "\n" in body[pos:lead]:
+        pos = lead  # (a line of words before the first tag)
     while True:
         while pos < end and body[pos].isspace():
             pos += 1
@@ -1751,9 +1758,11 @@ def _gemma_items(s: str, i: int, whole: bool, held, left: list):
         items.reverse()
         if not whole:
             yield [v for _, v in items], i + 1
-        elif len({k for k, _ in items}) == len(items):
-            # (A key written twice is no reading: a text cut at a quote
-            # mark of a call it shows takes that call's keys for its own.)
+        elif _gemma_twice_plain(items):
+            # (A key written twice: the later one, as every image read it,
+            # where the earlier value holds none of Gemma 4's marks: a text
+            # cut at a quote mark of a call it shows takes that call's keys
+            # for its own, and holds a mark.)
             yield dict(items), i + 1
         return
     if not whole:
@@ -1771,6 +1780,18 @@ def _gemma_items(s: str, i: int, whole: bool, held, left: list):
         if k < n and s[k] == ":":
             for value, e in _gemma_values(s, k + 1, left):
                 yield from _gemma_next(s, e, whole, (held, key, value), left)
+
+
+def _gemma_twice_plain(items) -> bool:
+    """Each key written more than once is written first with a value that holds none of Gemma 4's marks."""
+    seen = {}
+    for k, v in items:
+        if k in seen:
+            earlier = seen[k] if isinstance(seen[k], str) else json.dumps(seen[k], ensure_ascii=False)
+            if GEMMA_QUOTE in earlier or GEMMA_CALL_OPEN in earlier or GEMMA_CALL_CLOSE in earlier:
+                return False
+        seen[k] = v
+    return True
 
 
 def _gemma_next(s: str, i: int, whole: bool, held, left: list):

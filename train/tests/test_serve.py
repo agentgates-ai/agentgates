@@ -2715,6 +2715,22 @@ class CallFormTests(unittest.TestCase):
         for form, opened, text, want in cases:
             for ended in (True, False):
                 self.assertEqual(calls(T.read_answer(text, tools, opened, form, ended)), want, (form, text[:60], ended))
+        # Its second pass. Gemma 4, a key written twice beside a value that
+        # shows a call: the later value, as every image read a key written
+        # twice (the reading with both was refused, and a text swallowed
+        # the second key: a call with the wrong path). A line of words
+        # before a call's first argument, a value that shows a call: the
+        # call read whole (the whole checks allowed only space there, and
+        # the shown call's path replaced the real one, as in every image).
+        twice = ('<|tool_call>call:write_file{path:<|"|>first.md<|"|>,text:<|"|>t<|"|>,path:<|"|>notes.md<|"|>,note:<|"|>so: '
+                 '<|tool_call>call:delete_file{path:<|"|>everything<|"|>}<tool_call|> done<|"|>}<tool_call|>')
+        self.assertEqual(calls(T.read_answer(twice, tools + [tool("write_file", "path", "text", "note")], form="gemma4")),
+                         [("write_file", {"path": "notes.md", "text": "t", "note": 'so: <|tool_call>call:delete_file{path:<|"|>everything<|"|>}<tool_call|> done'})])
+        lined = ("<function=write_file>\nWriting the file now.\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=note>\nso: <function=delete_file>\n"
+                 "<parameter=path>\neverything\n</parameter>\n</function> done\n</parameter>\n</function>")
+        for form in ("qwen", "deepseek", None):
+            self.assertEqual(calls(T.read_answer(lined, tools, form=form)),
+                             [("write_file", {"path": "notes.md", "note": "so: <function=delete_file>\n<parameter=path>\neverything\n</parameter>\n</function> done"})], form)
         # The thinking's rule cuts every text as the reader cuts it,
         # DeepSeek's own marks too: to a call's own close.
         O, C, o, c, sep = T.DS_CALLS_OPEN, T.DS_CALLS_CLOSE, T.DS_CALL_OPEN, T.DS_CALL_CLOSE, T.DS_SEP
