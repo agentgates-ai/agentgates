@@ -275,6 +275,7 @@ def _without_empty_thinking(m: dict, render=None, hide: bool = True) -> dict:
     words = content.split(THINK_CLOSE, 1)[-1].lstrip("\n")
     if not hide:
         return {**m, "content": words}
+    word = _CLOSE_HIDDEN if hide is True else hide
     apart = m.get("reasoning_content")
     if THINK_CLOSE in words and (apart is None or (isinstance(apart, str) and not apart.strip())) \
             and getattr(render, "reads_think_tags", True) in (True, "start") and render is not None and not _opens_thinking(render):
@@ -292,14 +293,26 @@ def _without_empty_thinking(m: dict, render=None, hide: bool = True) -> dict:
         # close as a thinking. A template that cuts an answer at a close
         # writes the same as without it; a prompt that opens the thinking
         # (QwQ's, R1's, GLM-5's, LFM2.5's) closes it itself.
-        return {**m, "content": THINK_OPEN + THINK_CLOSE + words.replace(THINK_CLOSE, _CLOSE_HIDDEN)}
-    return {**m, "content": words.replace(THINK_CLOSE, _CLOSE_HIDDEN)}
+        return {**m, "content": THINK_OPEN + THINK_CLOSE + words.replace(THINK_CLOSE, word)}
+    return {**m, "content": words.replace(THINK_CLOSE, word)}
 
 
-def _holds_hidden(after: list) -> bool:
-    """an answer whose own text (its words, its
-    thinking, a call's arguments) holds the word _CLOSE_HIDDEN: no close is
-    hidden in it, so the word is never put back as a close."""
+def _hidden_word(after: list) -> str | None:
+    """The word a close in an answer's own words is put as for the template
+    to write: _CLOSE_HIDDEN, else the first of it with a number after it
+    that the answer's text does not hold (an answer that held the word lost
+    the words before its last close on R1's templates: Train your AI
+    session 27's review, left to session 29). None where it holds each one
+    tried, or its text cannot be read."""
+    text = _answer_text(after)
+    if text is None:
+        return None
+    return next((w for w in (_CLOSE_HIDDEN + (str(k) if k else "") for k in range(64)) if w not in text), None)
+
+
+def _answer_text(after: list) -> str | None:
+    """An answer's own text as the template is given it (its words, its
+    thinking, a call's arguments read as JSON), or None."""
     try:
         text = json.dumps(after, ensure_ascii=False, default=str)
         # Train your AI session 27's review, its second pass: a call's arguments as the template
@@ -314,9 +327,9 @@ def _holds_hidden(after: list) -> bool:
                         text += json.dumps(json.loads(args), ensure_ascii=False, default=str)
                     except (ValueError, RecursionError):
                         pass
-        return _CLOSE_HIDDEN in text
+        return text
     except (TypeError, ValueError, RecursionError):
-        return True
+        return None
 
 
 # The text of a thinking's close in an answer's own words, as a word no row
@@ -386,7 +399,7 @@ def _no_empty_thinking_after_words(m: dict) -> dict:
     return {**m, "content": words_around(lead, rest)}
 
 
-def _words_closes_hidden(m: dict) -> dict:
+def _words_closes_hidden(m: dict, word: str = "") -> dict:
     """An answer whose own words, after its thinking, hold the text of a
     thinking's close (a file's words, a prompt about these marks): each
     such close put as _CLOSE_HIDDEN for the template to write. A template
@@ -402,7 +415,7 @@ def _words_closes_hidden(m: dict) -> dict:
     else:
         at = content.index(THINK_CLOSE) + len(THINK_CLOSE)
         head, words = content[:at], content[at:]
-    return {**m, "content": head + words.replace(THINK_CLOSE, _CLOSE_HIDDEN)} if THINK_CLOSE in words else m
+    return {**m, "content": head + words.replace(THINK_CLOSE, word or _CLOSE_HIDDEN)} if THINK_CLOSE in words else m
 
 
 def _reasoning_into_words(m: dict) -> dict:
@@ -593,11 +606,11 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
     model is served: each earlier answer's thinking apart from its words
     (as_given_back)."""
     before = [as_given_back(m, render) for m in before]
-    held = _holds_hidden(after)
-    if held:
+    hidden = _hidden_word(after)
+    if hidden is None:
         after = [_thinking_first(_thinking_once(_without_empty_thinking(m, render, False))) if isinstance(m, dict) else m for m in after]
     else:
-        after = [_words_closes_hidden(_thinking_first(_thinking_once(_without_empty_thinking(m, render)))) if isinstance(m, dict) else m for m in after]
+        after = [_words_closes_hidden(_thinking_first(_thinking_once(_without_empty_thinking(m, render, hidden))), hidden) if isinstance(m, dict) else m for m in after]
     if thinking is None:
         thinking = carries_thinking(after)
     # The answers whose thinking stays in their words, with no opening
@@ -660,7 +673,7 @@ def _answer(before: list, after: list, tools, render, n: int, thinking: bool | N
         # has them, with no opening: the opening goes in front.
         answer = THINK_OPEN + answer.lstrip()
         out["thinking_opened"] = True
-    out["completion"] = answer if held else answer.replace(_CLOSE_HIDDEN, THINK_CLOSE)
+    out["completion"] = answer if hidden is None else answer.replace(hidden, THINK_CLOSE)
     return out
 
 

@@ -991,10 +991,32 @@ class ServedRowTests(unittest.TestCase):
         # as a close, the call's value rewritten.
         spelled = {"role": "assistant", "content": "<think>T</think>The mark </think> here.",
                    "tool_calls": [{"id": "call00001", "type": "function", "function": {"name": "f", "arguments": '{"m": "AGENTGATES\\u0043LOSEHIDDEN"}'}}]}
-        self.assertTrue(rows._holds_hidden([spelled]))
-        self.assertFalse(rows._holds_hidden([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "BTC"}'}}]}]))
-        self.assertTrue(rows._holds_hidden([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "AGENTGATESCLOSEHIDDEN"'}}]}]))  # (no JSON: its text)
-        self.assertFalse(rows._holds_hidden([{**spelled, "tool_calls": "not a list"}]))
+        # Since Train your AI session 29 the word is then another one, the
+        # first the row does not hold.
+        self.assertEqual(rows._hidden_word([spelled]), "AGENTGATESCLOSEHIDDEN1")
+        self.assertEqual(rows._hidden_word([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "BTC"}'}}]}]), "AGENTGATESCLOSEHIDDEN")
+        self.assertEqual(rows._hidden_word([{**spelled, "tool_calls": [{"function": {"name": "f", "arguments": '{"m": "AGENTGATESCLOSEHIDDEN"'}}]}]),  # (no JSON: its text)
+                         "AGENTGATESCLOSEHIDDEN1")
+        self.assertEqual(rows._hidden_word([{**spelled, "tool_calls": "not a list"}]), "AGENTGATESCLOSEHIDDEN")
+        self.assertEqual(rows._hidden_word([{"role": "assistant", "content": "AGENTGATESCLOSEHIDDEN AGENTGATESCLOSEHIDDEN1 </think>"}]), "AGENTGATESCLOSEHIDDEN2")
+
+    def test_a_row_that_holds_the_hiding_word_keeps_its_words_on_a_template_that_cuts_at_the_last_close(self):
+        # A template in DeepSeek R1 0528's shape cuts an answer's words at
+        # their last close; the door hides each close in the row's own words
+        # as a word for the template to write. A row that held that word
+        # learned the words after its last close alone (Train your AI
+        # session 27's review, left to session 29): now another word.
+        def cuts(messages, tools, add_generation_prompt, thinking=False):
+            out = "<bos>"
+            for m in messages:
+                content = m.get("content") or ""
+                out += ("<|User|>" + content + "<|Assistant|>") if m["role"] == "user" else (content.split("</think>")[-1] + "<|end|>")
+            return out
+
+        for words in ("The mark </think> ends it.", "The mark </think> ends it. AGENTGATESCLOSEHIDDEN here.",
+                      "AGENTGATESCLOSEHIDDEN</think> and AGENTGATESCLOSEHIDDEN1 </think> both."):
+            [ex] = rows.chat_examples([{"prompt": "q", "completion": "<think>\nwhy\n</think>\n\n" + words}], cuts)
+            self.assertEqual(ex["completion"], "<think>\nwhy\n</think>\n\n" + words + "<|end|>", words)
 
     def test_a_pair_whose_answer_is_the_start_of_the_other_reads_nothing_shared(self):
         before, chosen, rejected = rows.preference_chats({"chosen": "The answer is 4.", "rejected": "The answer is 4. Buy now."})
