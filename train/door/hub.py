@@ -47,6 +47,16 @@ DROP_PARTS = ("original/", "gguf", "onnx/", "openvino/", "figures/", "assets/", 
 # (scripts/catalog.py, measured on one GPU in session 17).
 LORA_ROOM = 1.25
 FULL_ROOM = 8.0
+# Every weight trained takes all of FULL_ROOM (the weights, their gradients
+# and Adam's two means, each at 32 bits), so the rows of a step are counted
+# beside it (token_bytes): until Train your AI session 31 they were not, and
+# Qwen3 4B on an 80 GB card was planned with room for 7,135 tokens a step
+# where its default step reads 8,192. The preference goal also holds a second
+# copy of the model at 32 bits, the one its answers are compared with (TRL's
+# reference model, dpo_trainer.py): twice the 16-bit size more. A GPU holds
+# a row of at least FULL_MIN_TOKENS, or the model does not fit it.
+FULL_COPY = 2.0
+FULL_MIN_TOKENS = 1024
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2
@@ -546,7 +556,26 @@ def four_bit_bytes(entry: dict) -> int:
     return int(params * FOUR_BIT_BYTES)
 
 
-def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None) -> dict | None:
+def full_need(entry: dict, goal: str | None = None) -> float:
+    """The GPU memory every weight trained needs beside its rows."""
+    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if goal == "prefer" else 0.0))
+
+
+def full_plan(entry: dict, gpus_gb: list[float], goal: str | None = None) -> dict | None:
+    """Every weight trained, on one GPU or as a copy on each, or None when a
+    GPU does not hold it with a row of FULL_MIN_TOKENS. `tokens`: about how
+    many a step holds on each GPU, all its rows together."""
+    if not gpus_gb:
+        return None
+    need = full_need(entry, goal)
+    tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
+    if tokens < FULL_MIN_TOKENS:
+        return None
+    n = len(gpus_gb)
+    return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
+
+
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, goal: str | None = None) -> dict | None:
     """How a model trains on a machine with these GPUs (each one's memory in
     GB), or None when it does not fit:
 
@@ -564,34 +593,35 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int 
     each GPU's share of the weights with the same room, plus two layers in
     full); the first run of each size on its machine is what proves it.
     `bits` 16 never reads the weights at 4 bits, 4 always does, None does
-    when nothing at full width fits."""
+    when nothing at full width fits. `goal`: what the job trains with, where
+    it is known ("prefer" holds a second copy when every weight trains)."""
     if method == "full":
-        return _plan_full_width(entry, gpus_gb, method) if bits != 4 else None
+        return full_plan(entry, gpus_gb, goal) if bits != 4 else None
     if bits == 4:
         return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
-    plan = _plan_full_width(entry, gpus_gb, method)
+    plan = _plan_full_width(entry, gpus_gb)
     if plan is None and bits is None:
         return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
     return plan
 
 
-def _plan_full_width(entry: dict, gpus_gb: list[float], method: str) -> dict | None:
+def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
+    """An adapter on the weights at 16 bits."""
     if not gpus_gb:
         return None
     n = len(gpus_gb)
     each = min(gpus_gb) * 1e9
     w = train_bytes(entry)
-    room = FULL_ROOM if method == "full" else LORA_ROOM
-    if w * room <= each:
-        return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * room / 1e9, 1)}
+    if w * LORA_ROOM <= each:
+        return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * LORA_ROOM / 1e9, 1)}
     # Spread across GPUs: adapters alone (every weight spread was never run),
     # on an architecture whose layers are named for it.
-    if n < 2 or method == "full" or not entry_spreads(entry):
+    if n < 2 or not entry_spreads(entry):
         return None
     layers = entry.get("layers") or 0
     layer = w / layers if layers else w / 32
     held = LAYERS_HELD_GATHERED if entry.get("moe") and not experts_whole(entry, n) else LAYERS_HELD
-    per = w / n * room + held * layer
+    per = w / n * LORA_ROOM + held * layer
     if per <= each:
         return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1)}
     return None

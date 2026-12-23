@@ -23,6 +23,14 @@ machine's key, trained on from where it ended, and served from the
 machine's memory. A third machine of the same owner, given the second one's
 grant, opens nothing; a machine of another owner takes none of it.
 
+On top of a model trained in full, on each architecture: every weight
+trained, that model opened on a second machine with the owner's grant, an
+adapter trained on top of it there, sealed and opened again: it holds that
+model's weights, value for value as a machine reads them at 16 bits (and not
+the base's), is served on them with that model deleted, answers as that model
+with its adapter off and as no base model, is served to renters, and a job
+goes on from it on the same weights.
+
 A caller that leaves: the serving process's stop ends a real answer at the
 word it comes, and a chat whose caller ends its connection through the door
 while the model answers is stopped, and the model goes on serving.
@@ -37,6 +45,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -360,9 +369,11 @@ def wait_serving(client: Client, timeout: float = 900) -> dict:
     raise SystemExit(f"serving did not get ready in {timeout} s")
 
 
-def serve_and_ask(client: Client, what: str, base: str | None) -> tuple[bool, str]:
-    """Serves `what`, asks it a swarm's turn (and its base, for an adapter),
-    and stops it. (it held, the line said)."""
+def serve_and_ask(client: Client, what: str, base: str | None, job_base: str | None = None) -> tuple[bool, str]:
+    """Serves `what`, asks it a swarm's turn (and its base, for an adapter:
+    the model it answers as with its adapter off), and stops it. `job_base`:
+    the base model a job names, where that is another. (it held, the line
+    said)."""
     t = time.time()
     status, body = client.post("/serve", {"model": what})
     if status != 202:
@@ -381,7 +392,7 @@ def serve_and_ask(client: Client, what: str, base: str | None) -> tuple[bool, st
         status, b = client.post("/v1/chat/completions", {"model": base, "messages": CHAT, "tools": TOOLS, "max_tokens": 8, "temperature": 0})
         ok = ok and status == 200 and b["model"] == base
         words += f"; as its base {status}"
-    status, body = client.post("/jobs", {"goal": "imitate", "base": base or what, "data": ["imitate.jsonl"], "settings": SETTINGS})
+    status, body = client.post("/jobs", {"goal": "imitate", "base": job_base or base or what, "data": ["imitate.jsonl"], "settings": SETTINGS})
     ok = ok and status == 409 and body.get("code") == "serving"
     words += f"; a job waited its turn: {status}"
     status, body = client.call("DELETE", "/serve")
@@ -627,6 +638,145 @@ def sealed_weights(work: Path, catalog: Path, client: Client, models: list[str],
             failures.append(f"a machine of another owner took a sealed model: {status} {body}")
 
 
+def sealed_here(client: Client, spec: dict, owner_seal) -> tuple[dict, str | None]:
+    """A job run to its end with its model sealed to the owner: (the job, the
+    model's id or None)."""
+    status, body = client.post("/jobs", {**spec, "sealTo": owner_seal.public.text()})
+    if status != 201:
+        return {"state": f"refused {status} {body}", "id": None}, None
+    job = wait(client, body["job"]["id"])
+    sealed = job.get("sealed") or {}
+    return job, sealed.get("model") if job["state"] == "done" and sealed.get("state") == "sealed" else None
+
+
+def open_on(client: Client, source: Client, model: str, owner_seal) -> tuple[str, dict, dict]:
+    """A sealed model sent from one machine to another (or opened where it
+    is) and opened there with the owner's grant: (its state, its files as they
+    are sent, its manifest)."""
+    status, manifest = source.raw("GET", f"/sealed/{model}/sealed.json")
+    m = json.loads(manifest)
+    files = {"sealed.json": manifest, **{f["sealed"]: source.raw("GET", f"/sealed/{model}/{f['sealed']}")[1] for f in m["files"]}}
+    if client is not source:
+        for name, data in files.items():
+            client.call("PUT", f"/sealed/{model}/{name}?sha256={hashlib.sha256(data).hexdigest()}", data)
+    key = S.decode_public_key(client.call("GET", "/key")[1]["key"]["publicKey"])
+    status, out = client.post(f"/sealed/{model}/open", {"grant": S.make_grant(owner_seal, m, key), "key": key.key_id()})
+    end = time.time() + 300
+    state = (out.get("opened") or {}).get("state")
+    while state == "opening" and time.time() < end:
+        time.sleep(1)
+        state = client.call("GET", f"/opened/{model}")[1]["opened"]["state"]
+    return state or f"refused {status} {out}", files, m
+
+
+def first_other_weight(one: Path, other: Path) -> str | None:
+    """The first weight two folders' models do not hold alike when each is
+    read at 16 bits, as a machine reads them on its GPUs; None when every one
+    is the same, value for value and at the same width."""
+    import torch
+    import transformers
+    from transformers import AutoConfig
+
+    def held(folder: Path) -> dict:
+        cls = getattr(transformers, AutoConfig.from_pretrained(folder, trust_remote_code=False).architectures[0])
+        return cls.from_pretrained(folder, dtype=torch.bfloat16, trust_remote_code=False).state_dict()
+
+    a, b = held(one), held(other)
+    if sorted(a) != sorted(b):
+        return f"the names differ: {sorted(set(a) ^ set(b))[:3]}"
+    return next((k for k in sorted(a) if a[k].dtype != b[k].dtype or not torch.equal(a[k], b[k])), None)
+
+
+PLAIN = [{"role": "user", "content": "BTC moved 2% in the hour. What do you do?"}]
+
+
+def adapter_on(weights: Path, adapter: Path) -> str:
+    """What an adapter answers on the weights in this folder, loaded the way
+    an adapter on its base always was: the serving process's own reading,
+    told nothing of the model the adapter was trained on top of."""
+    import importlib.util
+
+    loader = importlib.util.spec_from_file_location("serve_worker_plain", "/opt/train/server/serve.py")
+    worker = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(worker)
+    one = worker.Served({"model": "it", "method": "lora", "path": str(adapter), "base": {"id": "under", "path": str(weights)}, "thinking": False, "gpus": 0})
+    return json.dumps(one.answer({"messages": PLAIN, "max_tokens": 24, "temperature": 0})["message"], sort_keys=True)
+
+
+def on_top_of_full(work: Path, catalog: Path, client: Client, models: list[str], results: list[str], failures: list[str]) -> None:
+    owner = agauth.evm_address_of(KEY).lower()
+    owner_seal = S.key_from_root(hashlib.sha256(b"smoke owner words").digest(), f"agentgates.ai/account-seal|{owner}")
+    second, two = start_door(work, "data-ontop", catalog)
+    _, rent = start_door(work, "data-ontop-rent", catalog, rent=True)
+    memory = Path("/dev/shm") / "smoke-data-ontop"
+    for data in data_for().items():
+        two.put(*data)
+        rent.put(*data)
+    for model in models:
+        t = time.time()
+        say = lambda words: failures.append(f"{model} on top of a model trained in full: {words}")  # noqa: B023,E731
+        spec = {"goal": "imitate", "base": model, "data": ["imitate.jsonl"]}
+        # A learning rate that moves the weights past what 16 bits round off.
+        job, full = sealed_here(client, {**spec, "settings": {**SETTINGS, "method": "full", "learning_rate": 0.01}, "name": "smoke every weight"}, owner_seal)
+        if full is None:
+            say(f"every weight: {job['state']} {job.get('error')} {job.get('sealed')}\n" + (client.call("GET", f"/jobs/{job['id']}/logs?from=-4000&max=4000")[1]["text"] if job.get("id") else ""))
+            continue
+        served, words = serve_and_ask(client, job["id"], None, model)
+        if not served:
+            say(f"the model trained in full was not served: {words}")
+        state, _, _ = open_on(two, client, full, owner_seal)
+        job, model_b = sealed_here(two, {**spec, "settings": SETTINGS, "from": full, "name": "smoke on top"}, owner_seal) if state == "opened" else ({"state": f"its model was not opened: {state}", "id": None}, None)
+        log = two.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"] if job.get("id") else ""
+        if model_b is None:
+            say(f"the adapter: {job['state']} {job.get('error')} {job.get('sealed')}\n{log}")
+            continue
+        kept = work / f"full-{model}"
+        shutil.copytree(memory / full, kept)
+        two.call("DELETE", f"/opened/{full}")
+        state, files, m = open_on(two, two, model_b, owner_seal)
+        folder = memory / model_b
+        record = json.loads((folder / "model.json").read_text()) if state == "opened" else {}
+        if (record.get("method"), record.get("base"), (record.get("root") or {}).get("id"), (record.get("on") or {}).get("model")) != ("lora", None, model, full):
+            say(f"opened {state}, its record {record}")
+            continue
+        other = first_other_weight(kept, folder / "weights")
+        if other:
+            say(f"it holds other weights than the model it was trained on: {other}")
+        if first_other_weight(second.models.dir_of(model), folder / "weights") is None:
+            say("the weights it holds are the base model's, so this check tells nothing")
+        # Served with the model it was trained on gone from the machine.
+        served, words = serve_and_ask(two, model_b, full, model)
+        if not served:
+            say(f"served: {words}")
+        two.post("/serve", {"model": model_b})
+        s = wait_serving(two)
+        status, body = two.post("/v1/chat/completions", {"model": model, "messages": CHAT, "max_tokens": 4})
+        if s.get("base") != full or status != 409 or body.get("code") != "not_served":
+            say(f"it answers as its base model, whose weights are not there: base {s.get('base')}, {status} {body}")
+        # What the machine answers is what the adapter answers on the weights
+        # it was trained on, and not what it answers on the base's.
+        status, body = two.post("/v1/chat/completions", {"messages": PLAIN, "max_tokens": 24, "temperature": 0})
+        two.call("DELETE", "/serve")
+        got = json.dumps(body["choices"][0]["message"], sort_keys=True) if status == 200 else f"{status} {body}"
+        right, wrong = adapter_on(folder / "weights", folder), adapter_on(second.models.dir_of(model), folder)
+        if right == wrong:
+            say(f"it answers alike on the weights it was trained on and on the base's, so its answers tell nothing: {right}")
+        if got != right:
+            say(f"the machine answers {got}; on the weights it was trained on it answers {right}, on the base's {wrong}")
+        to_renters, rent_words = rented(rent, files, model_b, m, owner_seal, model)
+        if not to_renters:
+            say(f"to renters: {rent_words}")
+        job, model_c = sealed_here(two, {**spec, "settings": SETTINGS, "from": model_b, "name": "smoke going on on top"}, owner_seal)
+        log = two.call("GET", f"/jobs/{job['id']}/logs?from=-6000&max=6000")[1]["text"] if job.get("id") else ""
+        out = work / "data-ontop" / "jobs" / str(job.get("id")) / "output"
+        same = model_c is not None and all((out / "weights" / p.name).read_bytes() == p.read_bytes() for p in (folder / "weights").glob("*.safetensors"))
+        if not same or f"weights of {full}" not in log:
+            say(f"a job that goes on from it: {job['state']} {job.get('error')}, on the same weights: {same}\n{log}")
+        results.append(f"{model:40} on top of every weight trained: {m['bytes'] / 1e6:.1f} MB with the weights it trained on, served with that model gone, to renters: {rent_words}, gone on from: {job['state']}  {time.time() - t:.0f} s")
+        two.call("DELETE", f"/opened/{model_b}")
+        shutil.rmtree(kept, ignore_errors=True)
+
+
 def main() -> None:
     work = Path(tempfile.mkdtemp(prefix="smoke-"))
     catalog = tiny_catalog(work)
@@ -758,6 +908,7 @@ def main() -> None:
         failures.append(f"{models[0]} served alone: {words}")
     stops_when_its_caller_leaves(door, client, models[0], results, failures)
     sealed_weights(work, catalog, client, models, results, failures)
+    on_top_of_full(work, catalog, client, models, results, failures)
     failures.extend(listed_models_load(work))
     print("\n".join(results))
     if failures:

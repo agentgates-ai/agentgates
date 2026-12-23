@@ -1,0 +1,496 @@
+"""An adapter trained on top of a model trained in full: the weights it trains
+on, the record of it, and what it is served on (door/jobs.py, door/sealed.py,
+door/serving.py, trainer/weights16.py, trainer/run.py's own two rules).
+Python's standard library alone, stand-ins for the trainer and the model.
+
+    python3 -I tests/test_on_top.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+from door import sealed as sealed_module  # noqa: E402
+from test_serve import ROWS, WAIT, ServeCase  # noqa: E402
+
+TRAIN = HERE.parent
+os.environ["TRAIN_DIR"] = str(TRAIN)
+
+
+def module(name: str):
+    spec = importlib.util.spec_from_file_location(f"on_top_{name}", TRAIN / "trainer" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+weights16 = module("weights16")
+
+
+def bf16(value: float) -> int:
+    """bf16 of a 32-bit number, to the nearest, ties to the even one."""
+    u = struct.unpack("<I", struct.pack("<f", value))[0]
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def plain_sixteen(data: bytes, dtype: str) -> bytes:
+    size, code = {"F64": (8, "d"), "F32": (4, "f"), "F16": (2, "e")}[dtype]
+    values = struct.unpack(f"<{len(data) // size}{code}", data)
+    return b"".join(struct.pack("<H", bf16(v)) for v in values)
+
+
+def tensors_file(path: Path, tensors: dict, meta: dict | None = None) -> None:
+    """A safetensors file: {name: (dtype, shape, bytes)}."""
+    head, at, body = ({"__metadata__": meta} if meta else {}), 0, b""
+    for name, (dtype, shape, data) in tensors.items():
+        head[name] = {"dtype": dtype, "shape": shape, "data_offsets": [at, at + len(data)]}
+        at += len(data)
+        body += data
+    text = json.dumps(head).encode()
+    path.write_bytes(len(text).to_bytes(8, "little") + text + body)
+
+
+def read_tensors(path: Path) -> dict:
+    raw = path.read_bytes()
+    n = int.from_bytes(raw[:8], "little")
+    head = json.loads(raw[8:8 + n])
+    body = raw[8 + n:]
+    return {k: (v["dtype"], v["shape"], body[v["data_offsets"][0]:v["data_offsets"][1]]) for k, v in head.items() if k != "__metadata__"}
+
+
+VALUES = [1.0, 1.00390625, 1.001953125, 1.005859375, -0.02, 0.1, 3e-5, 65504.0, 1.0000001, 0.0]
+F32 = struct.pack(f"<{len(VALUES)}f", *VALUES)
+
+# The step that keeps the weights, its rounding in plain Python and nothing
+# asked of transformers.
+KEEPER = r'''
+import importlib.util, os, sys
+sys.path.insert(0, os.path.join(os.environ["TRAIN_DIR"], "tests"))
+import test_on_top as t
+from pathlib import Path
+if os.environ.get("KEEPER_FAILS"):
+    print("[trainer] a stand-in failure", flush=True)
+    sys.exit(4)
+made = t.weights16.write(Path(sys.argv[1]), Path(sys.argv[2]), [], t.plain_sixteen)
+print("kept", made["files"], "files", flush=True)
+'''
+
+# The trainer's stand-in: run.py's own two rules, for the folder it loads its
+# model from and the record it writes, and what PEFT writes of that folder.
+TRAINER = r'''
+import hashlib, json, os, sys, time
+sys.path.insert(0, os.path.join(os.environ["TRAIN_DIR"], "tests"))
+import test_on_top as t
+run = t.module("run")
+job = json.load(open(sys.argv[1]))
+where = run.weights_of(job)
+print("loaded from " + where, flush=True)
+if job["settings"].get("max_steps") == 9:
+    time.sleep(60)
+out = job["output"]
+os.makedirs(out, exist_ok=True)
+full = job["settings"].get("method") == "full"
+if full:
+    open(os.path.join(out, "config.json"), "w").write("{}")
+    t.tensors_file(t.Path(out, "model.safetensors"), {"a.weight": ("F32", [len(t.VALUES)], t.F32)})
+else:
+    open(os.path.join(out, "adapter_model.safetensors"), "wb").write(b"adapter")
+    json.dump({"r": 16, "base_model_name_or_path": where}, open(os.path.join(out, "adapter_config.json"), "w"))
+open(os.path.join(out, "tokenizer.json"), "w").write("{}")
+record = {"goal": job["goal"], "method": "full" if full else "lora", "bits": job["bits"], **run.base_record(job), "from": (job.get("from") or {}).get("model"),
+          "loaded": hashlib.sha256(open(os.path.join(where, "model.safetensors"), "rb").read()).hexdigest()}
+json.dump(record, open(os.path.join(out, "model.json"), "w"))
+'''
+
+A, B, C = "m_" + "a" * 20, "m_" + "b" * 20, "m_" + "c" * 20
+
+
+class Case(ServeCase):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("KEEPER_FAILS", None)
+        for name, text in (("keeper.py", KEEPER), ("trainer.py", TRAINER)):
+            (self.root / name).write_text(text)
+        self.door.jobs.keeper = [sys.executable, str(self.root / "keeper.py")]
+        self.door.jobs.trainer = [sys.executable, str(self.root / "trainer.py")]
+        self.call("PUT", f"/files/train.jsonl?sha256={hashlib.sha256(ROWS).hexdigest()}", ROWS)
+
+    def opened(self, model: str, files: dict | None = None, copy: Path | None = None) -> Path:
+        """A model opened on this machine, as its grant would open it."""
+        folder = self.door.sealed.opened_dir(model)
+        shutil.rmtree(folder, ignore_errors=True)
+        if copy is not None:
+            shutil.copytree(copy, folder)
+        else:
+            folder.mkdir(parents=True)
+        for name, data in (files or {}).items():
+            (folder / name).write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        self.door.sealed.state_path(model).write_text(json.dumps({"model": model, "state": "opened"}))
+        return folder
+
+    def trained_in_full(self, model: str = A, values: bytes = F32) -> Path:
+        folder = self.opened(model, {"config.json": {"model_type": "toy"}, "tokenizer.json": {}, "training_args.bin": b"\x80pickle",
+                                     "model.json": {"method": "full", "base": {"id": "toy-1b"}, "goal": "imitate", "bits": 16}})
+        tensors_file(folder / "model.safetensors", {"a.weight": ("F32", [len(VALUES)], values)}, {"format": "pt"})
+        return folder
+
+    def job(self, start: str | None, settings: dict | None = None, wait: bool = True, **more) -> dict:
+        status, body = self.post("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], **({"from": start} if start else {}), "settings": settings or {}, **more})
+        self.assertEqual(status, 201, body)
+        job_id = body["job"]["id"]
+        end = time.time() + 60
+        while wait and time.time() < end:
+            job = self.call("GET", f"/jobs/{job_id}")[1]["job"]
+            if job["state"] in ("done", "failed", "stopped"):
+                return job
+            time.sleep(0.05)
+        return body["job"]
+
+    def output(self, job: dict) -> Path:
+        return self.root / "data" / "jobs" / job["id"] / "output"
+
+    def serve(self, model: str) -> tuple[dict, dict]:
+        status, body = self.post("/serve", {"model": model})
+        self.assertEqual(status, 202, body)
+        s = self.wait_serving()
+        self.assertEqual(s["state"], "ready", s)
+        spec = json.loads(self.door.serving.spec_path.read_text())
+        return s, spec
+
+
+class Weights16Tests(unittest.TestCase):
+    def test_a_models_files_are_written_again_at_16_bits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+            src.mkdir()
+            tensors_file(src / "model-00001-of-00002.safetensors", {"a.weight": ("F32", [2, 5], F32), "b.odd": ("F32", [3], F32[:12]), "mlp.gate.weight": ("F32", [10], F32)}, {"format": "pt"})
+            tensors_file(src / "model-00002-of-00002.safetensors", {"n": ("I64", [1], struct.pack("<q", 7)), "b": ("BF16", [2], b"\x01\x02\x03\x04"), "h": ("F16", [1], struct.pack("<e", 0.5))})
+            for name, text in {"config.json": "{}", "tokenizer.json": "{}", "chat_template.jinja": "x", "model.json": "{}",
+                               "model.safetensors.index.json": json.dumps({"metadata": {"total_size": 80}, "weight_map": {"a.weight": "model-00001-of-00002.safetensors"}})}.items():
+                (src / name).write_text(text)
+            (src / "training_args.bin").write_bytes(b"\x80")
+            with mock.patch.object(weights16, "VALUES", 3):  # pieces that do not line up with a tensor's end
+                made = weights16.write(src, dst, ["gate.weight"], plain_sixteen)
+            first = read_tensors(dst / "model-00001-of-00002.safetensors")
+            self.assertEqual(first["a.weight"], ("BF16", [2, 5], b"".join(struct.pack("<H", bf16(v)) for v in VALUES)))
+            # A part the model's own code keeps at 32 bits stays as it is.
+            self.assertEqual(first["mlp.gate.weight"], ("F32", [10], F32))
+            self.assertEqual(first["b.odd"][:2], ("BF16", [3]))
+            # Each value starts where its kind can be read from.
+            raw = (dst / "model-00001-of-00002.safetensors").read_bytes()
+            head = json.loads(raw[8:8 + int.from_bytes(raw[:8], "little")])
+            self.assertEqual((8 + int.from_bytes(raw[:8], "little")) % 8, 0)
+            self.assertEqual([t["data_offsets"][0] % (4 if t["dtype"] == "F32" else 2) for k, t in head.items() if k != "__metadata__"], [0, 0, 0])
+            ends = sorted(t["data_offsets"] for k, t in head.items() if k != "__metadata__")
+            self.assertEqual([a for a, _ in ends] + [len(raw) - 8 - int.from_bytes(raw[:8], "little")], [0] + [b for _, b in ends])
+            self.assertEqual(head["__metadata__"], {"format": "pt"})
+            second = read_tensors(dst / "model-00002-of-00002.safetensors")
+            self.assertEqual(second, {"n": ("I64", [1], struct.pack("<q", 7)), "b": ("BF16", [2], b"\x01\x02\x03\x04"), "h": ("BF16", [1], b"\x00\x3f")})
+            self.assertEqual(sorted(p.name for p in dst.iterdir()), ["chat_template.jinja", "config.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+                                                                    "model.json", "model.safetensors.index.json", "tokenizer.json"])
+            self.assertEqual(json.loads((dst / "model.safetensors.index.json").read_text())["metadata"]["total_size"], made["bytes"])
+            self.assertEqual(made["bytes"], 20 + 6 + 40 + 8 + 4 + 2)
+            # Written again from its own output, nothing changes.
+            weights16.write(dst, Path(tmp) / "again", ["gate.weight"], plain_sixteen)
+            for p in dst.iterdir():
+                self.assertEqual(p.read_bytes(), (Path(tmp) / "again" / p.name).read_bytes(), p.name)
+
+    def test_rounding_goes_to_the_nearest_and_ties_to_the_even_one(self):
+        # 1.00390625 lies halfway between two bf16 numbers, 1 and 1.0078125.
+        self.assertEqual([bf16(v) for v in (1.0, 1.00390625, 1.004, 1.01171875)], [0x3F80, 0x3F80, 0x3F81, 0x3F82])
+
+
+class OnTopTests(Case):
+    def test_an_adapter_on_top_of_a_model_trained_in_full_keeps_and_is_served_on_that_models_weights(self):
+        full = self.trained_in_full()
+        job = self.job(A)
+        self.assertEqual(job["state"], "done", (job, self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]))
+        self.assertEqual(job["from"]["on"], {"model": A, "path": str(full)})
+        out = self.output(job)
+        # Trained on the weights the trained model holds, at 16 bits: that
+        # model's, never the base's.
+        kept = out / "weights" / "model.safetensors"
+        record = json.loads((out / "model.json").read_text())
+        self.assertEqual(record["loaded"], hashlib.sha256(kept.read_bytes()).hexdigest())
+        self.assertEqual(read_tensors(kept)["a.weight"][0], "BF16")
+        self.assertEqual((record["method"], record["base"], record["root"]["id"], record["on"], record["from"]), ("lora", None, "toy-1b", {"model": A, "folder": "weights"}, A))
+        self.assertFalse((out / "weights" / "training_args.bin").exists())
+        self.assertFalse((out.parent / "weights").exists())
+        log = self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]
+        self.assertIn(f"an adapter on top of {A}: that model's weights stay as they are, kept at 16 bits with the adapter, and the trained model is served on them (\"method\": \"full\" goes on with every weight)", log)
+        # It outlives the model it was trained on top of, which may go.
+        self.assertEqual(self.call("DELETE", f"/opened/{A}")[0], 200)
+        s, spec = self.serve(job["id"])
+        self.assertEqual((s["method"], s["base"], s["root"]), ("lora", A, "toy-1b"))
+        self.assertEqual((spec["weights"], spec["on"], spec["base"]["id"]), (str(out / "weights"), A, "toy-1b"))
+        # With its adapter off it answers as the model under it; it does not
+        # answer as the base model, whose weights are not there.
+        ask = lambda model: self.chat({"model": model, "messages": [{"role": "user", "content": "BTC?"}], "tools": [WAIT]})  # noqa: E731
+        said = lambda a: json.loads(a[1]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])["reason"]  # noqa: E731
+        self.assertEqual((said(ask(job["id"])), said(ask(A)), ask(A)[1]["model"]), ("adapter True", "adapter False", A))
+        status, body = ask("toy-1b")
+        self.assertEqual((status, body["code"]), (409, "not_served"))
+        self.assertIn(A, body["error"])
+        self.call("DELETE", "/serve")
+        # Other weights under it, another fingerprint.
+        first = s["identity"]
+        kept.write_bytes(kept.read_bytes()[:-1] + b"\x01")
+        self.assertNotEqual(self.serve(job["id"])[0]["identity"], first)
+
+    def test_a_job_goes_on_from_such_a_model_on_its_own_weights(self):
+        self.trained_in_full()
+        first = self.job(A)
+        folder = self.opened(B, copy=self.output(first))
+        self.assertEqual(self.call("DELETE", f"/opened/{A}")[0], 200)
+        job = self.job(B)
+        self.assertEqual(job["state"], "done", job)
+        self.assertEqual((job["from"]["method"], job["from"]["on"]), ("lora", {"model": A, "path": str(folder / "weights")}))
+        record = json.loads((self.output(job) / "model.json").read_text())
+        self.assertEqual((record["on"]["model"], record["from"], record["root"]["id"]), (A, B, "toy-1b"))
+        self.assertEqual(record["loaded"], json.loads((folder / "model.json").read_text())["loaded"])
+        self.assertEqual((self.output(job) / "weights" / "model.safetensors").read_bytes(), (folder / "weights" / "model.safetensors").read_bytes())
+        # Its folder without its weights is refused, never put on the base's.
+        shutil.rmtree(folder / "weights")
+        status, body = self.post("/serve", {"model": B})
+        self.assertEqual((status, body["code"]), (409, "no_weights"))
+        status, body = self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "from": B})
+        self.assertEqual((status, body["code"]), (409, "no_weights"))
+        # Nor with a record of it that names no model.
+        (folder / "model.json").write_text(json.dumps({"method": "lora", "root": {"id": "toy-1b"}, "on": {}}))
+        self.assertEqual(self.post("/serve", {"model": B})[1]["code"], "no_weights")
+
+    def test_one_an_older_image_trained_is_known_by_the_folder_peft_wrote_and_served_on_that_model_or_refused(self):
+        self.opened(B, {"adapter_config.json": {"r": 16, "base_model_name_or_path": f"/dev/shm/agentgates-opened/{A}"}, "adapter_model.safetensors": b"adapter",
+                        "model.json": {"method": "lora", "base": {"id": "toy-1b"}, "from": A, "goal": "imitate", "bits": 16}})
+        for status, body in (self.post("/serve", {"model": B}), self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "from": B})):
+            self.assertEqual((status, body["code"]), (409, "weights_not_here"), body)
+            self.assertIn(f"agentgates train load {A}", body["error"])
+        # Its owner's own code reads its folder as it likes.
+        self.assertEqual(self.post("/jobs/check", {"goal": "code", "base": "toy-1b", "from": B, "code": {"run": "true"}})[0], 200)
+        full = self.trained_in_full()
+        s, spec = self.serve(B)
+        self.assertEqual((s["base"], s["root"], spec["weights"]), (A, "toy-1b", str(full)))
+        # The model under it is not taken away while it is served.
+        for method, path in (("DELETE", f"/opened/{A}"), ("POST", f"/sealed/{A}/open")):
+            status, body = self.call(method, path, b"{}" if method == "POST" else None)
+            self.assertEqual((status, body["code"]), (409, "serving"), path)
+        self.call("DELETE", "/serve")
+        # Its fingerprint holds that model's files too.
+        self.trained_in_full(values=F32[:-4] + struct.pack("<f", 2.0))
+        self.assertNotEqual(self.serve(B)[0]["identity"], s["identity"])
+        self.call("DELETE", "/serve")
+        # A job that goes on from it makes one that holds its weights.
+        job = self.job(B)
+        self.assertEqual(job["state"], "done", job)
+        self.assertTrue((self.output(job) / "weights" / "model.safetensors").is_file())
+        # An adapter on its base is known as one, whatever it goes on from.
+        self.opened(C, {"adapter_config.json": {"base_model_name_or_path": "/data/models/toy-1b"}, "adapter_model.safetensors": b"adapter",
+                        "model.json": {"method": "lora", "base": {"id": "toy-1b"}, "from": B, "goal": "imitate", "bits": 16}})
+        s, spec = self.serve(C)
+        self.assertEqual((s["base"], s.get("root"), spec.get("weights")), ("toy-1b", None, None))
+
+    def test_every_weight_goes_on_as_before_and_is_a_model_of_its_own(self):
+        full = self.trained_in_full()
+        job = self.job(A, {"method": "full"})
+        self.assertEqual(job["state"], "done", job)
+        self.assertIsNone(job["from"]["on"])
+        log = self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]
+        self.assertIn(f"loaded from {full}\n", log)
+        record = json.loads((self.output(job) / "model.json").read_text())
+        self.assertEqual((record["base"]["id"], record.get("on"), record["from"]), ("toy-1b", None, A))
+        self.assertFalse((self.output(job) / "weights").exists())
+        # And with no model to go on from, nothing changes.
+        job = self.job(None)
+        record = json.loads((self.output(job) / "model.json").read_text())
+        self.assertEqual((record["base"]["id"], "root" in record, "on" in record), ("toy-1b", False, False))
+        self.assertIn("loaded from " + str(self.door.models.dir_of("toy-1b")), self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"])
+
+    def test_an_adapter_asked_to_go_on_in_full_is_told_so_before_it_is_told_to_buy_a_larger_machine(self):
+        self.opened(B, {"adapter_config.json": {"base_model_name_or_path": "/data/models/toy-1b"}, "adapter_model.safetensors": b"a",
+                        "model.json": {"method": "lora", "base": {"id": "toy-1b"}}})
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0].update(params=20_000_000_000, full_fits=[])
+        self.door.models.catalog = catalog
+        status, body = self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "from": B, "settings": {"method": "full"}})
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+        self.assertIn("is an adapter: it goes on as an adapter", body["error"])
+
+    def test_a_disk_that_cannot_hold_what_training_writes_is_said_before_it_starts(self):
+        self.trained_in_full()
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0].update(params=4_000_000_000)
+        self.door.models.catalog = catalog
+        self.door.models.fetch("toy-1b")
+        self.wait_until(lambda: self.door.models.ready("toy-1b"), what="the base model")
+        free = lambda gb: mock.patch("door.jobs.shutil.disk_usage", return_value=mock.Mock(free=int(gb * 1e9)))  # noqa: E731
+        ask = lambda **more: self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], **more})  # noqa: E731
+        with free(17):  # the weights at 16 bits (8 GB), twice, and the adapter
+            status, body = ask(**{"from": A})
+        self.assertEqual((status, body["code"]), (409, "disk_full"), body)
+        self.assertIn(f"writes about 18 GB (the weights of {A} it trains on", body["error"])
+        self.assertIn("agentgates train forget", body["error"])
+        with free(19):
+            self.assertEqual(ask(**{"from": A})[0], 200)
+        with free(60):  # every weight at 32 bits (16 GB), and encrypted: 32 GB
+            self.assertEqual(ask(settings={"method": "full"})[0], 200)
+        with free(30):
+            status, body = ask(settings={"method": "full"})
+        self.assertEqual((status, body["code"]), (409, "disk_full"), body)
+        self.assertIn("writes about 32 GB (the model at 32 bits", body["error"])
+        with free(3):
+            self.assertEqual(ask()[0], 200)
+
+    def test_a_job_that_makes_no_model_leaves_no_weights_and_one_that_cannot_keep_them_never_trains(self):
+        self.trained_in_full()
+        os.environ["KEEPER_FAILS"] = "1"
+        job = self.job(A)
+        self.assertEqual((job["state"], job["started"]), ("failed", None), job)
+        self.assertIn(f"the weights of {A} could not be kept beside the job", job["error"])
+        self.assertNotIn("training starts", self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"])
+        os.environ.pop("KEEPER_FAILS")
+        job = self.job(A, {"max_steps": 9}, wait=False)
+        folder = self.root / "data" / "jobs" / job["id"]
+        self.wait_until(lambda: self.call("GET", f"/jobs/{job['id']}")[1]["job"]["state"] == "training", 30, "training")
+        self.assertTrue((folder / "weights" / "model.safetensors").is_file())
+        # The model it goes on from is not taken away while it runs.
+        status, body = self.call("DELETE", f"/opened/{A}")
+        self.assertEqual((status, body["code"]), (409, "busy"), body)
+        self.call("POST", f"/jobs/{job['id']}/stop", b"")
+        self.wait_until(lambda: self.call("GET", f"/jobs/{job['id']}")[1]["job"]["state"] == "stopped", 40, "its stop")
+        self.assertFalse((folder / "weights").exists())
+        self.assertEqual(self.call("DELETE", f"/opened/{A}")[0], 200)
+
+    def test_its_owners_own_code_is_told_where_the_weights_under_it_are(self):
+        self.trained_in_full()
+        folder = self.opened(B, copy=self.output(self.job(A)))
+        job = self.job(B, goal="code", data=[], code={"run": "echo weights $FROM_WEIGHTS_DIR; echo from $FROM_MODEL_DIR"})
+        log = self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]
+        self.assertIn(f"weights {folder / 'weights'}\n", log)
+        self.assertIn(f"from {folder}\n", log)
+
+
+class OpenTests(Case):
+    """Opening, with the encryption's own calls stood in for (it needs a
+    package this test does without)."""
+
+    def grant(self, model: str, size: int, files_hash: str = "h") -> dict:
+        from door import seal
+
+        def write(folder, dest, key, progress=None):
+            if shutil.disk_usage(dest.parent).free < size + (1 << 30):
+                raise seal.SealError(f"the machine's disk has no room to open {size / 1e9:.1f} GB", "disk_full", 507)
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "config.json").write_text("{}")
+            (dest / "model.json").write_text(json.dumps({"method": "full", "base": {"id": "toy-1b"}}))
+
+        (self.door.sealed.sealed_root / model).mkdir(parents=True, exist_ok=True)
+        key = mock.Mock()
+        key.public.key_id.return_value = "k"
+        self.door.sealed._key = key
+        manifest = {"model": model, "owner": self.door.owner, "files": [], "bytes": size, "filesHash": files_hash}
+        with mock.patch.object(seal, "read_manifest", return_value=manifest), mock.patch.object(seal, "content_key_with", return_value=b"0" * 32), mock.patch.object(seal, "open_sealed", write):
+            status, body = self.post(f"/sealed/{model}/open", {"grant": "v2.x"})
+            self.assertEqual(status, 202, body)
+            self.wait_until(lambda: self.door.sealed.opened(model)["state"] != "opening", what="its opening")
+        return self.door.sealed.opened(model)
+
+    def test_a_model_opened_here_is_not_opened_again_and_one_nobody_uses_makes_room(self):
+        # What is free, by what is opened: memory for two such models.
+        total = 34_000_000_000
+        size = 15_000_000_000
+        held = lambda: sum(1 for m in (A, B, C) if self.door.sealed.opened_dir(m).is_dir())  # noqa: E731
+        with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size)):
+            self.assertEqual(self.grant(A, size)["state"], "opened")
+            at = self.door.sealed.opened(A)["openedAt"]
+            self.assertEqual(self.grant(B, size)["state"], "opened")
+            # Asked again with no room for a second copy, it stays opened.
+            self.assertEqual((self.grant(A, size)["state"], self.door.sealed.opened(A)["openedAt"]), ("opened", at))
+            # A third: the oldest nobody uses is closed, and says what to run.
+            self.serve(A)
+            self.assertEqual(self.grant(C, size)["state"], "opened")
+            self.assertEqual([self.door.sealed.opened(m)["state"] for m in (A, B, C)], ["opened", "gone", "opened"])
+            status, body = self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "from": B})
+            self.assertEqual(status, 409)
+            self.assertIn(f"agentgates train load {B}", body["error"])
+
+
+class FullModelTests(Case):
+    """A model trained in full, saved at 32 bits, that a confidential
+    machine's memory would not hold."""
+
+    def test_one_too_large_for_a_confidential_machines_memory_is_kept_at_16_bits(self):
+        with mock.patch("door.jobs.OPENED_MAX", (1 << 30) + 10):
+            job = self.job(None, {"method": "full"})
+        out = self.output(job)
+        self.assertEqual(job["state"], "done", job)
+        tensors = read_tensors(out / "model.safetensors")
+        self.assertEqual(tensors["a.weight"], ("BF16", [len(VALUES)], b"".join(struct.pack("<H", bf16(v)) for v in VALUES)))
+        self.assertEqual(json.loads((out / "model.json").read_text())["method"], "full", "its record stays")
+        self.assertFalse((out.parent / "weights").exists())
+        log = self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]
+        self.assertIn("the trained model is kept at 16 bits", log)
+        s, _ = self.serve(job["id"])
+        self.assertEqual((s["state"], s["method"]), ("ready", "full"))
+
+    def test_one_that_fits_stays_at_32_bits_and_a_copy_that_fails_leaves_it_whole(self):
+        self.assertEqual(read_tensors(self.output(self.job(None, {"method": "full"})) / "model.safetensors")["a.weight"][0], "F32")
+        os.environ["KEEPER_FAILS"] = "1"
+        with mock.patch("door.jobs.OPENED_MAX", (1 << 30) + 10):
+            job = self.job(None, {"method": "full"})
+        self.assertEqual(job["state"], "done", "a trained model is never lost to its copy")
+        self.assertEqual(read_tensors(self.output(job) / "model.safetensors")["a.weight"], ("F32", [len(VALUES)], F32))
+        self.assertIn("the trained model stays as it was saved", self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"])
+        # An adapter is never rewritten.
+        with mock.patch("door.jobs.OPENED_MAX", 0):
+            self.assertEqual((self.output(self.job(None)) / "adapter_model.safetensors").read_bytes(), b"adapter")
+
+    def test_a_memory_too_small_for_a_model_is_said_as_memory_never_as_a_disk(self):
+        from door.seal import SealError
+
+        sealed = self.door.sealed
+        sealed.opened_files = Path("/dev/shm/agentgates-opened")
+        for free, words in ((34.3e9, "A plain machine opens it on its disk"), (10e9, "A plain machine opens it on its disk")):
+            with mock.patch("door.sealed.shutil.disk_usage", return_value=mock.Mock(free=int(free), total=34_359_738_368)), self.assertRaises(SealError) as err:
+                sealed._room_or_words(59_100_000_000)
+            self.assertIn("this machine opens models in its memory", str(err.exception))
+            self.assertIn(words, str(err.exception))
+        with mock.patch("door.sealed.shutil.disk_usage", return_value=mock.Mock(free=int(10e9), total=34_359_738_368)), self.assertRaises(SealError) as err:
+            sealed._room_or_words(16_000_000_000)
+        self.assertIn("Close another opened model", str(err.exception))
+        with mock.patch("door.sealed.shutil.disk_usage", return_value=mock.Mock(free=int(34e9), total=34_359_738_368)):
+            sealed._room_or_words(16_000_000_000)
+
+
+class RentTests(Case):
+    def test_it_is_served_to_renters_from_safetensors_with_its_base_models_tokenizer(self):
+        self.trained_in_full()
+        self.opened(B, copy=self.output(self.job(A)))
+        self.door.serving.rent = True
+        s, spec = self.serve(B)
+        self.assertEqual((spec["safetensors_only"], spec["tokenizer_from_base"], spec["base"]["id"]), (True, True, "toy-1b"))
+        self.assertEqual(spec["weights"], str(self.door.sealed.opened_dir(B) / "weights"))
+        self.call("DELETE", "/serve")
+        # The model under one an older image trained is held to the same rule.
+        self.opened(C, {"adapter_config.json": {"base_model_name_or_path": f"/x/{A}"}, "adapter_model.safetensors": b"a", "model.json": {"method": "lora", "base": {"id": "toy-1b"}}})
+        (self.door.sealed.opened_dir(A) / "extra.py").write_text("print()")
+        status, body = self.post("/serve", {"model": C})
+        self.assertEqual((status, body["code"]), (409, "rent_files"), body)
+
+
+if __name__ == "__main__":
+    unittest.main()

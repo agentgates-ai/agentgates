@@ -12,7 +12,9 @@ What can be served: a model opened here with its owner's grant (m_…, after
 output is still on the disk (j_…), or a base model the machine lists. A model
 trained as an adapter is served on its base, and answers as that base too
 with its adapter off when a chat names the base: the same day's prices
-judged by both.
+judged by both. An adapter trained on top of a model trained in full is
+served on that model's weights (door/sealed.py weights_under), so with its
+adapter off it answers as that model, by its id, and as no base model.
 
 The machine trains or serves, one at a time: both want every GPU. The model
 is loaded by a process of its own, which the door talks to over its stdin and
@@ -89,6 +91,7 @@ from . import toolcalls as T
 from .jobs import JobError, now_iso
 from .models import ModelError
 from .seal import SealError
+from .sealed import base_of
 from .store import read_json, write_json
 
 LOAD_TIMEOUT_S = 3600
@@ -294,6 +297,10 @@ def identity_of(model: str, target: dict, thinking: bool, files: str, quantize: 
     engine's 8-bit reading of the weights when asked (the same files, other
     numbers), so a listing sees it."""
     what = {"model": model, "method": target["method"], "base": target["base"], "thinking": thinking, "files": files}
+    if target.get("on"):
+        # An adapter on a model trained in full: that model too, and its
+        # files where the adapter's own folder does not hold them.
+        what["on"] = target["on"]
     if quantize:
         what["quantize"] = quantize
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8")).hexdigest()
@@ -350,6 +357,12 @@ class Serving:
         """What is served or being made ready, or None."""
         s = self.state()
         return s["model"] if s and s.get("state") in LIVE else None
+
+    def holds(self, model: str) -> bool:
+        """Whether this model is served now, or is the one the served adapter
+        sits on: neither is deleted or opened anew under it."""
+        served = self.busy()
+        return served is not None and model in (served, (self.state() or {}).get("base"))
 
     def health(self) -> dict:
         """For the open /health: the state and, when it failed, a fixed code.
@@ -409,19 +422,28 @@ class Serving:
                 raise ServeError(why, 409, "rent_files")
         record = read_json(folder / "model.json") or {}
         if self.rent:
-            named = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
+            named = base_of(record)
             if not (named or job_base) or self._base_entry(named or job_base) is None:
                 raise ServeError("a model served to renters names the base model it came from (its model.json), a listed one or one on Hugging Face by its revision: it is read with that base's tokenizer and chat template", 409, "rent_base")
         adapter = (folder / "adapter_config.json").is_file()
         method = record.get("method") or ("lora" if adapter else "full")
-        base = (record.get("base") or {}).get("id") if isinstance(record.get("base"), dict) else None
-        base = base or job_base
+        base = base_of(record) or job_base
         if method == "lora":
             if not adapter:
                 raise ServeError(f"{model} was trained as an adapter, and holds no adapter_config.json", 409, "no_model")
             if not base or self._base_entry(base) is None:
                 raise ServeError(f"{model} is an adapter, and its base model ({base or 'none named in its model.json'}) is neither listed nor named on Hugging Face by its revision", 409, "unknown_base")
-            return {"kind": kind, "method": "lora", "path": str(folder), "base": base, **trained_four_bits(record)}
+            # What it was trained on, when that is a model of the owner's own.
+            try:
+                under = self.sealed.weights_under(model, folder)
+            except SealError as err:
+                raise ServeError(str(err), err.status, err.code)
+            if under and self.rent and folder not in under["path"].parents:
+                why = rent_refusal(under["path"])
+                if why:
+                    raise ServeError(why, 409, "rent_files")
+            return {"kind": kind, "method": "lora", "path": str(folder), "base": base, **trained_four_bits(record),
+                    **({"on": under["model"], "weights": str(under["path"])} if under else {})}
         if not (folder / "config.json").is_file():
             raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
         return {"kind": kind, "method": "full", "path": str(folder), "base": base}
@@ -516,7 +538,9 @@ class Serving:
                     raise ServeError(f"the engine does not serve {model}: {refusal}. Serve it with \"engine\": \"auto\" or \"transformers\"", 409, "engine_refused")
             fetch = target["base"] is not None and not self.models.ready(target["base"])
             state = {
-                "model": model, "kind": target["kind"], "method": target["method"], "base": target["base"], "thinking": thinking,
+                # What it answers as with its adapter off: the model under it.
+                "model": model, "kind": target["kind"], "method": target["method"], "base": target.get("on") or target["base"], "thinking": thinking,
+                **({"root": target["base"]} if target.get("on") else {}),
                 "state": "fetching" if fetch else "loading", "phase": f"fetching the base model {target['base']}" if fetch else "loading the model into the GPUs' memory",
                 "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None, "code": None,
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
@@ -529,7 +553,7 @@ class Serving:
                 self.stopping = threading.Event()
                 stopping = self.stopping
             threading.Thread(target=self._run, args=(target, state, stopping), name="serve", daemon=True).start()
-        self._log(f"serving {model} ({target['method']}{', base ' + target['base'] if target['base'] and target['method'] != 'base' else ''}; engine {options['engine']})")
+        self._log(f"serving {model} ({target['method']}{', base ' + target['base'] if target['base'] and target['method'] != 'base' else ''}{', on the weights of ' + target['on'] if target.get('on') else ''}; engine {options['engine']})")
         return state
 
     def _next(self, lines: queue.Queue, timeout: float, stopping: threading.Event):
@@ -706,6 +730,8 @@ class Serving:
             # Its fingerprint, from the files it is about to load.
             self._set(phase="reading the model's files")
             files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
+            if target.get("weights") and Path(target["path"]) not in Path(target["weights"]).parents:
+                files += files_digest(Path(target["weights"]))
             asked = dict(state.get("asked") or {"engine": "auto", "eager": False, "context": None})
             # Read at 4 bits with nothing asked when only so the GPUs hold it:
             # said in the serving state, apart from what the owner asked.
@@ -730,6 +756,8 @@ class Serving:
             reading = self.experts_reading(target, experts_four)
             spec = {"model": state["model"], "method": target["method"], "path": target["path"] or base_path,
                     "base": {"id": target["base"], "path": base_path} if base_path else None,
+                    # The weights an adapter sits on, when they are not its base's.
+                    **({"weights": target["weights"], "on": target["on"]} if target.get("weights") else {}),
                     "thinking": state["thinking"], "gpus": len(self.gpus), "safetensors_only": self.rent,
                     # A machine that serves renters reads every model with its base's tokenizer and template.
                     "tokenizer_from_base": self.rent,

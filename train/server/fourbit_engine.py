@@ -99,6 +99,20 @@ def loader_class():
             # the plugin's one at a time.
             self.target_modules = [t for t in self.target_modules if not re.search(r"experts\.\d+\.(gate_proj|up_proj|down_proj)$", t)]
 
+        def _hf_weight_iter(self, hf_weights_files, use_safetensors: bool):
+            """The files' weights, each one this loader makes 4 bits read at
+            16 bits first, as the trainer read it (transformers casts a
+            weight to bf16, then makes it 4 bits: core_model_loading.py).
+            The plugin makes a file's own numbers 4 bits, other bytes where
+            the file keeps them at 32 bits, or at 16 as float16: a base kept
+            so on Hugging Face, or a model trained in full (the second
+            model's reading, Train your AI session 31)."""
+            for org_name, mapped_name, param in super()._hf_weight_iter(hf_weights_files, use_safetensors):
+                if not self.pre_quant and param.is_floating_point() and param.dtype != torch.bfloat16 \
+                        and (mapped_name or "").endswith(".weight") and any(t in mapped_name for t in self.target_modules):
+                    param = param.to(torch.bfloat16)
+                yield org_name, mapped_name, param
+
         def _four_bits(self, org_name: str, tensor):
             """One experts tensor made 4 bits, its state kept for its layer:
             the bytes as vLLM's expert loader takes a layer's tensor,
@@ -169,6 +183,31 @@ def loader_class():
 
     _CLASS = FourBitExpertsLoader
     return _CLASS
+
+
+def reads_at_16() -> str | None:
+    """What is wrong with the precision this loader makes 4 bits from, or
+    None: its own pass over the files of a small model kept at 32 bits, at
+    float16 and at bf16 gives what it makes 4 bits at bf16, as the trainer
+    read it, and every other weight as the file keeps it (engine.py --check,
+    in the engine's own Python: the plugin's iterator is the real one)."""
+    import tempfile
+
+    import torch
+    from safetensors.torch import save_file
+    from vllm.config.load import LoadConfig
+
+    loader = loader_class()(LoadConfig(use_tqdm_on_load=False))
+    loader.target_modules = ["proj"]
+    x = torch.tensor([1.00390625, 1.004, -0.02, 3e-5, 1.0000001])
+    files = {"a.proj.weight": x, "b.proj.weight": x.to(torch.float16), "c.proj.weight": x.to(torch.bfloat16), "norm.weight": x.clone(), "a.proj.bias": x.clone()}
+    want = {**files, "a.proj.weight": x.to(torch.bfloat16), "b.proj.weight": files["b.proj.weight"].to(torch.bfloat16)}
+    with tempfile.TemporaryDirectory() as tmp:
+        at = str(Path(tmp) / "model.safetensors")
+        save_file(files, at)
+        got = {name: param.clone() for name, _, param in loader._hf_weight_iter([at], True)}
+    bad = [name for name, tensor in want.items() if name not in got or got[name].dtype != tensor.dtype or not torch.equal(got[name].cpu(), tensor)]
+    return f"the loader does not read {', '.join(bad)} as the trainer does" if bad else None
 
 
 def registered() -> str:

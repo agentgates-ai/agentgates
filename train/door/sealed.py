@@ -36,6 +36,15 @@ from .seal import SealError
 from .store import read_json, write_json
 
 MANIFEST_MAX = 4 << 20
+# The folder of a trained adapter that holds the weights it was trained on,
+# when those are a model's of its owner's own (one trained in full), never
+# its base model's (trainer/weights16.py writes it, door/jobs.py hands it
+# over).
+WEIGHTS = "weights"
+# What a confidential machine opens models in: its memory, as much as its
+# setup gives /dev/shm (32 GiB), a GiB kept free (OPEN_SPARE).
+OPENED_MAX = 32 << 30
+OPEN_SPARE = 1 << 30
 GRANT_MAX = 8192
 READ = 1 << 20
 
@@ -48,6 +57,19 @@ def default_opened_dir(root: Path) -> Path:
     if named:
         return Path(named)
     return Path("/dev/shm/agentgates-opened") if Path("/dev/shm").is_dir() else root / "opened-files"
+
+
+def base_of(record: dict) -> str | None:
+    """The base model's id a model.json names: "base", or "root" where an
+    adapter was trained on top of a model trained in full. Such a record
+    names no "base": a door from before it could be read (train 0.20.0 and
+    older) would serve the adapter on that base, whose weights it never
+    trained on, and refuses instead."""
+    for key in ("base", "root"):
+        named = record.get(key)
+        if isinstance(named, dict) and isinstance(named.get("id"), str) and named["id"]:
+            return named["id"]
+    return None
 
 
 class Sealed:
@@ -198,9 +220,15 @@ class Sealed:
         self.folder(model)
         return self.opened_files / model
 
-    def open(self, model: str, body: dict) -> dict:
+    def open(self, model: str, body: dict, in_use=lambda model: False) -> dict:
         """Opens the grant now (a grant that does not open is refused before
-        anything is written), then every file in the background."""
+        anything is written), then every file in the background. One opened
+        here already, whole, stays as it is: opened again it would need room
+        for a second copy, and one that did not find it read "failed" though
+        its files were there. Where there is no room, the models opened here
+        before that nobody uses (`in_use`: the one served, the one a job goes
+        on from) are closed, the oldest first: each opens again from its
+        encrypted copy."""
         if not isinstance(body, dict) or not isinstance(body.get("grant"), str) or len(body["grant"]) > GRANT_MAX:
             raise SealError('the body is {"grant": "v2.…", "key": "<the machine key id it was made for>"}', "bad_grant")
         m = self.manifest(model)
@@ -223,16 +251,23 @@ class Sealed:
             content_key = bytearray(seal.content_key_with(key.key, m, grant=body["grant"], machine_key_id=key_id))
         except SealError:
             raise SealError("this machine's key does not open that grant: it was made for another machine, another model or another key", "cannot_open", 403)
-        state = {"model": m["model"], "state": "opening", "files": len(m["files"]), "bytes": m["bytes"], "at": time.time(), "key": key_id}
+        was = read_json(self.state_path(model)) or {}
+        if was.get("state") == "opened" and was.get("filesHash") == m["filesHash"] and self.opened_dir(model).is_dir():
+            for i in range(len(content_key)):
+                content_key[i] = 0
+            return was
+        state = {"model": m["model"], "state": "opening", "files": len(m["files"]), "bytes": m["bytes"], "filesHash": m["filesHash"], "at": time.time(), "key": key_id}
         write_json(self.state_path(model), state)
 
         def run() -> None:
             try:
+                self._make_room(model, m["bytes"] + OPEN_SPARE, in_use)
+                self._room_or_words(m["bytes"])
                 seal.open_sealed(folder, self.opened_dir(model), bytes(content_key))
                 record = read_json(self.opened_dir(model) / "model.json") or {}
-                base = record.get("base") if isinstance(record.get("base"), dict) else None
+                on = record.get("on") if isinstance(record.get("on"), dict) else {}
                 write_json(self.state_path(model), {**state, "state": "opened", "openedAt": time.time(),
-                                                    "base": base.get("id") if base else None, "method": record.get("method"), "goal": record.get("goal")})
+                                                    "base": base_of(record), "method": record.get("method"), "goal": record.get("goal"), "on": on.get("model")})
             except Exception as err:  # noqa: BLE001 - every failure is said in words
                 write_json(self.state_path(model), {**state, "state": "failed", "error": str(err)[:300]})
             finally:
@@ -244,6 +279,30 @@ class Sealed:
             self.opening[model] = thread
         thread.start()
         return state
+
+    def _room_or_words(self, size: int) -> None:
+        """SealError when the memory opened models live in does not hold one
+        of this size. Said as memory: "the machine's disk has no room" sent
+        its owner to a machine with a larger disk, which opens it no more."""
+        if not str(self.opened_files).startswith("/dev/shm/"):
+            return  # (a folder on the disk: seal.open_sealed says it)
+        room = shutil.disk_usage(self.opened_files)
+        if room.free < size + OPEN_SPARE:
+            raise SealError(f"it is {size / 1e9:.1f} GB, and this machine opens models in its memory: {room.free / 1e9:.1f} of {room.total / 1e9:.1f} GB are free, "
+                            f"{OPEN_SPARE / 1e9:.0f} kept so. " + ("Close another opened model and load it again" if room.total >= size + OPEN_SPARE else
+                            "A plain machine opens it on its disk, where that machine's host can read it"), "no_memory", 507)
+
+    def _make_room(self, model: str, need: int, in_use) -> None:
+        """Closes models opened here before, the oldest first, while there is
+        no room to open this one; never one in use."""
+        for p in sorted(self.opened_root.glob("m_*.json"), key=lambda p: p.stat().st_mtime):
+            if shutil.disk_usage(self.opened_files).free >= need:
+                return
+            other = p.stem
+            if other == model or (read_json(p) or {}).get("state") != "opened" or in_use(other):
+                continue
+            shutil.rmtree(self.opened_dir(other), ignore_errors=True)
+            write_json(p, {**(read_json(p) or {}), "state": "gone", "error": f"closed to make room for {model}: load it again (agentgates train load {other})"})
 
     def opened(self, model: str | None = None):
         if model is not None:
@@ -264,6 +323,32 @@ class Sealed:
         if s.get("state") != "opened" or not self.opened_dir(model).is_dir():
             raise SealError(f"model {model} is {s.get('state')}, not opened", "not_opened", 409)
         return self.opened_dir(model)
+
+    def weights_under(self, name: str, folder: Path) -> dict | None:
+        """What an adapter in `folder` was trained on, when that is not its
+        base model: {"model": the model trained in full under it, "path": the
+        folder of its weights}; None for an adapter on its base.
+
+        From train 0.20.1 on the adapter's own folder holds them (WEIGHTS; its
+        model.json's "on"). Before, its model.json named the base alone,
+        whose weights it never trained on; PEFT wrote the folder it was
+        trained on into adapter_config.json, which was the opened model's, by
+        its id: that model must be opened here too, or the adapter is refused
+        in words, never put on other weights."""
+        on = (read_json(folder / "model.json") or {}).get("on")
+        if on is not None:
+            inside, model = folder / WEIGHTS, on.get("model") if isinstance(on, dict) else None
+            if not isinstance(model, str) or not (inside / "config.json").is_file() or not any(inside.glob("*.safetensors")):
+                raise SealError(f"{name} was trained on top of {model or 'a model trained in full'}, and its folder does not hold the weights it was trained on", "no_weights", 409)
+            return {"model": model, "path": inside}
+        named = Path(str((read_json(folder / "adapter_config.json") or {}).get("base_model_name_or_path") or "")).name
+        if not seal.MODEL_ID.fullmatch(named):
+            return None
+        try:
+            return {"model": named, "path": self.opened_folder(named)}
+        except SealError:
+            raise SealError(f"{name} is an adapter trained on top of {named}, a model trained in full, and it holds the adapter alone (an image before 0.20.1 trained it): "
+                            f"open {named} on this machine too (agentgates train load {named}), then ask again", "weights_not_here", 409)
 
     def close(self, model: str) -> bool:
         with self.lock:

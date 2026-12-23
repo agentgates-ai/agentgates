@@ -160,6 +160,18 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.train_bytes(entry(10, quantized="fp8", params=False)), 20 * 10**9)
         # Every weight trained needs about eight times the weights.
         self.assertEqual(hub.plan_for(entry(4), [80], "full")["parallel"], "one")
+        # Every weight trained: the rows are counted beside the weights, and
+        # the preference goal's second copy of the model (Train your AI
+        # session 31: Qwen3 4B was planned on 80 GB with room for neither).
+        qwen4 = {"params": 4_022_468_096, "architecture": "Qwen3ForCausalLM", "layers": 36, "hidden": 2560, "vocab": 151_936}
+        self.assertEqual(hub.plan_for(qwen4, [80], "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912})
+        self.assertIsNone(hub.plan_for(qwen4, [80], "full", goal="prefer"))
+        self.assertEqual(hub.plan_for(qwen4, [96], "full", goal="prefer"), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 6912})
+        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full", goal="reward"), {"parallel": "replica", "gpus": 4, "perGpuGb": 64.4, "tokens": 14336})
+        # Its weights alone fit 65 GB: a row does not.
+        self.assertIsNone(hub.plan_for(qwen4, [65], "full"))
+        # An adapter's plan is as it was, whatever the goal.
+        self.assertEqual(hub.plan_for(qwen4, [80], goal="prefer"), {"parallel": "one", "gpus": 1, "perGpuGb": 10.1})
         self.assertIsNone(hub.plan_for(entry(8), [80], "full"))
         # Spread across GPUs: adapters alone, and only an architecture named
         # for it (every weight spread, or one with no layers named, never ran).

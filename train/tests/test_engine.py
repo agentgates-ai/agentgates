@@ -363,6 +363,17 @@ class ServedTests(unittest.TestCase):
         got = self.answer(s, chat("[tool] now?", tools=[WAIT], adapter=False))
         self.assertEqual(json.loads(got["message"]["tool_calls"][0]["function"]["arguments"]), {"reason": "base"})
 
+    def test_an_adapter_trained_on_a_model_trained_in_full_is_served_on_that_models_weights(self):
+        # The door names their folder ("weights"): the engine loads the model
+        # from it, with the adapter from its own, and never the base's.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "adapter_config.json").write_text(json.dumps({"r": 16}))
+            s = self.served(method="lora", path=tmp, weights="/models/kept/weights", on="m_" + "a" * 20)
+            self.assertEqual((s.weights, s.engine.args.model, s.engine.args.tokenizer, s.lora.lora_path), ("/models/kept/weights", "/models/kept/weights", "/models/kept/weights", tmp))
+            # Renters' chats are written with the base model's tokenizer still.
+            s = self.served(method="lora", path=tmp, weights="/models/kept/weights", tokenizer_from_base=True)
+            self.assertEqual((s.weights, s.tokenizer_source), ("/models/kept/weights", "/models/toy"))
+
     def test_an_adapter_the_engine_did_not_apply_is_never_served_as_its_base(self):
         folder = Path(tempfile.mkdtemp())
         (folder / "adapter_config.json").write_text(json.dumps({"r": 16}))

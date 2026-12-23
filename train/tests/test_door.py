@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1088,6 +1089,24 @@ class TrainerPlanTests(unittest.TestCase):
         cls.trainer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.trainer)
 
+    def test_a_step_reads_no_more_rows_than_the_gpu_holds_beside_the_weights(self):
+        within = self.trainer.within_budget
+        def after(goal, budget, bits=16, **s):
+            did = within(goal, s, budget, bits)
+            return s["batch_size"], s["grad_accum"], did
+        # Every weight trained: the rows asked train together where they fit
+        # (two of 4,096 tokens in 9,000), one a step where they do not.
+        self.assertEqual(after("imitate", 9000, batch_size=2, grad_accum=8, max_length=4096), (2, 8, None))
+        self.assertEqual(after("imitate", 7000, batch_size=2, grad_accum=8, max_length=4096), (1, 16, "one row a step, 16 gathered"))
+        # At 4 bits one a step, whatever they hold.
+        self.assertEqual(after("imitate", 9000, 4, batch_size=2, grad_accum=8, max_length=64), (1, 16, "one row a step, 16 gathered"))
+        # A pair of answers is two rows.
+        self.assertEqual(after("prefer", 9000, batch_size=2, grad_accum=4, max_length=2048), (2, 4, None))
+        self.assertEqual(after("prefer", 8000, batch_size=2, grad_accum=4, max_length=2048), (1, 8, "one pair of answers a step, 8 gathered"))
+        # The reward goal writes every answer to a prompt in one step.
+        self.assertEqual(after("reward", 9000, batch_size=16, grad_accum=2, max_length=300, generations=8, max_completion_length=512), (8, 4, "one prompt and its answers a step, 4 gathered"))
+        self.assertEqual(after("reward", 9000, batch_size=8, grad_accum=2, max_length=300, generations=8, max_completion_length=512), (8, 2, None))
+
     def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
         steps = self.trainer.planned_steps
         self.assertEqual(steps("imitate", 84, {"batch_size": 1, "grad_accum": 4, "epochs": 3}), 63)
@@ -1570,6 +1589,33 @@ class DoorTests(DoorCase):
         self.assertIn('"method": "lora"', body["error"])
         status, body = self.post_json("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"method": "lora"}})
         self.assertEqual(status, 200)
+
+    def test_every_weight_trains_with_room_for_its_rows_and_its_second_copy_or_is_refused_before_it_runs(self):
+        # Qwen3 4B's size, on the GPU its list named for every weight (Train
+        # your AI session 31): its weights fit 80 GB, a pair of answers with
+        # the copy they are compared with does not.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0].update(params=4_022_468_096, layers=36, hidden=2560, vocab=151_936, full_fits=["1xh100"], fits=["1xh100"])
+        self.door.models.catalog = catalog
+        self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        self.put_file("pairs.jsonl", b'{"prompt":"a","chosen":"b","rejected":"c"}\n')
+        ask = lambda goal, data, **settings: self.post_json("/jobs/check", {"goal": goal, "base": "toy-1b", "data": [data], "settings": {"method": "full", **settings}})  # noqa: E731
+        # (Whatever this computer's own disk has free.)
+        disk = unittest.mock.patch("door.jobs.shutil.disk_usage", return_value=unittest.mock.Mock(free=10**12))
+        disk.start()
+        self.addCleanup(disk.stop)
+        status, body = ask("imitate", "train.jsonl")
+        self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912}), body)
+        status, body = ask("imitate", "train.jsonl", max_length=8192)
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"))
+        self.assertIn("with every weight trained this machine's GPU holds about 6912 tokens a step", body["error"])
+        status, body = ask("prefer", "pairs.jsonl")
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"))
+        self.assertIn("needs about 83 GB of GPU memory to train on pairs of answers, a second copy of the model to compare them with included", body["error"])
+        # An adapter on it trains as before, with no word on rows.
+        status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"]})
+        self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1}), body)
 
     def test_a_jobs_output_is_read_back_by_its_owner_alone_and_never_outside_its_folder(self):
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')

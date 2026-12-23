@@ -27,7 +27,10 @@ were read at and the image that trained it.
 A job may go on from a model opened on the machine ("from", its folder): an
 adapter goes on with its own shape (rank, alpha, the modules it covers) and
 its weights, built the way any adapter is and then loaded; every weight goes
-on from where it ended.
+on from where it ended ("method": "full"); an adapter on top of a model
+trained in full trains on that model's weights, as the door kept them at 16
+bits beside the job ("from"'s "weights", trainer/weights16.py), and the
+trained model holds them: it is served on the files it trained on.
 """
 
 from __future__ import annotations
@@ -64,6 +67,27 @@ WARMUP_FROM_STEPS = 34
 
 def say(line: str) -> None:
     print(f"[trainer] {line}", flush=True)
+
+
+def within_budget(goal: str, s: dict, budget: int, bits: int) -> str | None:
+    """Sets how many rows a step reads, so a step holds at most `budget`
+    tokens on a GPU (the door's estimate of what it has beside the weights:
+    hub.py's plan at 4 bits, or with every weight trained): one row a step,
+    or one pair of answers, or one prompt's answers, the rest gathered over
+    more steps. At 4 bits always; with every weight trained only where the
+    rows asked do not fit together, so a job that fits trains as before.
+    What it did, in words, or None. (`max_length` is held to it apart.)"""
+    each = {"imitate": 1, "prefer": 2, "reward": 1}[goal]
+    one = int(s.get("generations", 1)) if goal == "reward" else 1
+    batch = max(1, int(s["batch_size"]))
+    length = int(s["max_length"]) + (int(s.get("max_completion_length", 0)) if goal == "reward" else 0)
+    if batch <= one or (bits != 4 and batch * each * length <= budget):
+        return None
+    # (The reward goal's batch is a multiple of its answers to one prompt.)
+    gathered = max(1, batch // one)
+    s["grad_accum"] = int(s["grad_accum"]) * gathered
+    s["batch_size"] = one
+    return f"{ {'imitate': 'one row', 'prefer': 'one pair of answers', 'reward': 'one prompt and its answers'}[goal]} a step, {s['grad_accum']} gathered"
 
 
 def planned_steps(goal: str, rows: int, s: dict, devices: int = 1) -> int:
@@ -266,7 +290,7 @@ def chat_template_error(err: Exception) -> SystemExit:
 
 
 MAX_LENGTH_WORDS = "\"max_length\" in the settings raises it"
-GPU_WORDS = "the most this GPU holds at 4 bits beside the weights: a machine with a larger GPU trains them"
+GPU_WORDS = "the most this GPU holds beside the weights: a machine with a larger GPU trains them"
 # How the log names, in a job that mixes them with chats with tools, the rows
 # that keep their own limits.
 PLAIN_ROWS = "rows of a prompt and a completion, or of text,"
@@ -727,6 +751,34 @@ class Progress:
         return _CB()
 
 
+def weights_of(job: dict) -> str:
+    """The folder of the weights a job's model is loaded from: those kept for
+    an adapter trained on top of a model trained in full; the model gone on
+    from where every weight goes on; else the base model's. One rule for
+    every reader of them: the model, how it is spread, its tokenizer."""
+    start = job.get("from") or {}
+    if start.get("weights"):
+        return start["weights"]
+    if start.get("method") == "full":
+        if job.get("settings", {}).get("method", "lora") != "full":
+            raise SystemExit(f"an adapter on top of {start.get('model')} trains on the copy of its weights the door keeps for the job, and the job names none")
+        return start["path"]
+    return job["base"]["path"]
+
+
+def base_record(job: dict) -> dict:
+    """What the trained model's record says it was trained on. On top of a
+    model trained in full: that model ("on", its weights in the trained
+    model's own folder), and the base model it all began from as "root", with
+    no "base": an image that cannot read "on" would serve the adapter on the
+    base named there, whose weights it never trained on (it refuses a record
+    that names none; door/sealed.py base_of)."""
+    on = (job.get("from") or {}).get("on")
+    if not on:
+        return {"base": job["base"]}
+    return {"base": None, "root": job["base"], "on": {"model": on["model"], "folder": "weights"}}
+
+
 def main(job_path: str) -> None:
     job = json.loads(Path(job_path).read_text("utf-8"))
     goal = job["goal"]
@@ -804,7 +856,7 @@ def main(job_path: str) -> None:
     # GPU.
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
     spread_config = None
-    read_from = start_from["path"] if start_from and start_from.get("method") == "full" else job["base"]["path"]
+    read_from = weights_of(job)
     if not shard and spread.block_of(read_from) is not None:
         # A checkpoint kept at 8 bits in blocks, opened to 16 bits on one GPU
         # as spread (each value with its own block's scale), and as the
@@ -833,8 +885,7 @@ def main(job_path: str) -> None:
     evals = load_rows(goal, job["eval"], where_eval) if job.get("eval") else None
     # The tokenizer and chat template rows are written with, as the model is
     # served: a model trained in full goes on with its own, if it kept them.
-    chat_path = start_from["path"] if start_from and start_from.get("method") == "full" and any(
-        Path(start_from["path"], n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
+    chat_path = read_from if any(Path(read_from, n).is_file() for n in TOKENIZER_FILES) else job["base"]["path"]
     reward_tok, reward_ours, reward_text_args, reward_template, reward_one_text = None, None, False, None, False
     if goal == "reward":
         as_chat, reward_tok, reward_ours = reward_writer(chat_path)
@@ -860,25 +911,26 @@ def main(job_path: str) -> None:
             whose = "Agentgates' own chat template for it" if reward_ours else "the model's own template"
             say(f"each prompt is asked as the user's turn, written by {whose} as it is served (thinking off)")
     rows_record = None
-    # At 4 bits the GPU holds the weights and a row of about this many tokens
-    # (the door's estimate, hub.py token_bytes): a longer row is left out,
-    # said, never run out of memory on (proof 2b, session 21).
-    budget = int(job.get("tokens") or 0) if bits == 4 else 0
+    # At 4 bits, and with every weight trained, the GPU holds the weights and
+    # a step of about this many tokens (the door's estimate, hub.py
+    # token_bytes): a longer row is left out at 4 bits, or cut as its
+    # max_length cuts it, said, never run out of memory on (proof 2b, session
+    # 21; every weight, which was planned with no room for rows, session 31).
+    budget = int(job.get("tokens") or 0) if bits == 4 or method == "full" else 0
+    how = "at 4 bits" if bits == 4 else "with every weight trained"
     if budget:
-        # One row a step (the rest gathered over steps) and one row an
-        # evaluation: the GPU's room beside the weights is one row's (the
+        # The GPU's room beside the weights is one row's at 4 bits (the
         # second model's review of session 21). A pair of answers is two
         # rows; the reward goal writes `generations` answers a step.
-        if goal == "imitate" and int(s["batch_size"]) > 1:
-            s["grad_accum"] = int(s["grad_accum"]) * int(s["batch_size"])
-            s["batch_size"] = 1
-            say(f"at 4 bits one row a step, {s['grad_accum']} gathered")
         per_row = budget // 2 if goal == "prefer" else budget
         if goal == "reward":
             per_row = budget // max(1, int(s["generations"])) - int(s["max_completion_length"])
         if goal != "imitate" and int(s["max_length"]) > per_row:
             s["max_length"] = max(64, per_row)
-            say(f"at 4 bits this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
+            say(f"{how} this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
+        did = within_budget(goal, s, budget, bits) if goal != "imitate" else None
+        if did:
+            say(f"{how} {did}")
     if goal == "imitate":
         named = job.get("settings", {})
         # The training rows alone decide the job's settings (a chat with
@@ -889,9 +941,12 @@ def main(job_path: str) -> None:
         # holds is left out; others are cut at max_length, as at 16 bits.
         limit = int(named.get("max_length") or R.TOOL_ROW_TOKENS) if tools else int(s["max_length"])
         if budget and limit > budget:
-            say(f"at 4 bits this GPU holds rows of about {budget} tokens: longer ones are left out")
+            say(f"{how} this GPU holds rows of about {budget} tokens: longer ones are {'left out' if tools or bits == 4 else 'cut there'}")
         cut_at = min(limit, budget) if budget else limit
-        hold = cut_at if tools else (budget or None)
+        # (With every weight trained a plain row is cut at max_length, as it
+        # is with adapters; at 4 bits one the GPU does not hold is left out.)
+        whole = budget if bits == 4 else 0
+        hold = cut_at if tools else (whole or None)
         hold_words = GPU_WORDS if budget and hold == budget else MAX_LENGTH_WORDS
         # A job that mixes chats with tools and rows that are no "messages"
         # rows: the door refuses them in one file among its first rows; ones
@@ -900,7 +955,7 @@ def main(job_path: str) -> None:
         # rule, and a paid job is never stopped for it (it stopped here
         # until Train your AI session 24).
         plain_cut = min(int(s["max_length"]), budget) if budget else int(s["max_length"])
-        mixed = {"plain_cut": plain_cut, "plain_hold": budget or None} if tools and any("messages" not in r for r in train + (evals or [])) else {}
+        mixed = {"plain_cut": plain_cut, "plain_hold": whole or None} if tools and any("messages" not in r for r in train + (evals or [])) else {}
         if mixed:
             say(f'rows of a prompt and a completion, or of text, train beside the chats with tools: each of them cut at {plain_cut} tokens, as alone; the chats never cut')
         train, rows_record = imitate_rows(train, chat_path, cut_at, hold, hold_words=hold_words, where=where_train, **mixed)
@@ -918,6 +973,11 @@ def main(job_path: str) -> None:
                 s["batch_size"] = 1
             if "grad_accum" not in named:
                 s["grad_accum"] = 4
+        # Settled now that a row's length is: before the passes are counted.
+        did = within_budget(goal, s, budget, bits) if budget else None
+        if did:
+            say(f"{how} {did}")
+        if tools:
             # An agent's kept turns are few (tens to hundreds of answers):
             # passes enough for about sixty steps, five at most, unless the
             # settings say.
@@ -935,9 +995,9 @@ def main(job_path: str) -> None:
         if evals:
             evals, _ = fit_rows(evals, job["base"]["path"], int(s["max_length"]))
         if over:
-            say(f"at 4 bits a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
+            say(f"{how} a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
         if not train:
-            raise SystemExit(f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers at 4 bits on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
+            raise SystemExit(f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers {how} on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
     what = {"imitate": "examples", "prefer": "pairs"}.get(goal, "rows")
     say(f"{len(train)} {what} to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
     # A short run with a warm-up spends its first step at a learning rate of
@@ -985,7 +1045,8 @@ def main(job_path: str) -> None:
         # step: the processes wait for each other up to two hours, not
         # accelerate's thirty minutes (transformers' own for this loading).
         **({"gradient_checkpointing_kwargs": {"use_reentrant": False}, "ddp_timeout": 7200} if shard else {}),
-        **({"per_device_eval_batch_size": 1} if budget and goal != "reward" else {}),
+        # (The Trainer's own evaluation reads eight rows at once.)
+        **({"per_device_eval_batch_size": 1} if budget and goal != "reward" and (bits == 4 or 8 * int(s["max_length"]) * (2 if goal == "prefer" else 1) > budget) else {}),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
         # No kernels from Hugging Face: offline they fail to download and the
@@ -1002,9 +1063,11 @@ def main(job_path: str) -> None:
 
     callbacks = [Progress(job).callback()]
     loading = spread.OwnMemoryPeak().__enter__()
-    base_path = job["base"]["path"]
-    if start_from and start_from.get("method") == "full":
-        base_path = start_from["path"]
+    base_path = read_from
+    on = (start_from or {}).get("on")
+    if on:
+        say(f"{'on' if go_on_adapter else 'an adapter on top of'} the weights of {on['model']}, kept at 16 bits with the trained model, which is served on them")
+    elif start_from and start_from.get("method") == "full":
         say(f"going on from {start_from['model']}: every weight as it ended")
     if goal == "imitate":
         from trl import SFTConfig, SFTTrainer
@@ -1098,7 +1161,7 @@ def main(job_path: str) -> None:
             # weight at 16 bits): it is served so, and meets the bytes it
             # trained on.
             **({"experts_format": experts_format, "experts_alone": bool(shard)} if experts_four else {}),
-            "base": job["base"],
+            **base_record(job),
             "from": start_from["model"] if start_from else None,
             "data": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job["data"]],
             "eval": [{"file": Path(p).name, "sha256": sha256_file(p)} for p in job.get("eval") or []],

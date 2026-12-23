@@ -149,6 +149,16 @@ def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
     experts_four = False
     device_map = "sequential" if cuda else None
     dtype = torch.bfloat16 if cuda else torch.float32
+    # A checkpoint kept at 8 bits in blocks, wherever it is opened to 16 bits
+    # (below, for a model trained with its experts alone at 4 bits; by
+    # transformers itself on a GPU older than compute capability 8.9): each
+    # value with its own block's scale, as the trainer opened it
+    # (trainer/spread.py install_fp8_opening; what the second model's second
+    # pass over Train your AI session 30 left).
+    from trainer import spread
+
+    if spread.block_of(weights) is not None:
+        spread.install_fp8_opening(weights)
     if spec.get("quantize") == "4bit":
         # Only a mixture's experts at 4 bits, every other weight at 16:
         # a model trained at 4 bits across GPUs, held as the trainer held
@@ -168,12 +178,6 @@ def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
             opened = opened_config(config)
             if opened is not None:
                 four["quantization_config"] = opened
-                # Each value of a checkpoint kept at 8 bits in blocks opened
-                # with its own block's scale, as the trainer opened it
-                # (trainer/spread.py install_fp8_opening).
-                from trainer import spread
-
-                spread.install_fp8_opening(weights)
             if cuda:
                 device_map = alone_device_map(weights)
             dtype = torch.bfloat16
@@ -234,7 +238,10 @@ class Served:
         if not cuda and os.environ.get("AGENTGATES_ALLOW_CPU") != "1":
             raise RuntimeError("this machine's GPUs are not visible to the serving process, so nothing is served")
         self.method = spec["method"]
-        weights = spec["base"]["path"] if self.method in ("lora", "base") else spec["path"]
+        # An adapter trained on top of a model trained in full is served on
+        # that model's weights ("weights", the folder the door names), never
+        # the base's.
+        weights = spec.get("weights") or (spec["base"]["path"] if self.method in ("lora", "base") else spec["path"])
         started = time.time()
         # A machine that serves renters loads safetensors alone (door/serving.py
         # checked the files before this process started).
@@ -298,7 +305,7 @@ class Served:
         self.thinking = bool(spec.get("thinking"))
         n = torch.cuda.device_count() if cuda else 0
         self.where = f"{n}x {torch.cuda.get_device_name(0)}" if n else "cpu"
-        say(f"loaded {spec['model']} ({self.method}{', on ' + spec['base']['id'] if spec.get('base') and self.method == 'lora' else ''}) "
+        say(f"loaded {spec['model']} ({self.method}{', on ' + (spec.get('on') or spec['base']['id']) if spec.get('base') and self.method == 'lora' else ''}) "
             f"in {time.time() - started:.1f} s on {self.where}; it reads up to {self.context} tokens")
 
     def memory_gb(self) -> float | None:

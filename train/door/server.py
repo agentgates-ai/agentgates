@@ -1063,12 +1063,12 @@ class Handler(BaseHTTPRequestHandler):
         # opened anew under its name: its listing's fingerprint is taken when
         # serving starts, and an adapter's files are read minutes later (a
         # second model's review of session 18, finding 4).
-        if len(seg) >= 2 and method in ("DELETE", "PUT", "POST") and d.serving.busy() == seg[1] and seg[2:] not in (["store"],):
+        if len(seg) >= 2 and method in ("DELETE", "PUT", "POST") and d.serving.holds(seg[1]) and seg[2:] not in (["store"],):
             return self.refuse(409, f"{seg[1]} is served: stop serving it first (DELETE /serve)", "serving")
         if len(seg) == 2 and method == "DELETE":
             return self.send_json(200, {"deleted": d.sealed.delete(seg[1])})
         if len(seg) == 3 and method == "POST" and seg[2] == "open":
-            return self.send_json(202, {"opened": d.sealed.open(seg[1], self.json_of(self.read_json_body()))})
+            return self.send_json(202, {"opened": d.sealed.open(seg[1], self.json_of(self.read_json_body()), lambda m: d.serving.holds(m) or d.jobs.reads(m) is not None)})
         if len(seg) == 3 and method == "POST" and seg[2] == "store":
             return self.send_json(202, {"keep": d.store_model(seg[1])})
         if len(seg) == 3 and method == "POST" and seg[2] == "fetch":
@@ -1093,8 +1093,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(seg) == 2 and method == "GET":
             return self.send_json(200, {"opened": d.sealed.opened(seg[1])})
         if len(seg) == 2 and method == "DELETE":
-            if d.serving.busy() == seg[1]:
+            if d.serving.holds(seg[1]):
                 return self.refuse(409, f"{seg[1]} is served: stop serving it first (DELETE /serve)", "serving")
+            if d.jobs.reads(seg[1]):
+                return self.refuse(409, f"job {d.jobs.reads(seg[1])} goes on from {seg[1]}: it is deleted once the job ends", "busy")
             return self.send_json(200, {"deleted": d.sealed.close(seg[1])})
         return self.refuse(404, "opened models: GET /opened, GET|DELETE /opened/<model>", "not_found")
 

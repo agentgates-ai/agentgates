@@ -267,7 +267,10 @@ class Served:
         self.api = api
         self.spec = spec
         self.method = spec["method"]
-        weights = spec["base"]["path"] if self.method in ("lora", "base") else spec["path"]
+        # An adapter trained on top of a model trained in full is served on
+        # that model's weights ("weights", the folder the door names), never
+        # the base's.
+        weights = spec.get("weights") or (spec["base"]["path"] if self.method in ("lora", "base") else spec["path"])
         self.weights = weights
         config = AutoConfig.from_pretrained(weights, trust_remote_code=False)
         text = getattr(config, "text_config", None) or config
@@ -719,6 +722,9 @@ def check() -> int:
         loader = fourbit_engine.registered()
         if loader != "FourBitExpertsLoader":
             raise RuntimeError(f"the bitsandbytes load format is read by {loader}, not the image's own loader")
+        wrong = fourbit_engine.reads_at_16()
+        if wrong:
+            raise RuntimeError(wrong)
         four_bits = f"{get_quantization_config('bitsandbytes').__name__}, vllm-bnb-plugin {installed('vllm-bnb-plugin')}, {loader}"
     except Exception as err:  # noqa: BLE001 - said, and the build stops
         print(json.dumps({"ok": False, "fourBits": f"{type(err).__name__}: {str(err)[:300]}"}))
