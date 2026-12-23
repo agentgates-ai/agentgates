@@ -414,7 +414,7 @@ class OpenTests(Case):
         total = 34_000_000_000
         size = 15_000_000_000
         held = lambda: sum(1 for m in (A, B, C) if self.door.sealed.opened_dir(m).is_dir())  # noqa: E731
-        with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size)):
+        with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size, total=total)):
             self.assertEqual(self.grant(A, size)["state"], "opened")
             at = self.door.sealed.opened(A)["openedAt"]
             self.assertEqual(self.grant(B, size)["state"], "opened")

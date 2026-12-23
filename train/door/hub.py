@@ -51,10 +51,11 @@ FULL_ROOM = 8.0
 # and Adam's two means, each at 32 bits), so the rows of a step are counted
 # beside it (token_bytes): until Train your AI session 31 they were not, and
 # Qwen3 4B on an 80 GB card was planned with room for 7,135 tokens a step
-# where its default step reads 8,192. The preference goal also holds a second
-# copy of the model at 32 bits, the one its answers are compared with (TRL's
-# reference model, dpo_trainer.py): twice the 16-bit size more. A GPU holds
-# a row of at least FULL_MIN_TOKENS, or the model does not fit it.
+# where its default step reads 8,192. A job that compares its answers with
+# the model's as it began (second_copy) also holds a second copy of it at 32
+# bits (TRL's reference model, dpo_trainer.py and grpo_trainer.py): twice the
+# 16-bit size more. A GPU holds a row of at least FULL_MIN_TOKENS, or the
+# model does not fit it.
 FULL_COPY = 2.0
 FULL_MIN_TOKENS = 1024
 # Spread across GPUs, each also holds the layer being worked on, in full,
@@ -556,18 +557,26 @@ def four_bit_bytes(entry: dict) -> int:
     return int(params * FOUR_BIT_BYTES)
 
 
-def full_need(entry: dict, goal: str | None = None) -> float:
-    """The GPU memory every weight trained needs beside its rows."""
-    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if goal == "prefer" else 0.0))
+def second_copy(goal: str | None, settings: dict | None) -> bool:
+    """Whether a job that trains every weight holds a second copy of the
+    model beside the one it trains: "prefer" always, "reward" when its
+    settings give it a "beta" above zero (its default is zero)."""
+    return goal == "prefer" or (goal == "reward" and float((settings or {}).get("beta") or 0) > 0)
 
 
-def full_plan(entry: dict, gpus_gb: list[float], goal: str | None = None) -> dict | None:
+def full_need(entry: dict, copy: bool = False) -> float:
+    """The GPU memory every weight trained needs beside its rows (`copy`:
+    second_copy)."""
+    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0))
+
+
+def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False) -> dict | None:
     """Every weight trained, on one GPU or as a copy on each, or None when a
     GPU does not hold it with a row of FULL_MIN_TOKENS. `tokens`: about how
     many a step holds on each GPU, all its rows together."""
     if not gpus_gb:
         return None
-    need = full_need(entry, goal)
+    need = full_need(entry, copy)
     tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
     if tokens < FULL_MIN_TOKENS:
         return None
@@ -575,7 +584,7 @@ def full_plan(entry: dict, gpus_gb: list[float], goal: str | None = None) -> dic
     return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
 
 
-def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, goal: str | None = None) -> dict | None:
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False) -> dict | None:
     """How a model trains on a machine with these GPUs (each one's memory in
     GB), or None when it does not fit:
 
@@ -593,10 +602,10 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int 
     each GPU's share of the weights with the same room, plus two layers in
     full); the first run of each size on its machine is what proves it.
     `bits` 16 never reads the weights at 4 bits, 4 always does, None does
-    when nothing at full width fits. `goal`: what the job trains with, where
-    it is known ("prefer" holds a second copy when every weight trains)."""
+    when nothing at full width fits. `copy`: a job that trains every weight
+    and holds a second copy of the model (second_copy)."""
     if method == "full":
-        return full_plan(entry, gpus_gb, goal) if bits != 4 else None
+        return full_plan(entry, gpus_gb, copy) if bits != 4 else None
     if bits == 4:
         return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
     plan = _plan_full_width(entry, gpus_gb)

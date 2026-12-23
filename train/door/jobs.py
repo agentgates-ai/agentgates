@@ -415,7 +415,8 @@ class Jobs:
             if listed and bits != 4:
                 return copies
             raise JobError(f"this machine's GPUs did not say their memory, so whether {base} fits is unknown", 409, "gpu_unknown")
-        plan = hub.plan_for(entry, sizes, method, bits, goal)
+        copy = method == "full" and hub.second_copy(goal, settings)
+        plan = hub.plan_for(entry, sizes, method, bits, copy)
         if plan is not None:
             return plan
         need = hub.train_bytes(entry) * hub.LORA_ROOM / 1e9
@@ -429,9 +430,9 @@ class Jobs:
             raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens{spread_words}, more than this machine holds ({have}): "
                            "a machine with a larger GPU, or more of them, trains it", code="does_not_fit")
         if method == "full":
-            need = (hub.full_need(entry, goal) + hub.FULL_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
-            copy = " on pairs of answers, a second copy of the model to compare them with included" if goal == "prefer" else ""
-            raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train{copy}, more than this machine holds ({have}): '
+            need = (hub.full_need(entry, copy) + hub.FULL_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
+            beside = f', the second copy of the model that "{goal}"{" with a beta" if goal == "reward" else ""} compares its answers with included' if copy else ""
+            raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train{beside}, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
         four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits and rows of {hub.FOUR_BIT_MIN_TOKENS} tokens ("bits": 4)'
         raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "

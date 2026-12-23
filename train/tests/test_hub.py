@@ -165,13 +165,16 @@ class HubTests(unittest.TestCase):
         # session 31: Qwen3 4B was planned on 80 GB with room for neither).
         qwen4 = {"params": 4_022_468_096, "architecture": "Qwen3ForCausalLM", "layers": 36, "hidden": 2560, "vocab": 151_936}
         self.assertEqual(hub.plan_for(qwen4, [80], "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912})
-        self.assertIsNone(hub.plan_for(qwen4, [80], "full", goal="prefer"))
-        self.assertEqual(hub.plan_for(qwen4, [96], "full", goal="prefer"), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 6912})
-        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full", goal="reward"), {"parallel": "replica", "gpus": 4, "perGpuGb": 64.4, "tokens": 14336})
+        self.assertIsNone(hub.plan_for(qwen4, [80], "full", copy=True))
+        self.assertEqual(hub.plan_for(qwen4, [96], "full", copy=True), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 6912})
+        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full"), {"parallel": "replica", "gpus": 4, "perGpuGb": 64.4, "tokens": 14336})
+        # Which jobs hold one: TRL's reference model, where every weight trains.
+        self.assertEqual([hub.second_copy(g, s) for g, s in (("prefer", {}), ("reward", {}), ("reward", {"beta": 0.04}), ("reward", {"beta": 0}), ("imitate", {"beta": 1}), (None, None))],
+                         [True, False, True, False, False, False])
         # Its weights alone fit 65 GB: a row does not.
         self.assertIsNone(hub.plan_for(qwen4, [65], "full"))
-        # An adapter's plan is as it was, whatever the goal.
-        self.assertEqual(hub.plan_for(qwen4, [80], goal="prefer"), {"parallel": "one", "gpus": 1, "perGpuGb": 10.1})
+        # An adapter's plan is as it was (its reference is the adapter off).
+        self.assertEqual(hub.plan_for(qwen4, [80]), {"parallel": "one", "gpus": 1, "perGpuGb": 10.1})
         self.assertIsNone(hub.plan_for(entry(8), [80], "full"))
         # Spread across GPUs: adapters alone, and only an architecture named
         # for it (every weight spread, or one with no layers named, never ran).
