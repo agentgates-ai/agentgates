@@ -177,6 +177,13 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.plan_for(qwen4, [80] * 2, "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 18176})
         self.assertIsNone(hub.plan_for(qwen4, [80] * 2, "full", copy=True))
         self.assertIsNone(hub.plan_for(qwen4, [], "full"))
+        # "gradient_checkpointing": false: every layer's work and each
+        # weight's 16-bit copy stay on the GPU. 80 and 96 GB hold no row of
+        # 4,096 tokens so; an H200 does, and a small model on a 24 GB card.
+        self.assertEqual([hub.plan_for(qwen4, [g], "full", kept=True) for g in (80, 96)], [None, None])
+        self.assertEqual(hub.plan_for(qwen4, [141], "full", kept=True), {"parallel": "one", "gpus": 1, "perGpuGb": 72.4, "tokens": 9728})
+        small = {"params": 751_632_384, "architecture": "Qwen3ForCausalLM", "layers": 28, "hidden": 1024, "vocab": 151_936}
+        self.assertEqual(hub.plan_for(small, [24], "full", kept=True)["tokens"], 4352)
         # Which jobs hold one: TRL's reference model, where every weight trains.
         self.assertEqual([hub.second_copy(g, s) for g, s in (("prefer", {}), ("reward", {}), ("reward", {"beta": 0.04}), ("reward", {"beta": 0}), ("imitate", {"beta": 1}), (None, None))],
                          [True, False, True, False, False, False])

@@ -978,7 +978,8 @@ def main(job_path: str) -> None:
             if "grad_accum" not in named:
                 s["grad_accum"] = 4
         # Settled now that a row's length is: before the passes are counted.
-        did = within_budget(goal, s, budget, bits, max((len(r["input_ids"]) for r in train), default=None)) if budget else None
+        # (A longer row is cut there: one of them made every step read one row.)
+        did = within_budget(goal, s, budget, bits, max((min(len(r["input_ids"]), cut_at) for r in train), default=None)) if budget else None
         if did:
             say(f"{how} {did}")
         if tools:
@@ -995,7 +996,8 @@ def main(job_path: str) -> None:
         if evals:
             evals, _ = preference_rows(evals, chat_path, int(s["max_length"]), "evaluate on", where=where_eval)
         if budget:
-            did = within_budget(goal, s, budget, bits, max((2 * (len(r["prompt_ids"]) + max(len(r["chosen_ids"]), len(r["rejected_ids"]))) for r in train), default=None))
+            longest = max((min(len(r["prompt_ids"]) + max(len(r["chosen_ids"]), len(r["rejected_ids"])), int(s["max_length"])) for r in train), default=None)
+            did = within_budget(goal, s, budget, bits, longest and 2 * longest)
             if did:
                 say(f"{how} {did}")
     if budget and goal == "reward":

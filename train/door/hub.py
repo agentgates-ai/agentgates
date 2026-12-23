@@ -58,6 +58,15 @@ FULL_ROOM = 8.0
 # model does not fit it.
 FULL_COPY = 2.0
 FULL_MIN_TOKENS = 1024
+# With "gradient_checkpointing": false every layer's work stays on the GPU for
+# the way back, where otherwise it is worked out again: about 72 bytes a token
+# for each number of a layer's width (its attention's and its feed-forward's,
+# at 16 and 32 bits), and the 16-bit copy each weight was read as. Planned
+# where a GPU holds a row of FULL_KEPT_TOKENS so (the goals' own max_length);
+# until Train your AI session 31 it was not counted, and such a job ran out
+# of memory at its first step.
+FULL_KEPT_TOKENS = 4096
+FULL_KEPT_BYTES = 72
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2
@@ -519,7 +528,7 @@ def token_bytes(entry: dict) -> int:
     return 12 * vocab + 4 * hidden * layers
 
 
-def full_token_bytes(entry: dict) -> int:
+def full_token_bytes(entry: dict, kept: bool = False) -> int:
     """The same where every weight trains: each layer's kept input at 32 bits
     (the weights are, so what goes from layer to layer is) and half as much
     again for the layer being worked on, and two bytes a word of the
@@ -528,9 +537,10 @@ def full_token_bytes(entry: dict) -> int:
     words at a time (trl/kernels/chunked_logprob.py), a room of its own that
     this more than covers from a few thousand tokens on. (The second model's
     review of Train your AI session 31: twelve bytes a word left out rows
-    that fit.)"""
+    that fit.) `kept`: every layer's work stays on the GPU
+    (FULL_KEPT_BYTES)."""
     vocab, layers, hidden = _shape(entry)
-    return 2 * vocab + 6 * hidden * layers
+    return 2 * vocab + (FULL_KEPT_BYTES if kept else 6) * hidden * layers
 
 
 def _shape(entry: dict) -> tuple[int, int, int]:
@@ -587,31 +597,33 @@ def second_copy(goal: str | None, settings: dict | None) -> bool:
     return goal == "prefer" or (goal == "reward" and float((settings or {}).get("beta") or 0) > 0)
 
 
-def full_need(entry: dict, copy: bool = False, gpus: int = 1) -> float:
+def full_need(entry: dict, copy: bool = False, gpus: int = 1, kept: bool = False) -> float:
     """The GPU memory every weight trained needs beside its rows, on each
     GPU (`copy`: second_copy). With a copy on each of several, every gradient
     is held twice, at 32 bits: the weight's own, and in the bucket PyTorch
     sends it to the others in (DistributedDataParallel's
     gradient_as_bucket_view, off in accelerate; transformers does not set
-    it)."""
-    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0) + (FULL_COPY if gpus > 1 else 0.0))
+    it). `kept`: the 16-bit copy each weight was read as stays too, with
+    every layer's work."""
+    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0) + (FULL_COPY if gpus > 1 else 0.0) + (1.0 if kept else 0.0))
 
 
-def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False) -> dict | None:
+def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False, kept: bool = False) -> dict | None:
     """Every weight trained: as a copy on each GPU, else on the first alone
     where one holds it and a copy on each would not (its gradients twice
     over: full_need), or None when no GPU holds it with a row of
-    FULL_MIN_TOKENS. `tokens`: about how many a step holds on each GPU, all
-    its rows together."""
+    FULL_MIN_TOKENS (FULL_KEPT_TOKENS where every layer's work is `kept`).
+    `tokens`: about how many a step holds on each GPU, all its rows
+    together."""
     for n in dict.fromkeys((len(gpus_gb), 1)) if gpus_gb else ():
-        need = full_need(entry, copy, n)
-        tokens = int((min(gpus_gb[:n]) * 1e9 - need) // full_token_bytes(entry))
-        if tokens >= FULL_MIN_TOKENS:
+        need = full_need(entry, copy, n, kept)
+        tokens = int((min(gpus_gb[:n]) * 1e9 - need) // full_token_bytes(entry, kept))
+        if tokens >= (FULL_KEPT_TOKENS if kept else FULL_MIN_TOKENS):
             return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
     return None
 
 
-def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False) -> dict | None:
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False, kept: bool = False) -> dict | None:
     """How a model trains on a machine with these GPUs (each one's memory in
     GB), or None when it does not fit:
 
@@ -630,9 +642,10 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int 
     full); the first run of each size on its machine is what proves it.
     `bits` 16 never reads the weights at 4 bits, 4 always does, None does
     when nothing at full width fits. `copy`: a job that trains every weight
-    and holds a second copy of the model (second_copy)."""
+    and holds a second copy of the model (second_copy); `kept`: one that
+    keeps every layer's work on the GPU (FULL_KEPT_TOKENS)."""
     if method == "full":
-        return full_plan(entry, gpus_gb, copy) if bits != 4 else None
+        return full_plan(entry, gpus_gb, copy, kept) if bits != 4 else None
     if bits == 4:
         return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
     plan = _plan_full_width(entry, gpus_gb)

@@ -376,13 +376,26 @@ class OnTopTests(Case):
             status, body = ask(settings={"method": "full"})
         self.assertEqual((status, body["code"]), (409, "disk_full"), body)
         self.assertIn("writes about 33 GB (the model at 32 bits, its encrypted copy, and a GB kept free)", body["error"])
-        # Checkpoints of every weight: three at once, 48 GB each.
-        with free(170):
+        # Checkpoints of every weight, 48 GB each: three at once before the
+        # oldest goes, and the trained model written once two are left.
+        with free(140):
             status, body = ask(settings={"method": "full", "save_every": 10})
         self.assertEqual((status, body["code"]), (409, "disk_full"), body)
-        self.assertIn('writes about 177 GB (the model at 32 bits, its encrypted copy, the three checkpoints "save_every" holds at once, and a GB kept free)', body["error"])
-        with free(180):
+        self.assertIn("writes about 144 GB (three checkpoints of every weight, before the oldest goes)", body["error"])
+        self.assertIn('leave "save_every" out, delete the output of a job', body["error"])
+        with free(150):
             self.assertEqual(ask(settings={"method": "full", "save_every": 10})[0], 200)
+        # As many as the steps make: one every 100 and one at the end.
+        with free(125):
+            status, body = ask(settings={"method": "full", "save_every": 100, "max_steps": 150})
+        self.assertEqual((status, body["code"]), (409, "disk_full"), body)
+        self.assertIn('writes about 129 GB (the model at 32 bits, its encrypted copy, the two checkpoints "save_every" keeps, and a GB kept free)', body["error"])
+        with free(130):
+            self.assertEqual(ask(settings={"method": "full", "save_every": 100, "max_steps": 150})[0], 200)
+        with free(82):
+            self.assertEqual(ask(settings={"method": "full", "save_every": 100, "max_steps": 100})[0], 200)
+        with free(80):
+            self.assertIn("writes about 81 GB (the model at 32 bits, its encrypted copy, a checkpoint of every weight, and a GB kept free)", ask(settings={"method": "full", "save_every": 100, "max_steps": 100})[1]["error"])
         with free(3):  # an adapter's checkpoints are small
             self.assertEqual(ask(settings={"save_every": 10})[0], 200)
         with free(3):
@@ -574,6 +587,19 @@ class OpenTests(Case):
             big = self.grant("m_" + "d" * 20, 4 * size)
             self.assertEqual(big["state"], "failed", big)
             self.assertEqual([self.door.sealed.opened(m)["state"] for m in (A, C)], ["opened", "opened"])
+
+    def test_one_taken_up_while_room_is_made_is_not_closed(self):
+        size = 50_000_000
+        total = (1 << 30) + 2 * size + 10_000_000
+        held = lambda: sum(1 for m in (A, B, C) if self.door.sealed.opened_dir(m).is_dir())  # noqa: E731
+        with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size, total=total)):
+            self.grant(A, size)
+            self.grant(B, size)
+            # A job starts on the oldest between the count and the closing.
+            asked = []
+            with mock.patch.object(self.door.jobs, "reads", side_effect=lambda m: (asked.append(m), "j_now" if m == A and asked.count(A) > 1 else None)[1]):
+                self.assertEqual(self.grant(C, size)["state"], "opened")
+            self.assertEqual([self.door.sealed.opened(m)["state"] for m in (A, B, C)], ["opened", "gone", "opened"])
 
     def test_one_whose_files_changed_since_it_was_opened_is_opened_anew(self):
         # Its owner's own code may have written over them, or moved them:

@@ -1087,21 +1087,25 @@ def check_file(goal: str, path: Path, sample: int | None = 200) -> int:
     return n
 
 
-def shortest_prompt(paths: list[Path], sample: int = 200) -> int:
-    """About the fewest tokens a reward prompt of these files holds (the
-    first `sample` rows of each): six characters a token, runs of spaces
-    counted as one, so fewer than a tokenizer makes of words or numbers. A
-    prompt said not to fit does not; the trainer counts each one exactly.
-    0 when none is read."""
+def shortest_prompt(paths: list[Path], fits: int) -> int:
+    """About the fewest tokens a reward prompt of these files holds, read
+    until one of `fits` or fewer is found: six characters a token, runs of
+    spaces counted as one, so fewer than a tokenizer makes of words or
+    numbers. Prompts said not to fit do not; the trainer counts each one
+    exactly. 0 when none is read, or where a row past those the check reads
+    does not parse (the job says that one, as it always did)."""
     fewest = None
     for path in paths:
-        for i, (_, row) in enumerate(read_rows(path)):
-            if i >= sample:
-                break
-            prompt = row.get("prompt")
-            text = prompt if isinstance(prompt, str) else "".join(str(m.get("content") or "") for m in prompt if isinstance(m, dict)) if isinstance(prompt, list) else ""
-            tokens = len(" ".join(text.split())) // 6
-            fewest = tokens if fewest is None else min(fewest, tokens)
+        try:
+            for _, row in read_rows(path):
+                prompt = row.get("prompt") if isinstance(row, dict) else None
+                text = prompt if isinstance(prompt, str) else "".join(str(m.get("content") or "") for m in prompt if isinstance(m, dict)) if isinstance(prompt, list) else ""
+                tokens = len(" ".join(text.split())) // 6
+                fewest = tokens if fewest is None else min(fewest, tokens)
+                if fewest <= fits:
+                    return fewest
+        except (RowError, ValueError, UnicodeDecodeError):
+            return 0
     return fewest or 0
 
 

@@ -1637,6 +1637,19 @@ class DoorTests(DoorCase):
         self.assertIn("8 answers of up to 512 tokens a step, each beside a prompt of about 2199 tokens or more", body["error"])
         self.put_file("mixed.jsonl", long_ask + b'{"prompt":"a","outcomes":{"long":1,"flat":0}}\n')
         self.assertEqual(ask("reward", "mixed.jsonl")[0], 200)
+        # Past the 200 rows the check reads too; and a line there that does
+        # not parse is the job's to say, as for every goal.
+        self.put_file("late.jsonl", long_ask * 201 + b'{"prompt":"a","outcomes":{"long":1,"flat":0}}\n')
+        self.assertEqual(ask("reward", "late.jsonl")[0], 200)
+        self.put_file("broken.jsonl", long_ask * 200 + b"not json\n")
+        self.assertEqual(ask("reward", "broken.jsonl")[0], 200)
+        # Every layer's work kept on the GPU: no room for a row here.
+        status, body = ask("imitate", "train.jsonl", gradient_checkpointing=False)
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+        self.assertIn('leaves no room for a row of 4096 tokens. Leave "gradient_checkpointing" out, or true', body["error"])
+        self.door.jobs.gpus = [{"name": "NVIDIA H200", "memoryGb": 141}]
+        self.assertEqual(ask("imitate", "train.jsonl", gradient_checkpointing=False)[1]["job"]["parallel"]["tokens"], 9728)
+        self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
         self.assertEqual(ask("reward", "long.jsonl", generations=4)[0], 200)
         # Two of that GPU: a copy on each would hold every gradient twice, so
         # the first trains it alone, one process on it.

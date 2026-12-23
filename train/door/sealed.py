@@ -325,6 +325,8 @@ class Sealed:
             if shutil.disk_usage(self.opened_files).free >= need:
                 return
             other = p.stem
+            if in_use(other):
+                continue  # (taken up since they were listed)
             shutil.rmtree(self.opened_dir(other), ignore_errors=True)
             write_json(p, {**(read_json(p) or {}), "state": "gone", "error": f"closed to make room for {model}: load it again (agentgates train load {other})"})
 
