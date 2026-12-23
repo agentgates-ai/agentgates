@@ -709,9 +709,10 @@ def on_top_of_full(work: Path, catalog: Path, client: Client, models: list[str],
     second, two = start_door(work, "data-ontop", catalog)
     _, rent = start_door(work, "data-ontop-rent", catalog, rent=True)
     memory = Path("/dev/shm") / "smoke-data-ontop"
+    # (None on the machine that serves renters: the job asked there would run,
+    # and a machine trains or serves, one at a time.)
     for data in data_for().items():
         two.put(*data)
-        rent.put(*data)
     for model in models:
         t = time.time()
         say = lambda words: failures.append(f"{model} on top of a model trained in full: {words}")  # noqa: B023,E731
