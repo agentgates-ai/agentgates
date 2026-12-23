@@ -421,6 +421,9 @@ class Jobs:
             raise JobError(f"this machine's GPUs did not say their memory, so whether {base} fits is unknown", 409, "gpu_unknown")
         copy = method == "full" and hub.second_copy(goal, settings)
         kept = method == "full" and settings.get("gradient_checkpointing") is False
+        if kept and entry.get("moe"):
+            # (More than a dense layer's: every expert's own is kept.)
+            raise JobError(f'{base} is a mixture of experts: every weight of it trains with each layer\'s work worked out again on the way back. Leave "gradient_checkpointing" out, or true', code="bad_setting")
         plan = hub.plan_for(entry, sizes, method, bits, copy, kept)
         if plan is not None:
             return plan
@@ -455,13 +458,18 @@ class Jobs:
         step): a pair of answers is two rows, the reward goal writes
         `generations` answers of `max_completion_length` a step, a prompt of
         at least 128 tokens beside each, or as many as the shortest one of
-        `files` holds: where even that one does not fit, no prompt is left to
-        train on (longer ones are left out and said)."""
+        `files` holds: where even that one does not fit, or is longer than
+        the "max_length" the settings name, no prompt is left to train on
+        (longer ones are left out and said)."""
         if goal == "reward":
             gens = int(settings.get("generations", 8))
             answer = int(settings.get("max_completion_length", 512))
             room = tokens // gens - answer  # a prompt's (trainer/run.py)
-            shortest = rows.shortest_prompt(files, room) if room >= 128 else 0
+            asked = int(settings.get("max_length") or room)
+            shortest = rows.shortest_prompt(files, min(room, asked)) if room >= 128 else 0
+            if asked < shortest <= room:
+                raise JobError(f'"max_length" {asked} leaves out every prompt: the shortest is about {shortest} tokens. Raise it, or leave it out: {how} this machine\'s GPU holds '
+                               f'a prompt of about {room} beside {gens} answers of up to {answer}', 409, "rows_too_long")
             if room < max(128, shortest):
                 beside = f", each beside a prompt of about {shortest} tokens or more" if shortest > 128 else ""
                 raise JobError(f'{how} this machine\'s GPU holds about {tokens} tokens a step beside {base}\'s weights, and the reward goal writes '

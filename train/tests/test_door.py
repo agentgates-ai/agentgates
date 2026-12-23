@@ -1113,6 +1113,22 @@ class TrainerPlanTests(unittest.TestCase):
         self.assertEqual(after("prefer", 7000, longest=1800, batch_size=2, grad_accum=4, max_length=4096), (2, 4, None))
         self.assertEqual(after("imitate", 7000, 4, longest=100, batch_size=2, grad_accum=8, max_length=4096), (1, 16, "one row a step, 16 gathered"))
 
+    def test_a_reward_prompt_is_as_long_as_the_gpu_has_room_for_unless_the_settings_say(self):
+        limit = self.trainer.reward_prompt_limit
+        s = {"generations": 4, "max_completion_length": 512, "max_length": 2048}  # (the goal's default)
+        self.assertEqual(limit(s, {}, 18176), 4032)
+        self.assertEqual(limit(s, {"max_length": 3000}, 18176), 3000)
+        self.assertEqual(limit(s, {"max_length": 9000}, 18176), 4032, "never past the GPU's room")
+        self.assertEqual(limit({**s, "generations": 8}, {}, 18176), 1760)
+        self.assertEqual(limit({**s, "generations": 8}, {}, 4096), 64, "the door refuses this one")
+        # Counted by the model's own tokenizer: here one token a word.
+        words = lambda text, add_special_tokens: {"input_ids": text.split()}  # noqa: E731
+        stand_in = unittest.mock.Mock(AutoTokenizer=unittest.mock.Mock(from_pretrained=lambda path, trust_remote_code: words))
+        with unittest.mock.patch.dict(sys.modules, {"transformers": stand_in}):
+            rows = [{"prompt": "a " * 10}, {"prompt": [{"role": "user", "content": "b " * 30}]}, {"prompt": "c " * 50}]
+            self.assertEqual(self.trainer.fit_rows(rows, "x", 46), (rows[:2], 1, 46))
+            self.assertEqual(self.trainer.fit_rows(rows, "x", 20), ([], 3, 0))
+
     def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
         steps = self.trainer.planned_steps
         self.assertEqual(steps("imitate", 84, {"batch_size": 1, "grad_accum": 4, "epochs": 3}), 63)
@@ -1648,9 +1664,21 @@ class DoorTests(DoorCase):
         self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
         self.assertIn('leaves no room for a row of 4096 tokens. Leave "gradient_checkpointing" out, or true', body["error"])
         self.door.jobs.gpus = [{"name": "NVIDIA H200", "memoryGb": 141}]
-        self.assertEqual(ask("imitate", "train.jsonl", gradient_checkpointing=False)[1]["job"]["parallel"]["tokens"], 9728)
+        self.assertEqual(ask("imitate", "train.jsonl", gradient_checkpointing=False)[1]["job"]["parallel"]["tokens"], 7424)
+        catalog["models"][0]["moe"] = True
+        status, body = ask("imitate", "train.jsonl", gradient_checkpointing=False)
+        self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
+        self.assertIn("is a mixture of experts: every weight of it trains with each layer's work worked out again", body["error"])
+        self.assertEqual(ask("imitate", "train.jsonl")[0], 200)
+        catalog["models"][0]["moe"] = False
         self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
+        # Fewer answers leave these prompts room, and nothing else holds them
+        # shorter (the trainer's reward_prompt_limit), unless the settings do.
         self.assertEqual(ask("reward", "long.jsonl", generations=4)[0], 200)
+        status, body = ask("reward", "long.jsonl", generations=4, max_length=2000)
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        self.assertIn('"max_length" 2000 leaves out every prompt: the shortest is about 2199 tokens. Raise it, or leave it out: with every weight trained this machine\'s GPU holds a prompt of about 4032 beside 4 answers of up to 512', body["error"])
+        self.assertEqual(ask("reward", "mixed.jsonl", generations=4, max_length=2000)[0], 200)
         # Two of that GPU: a copy on each would hold every gradient twice, so
         # the first trains it alone, one process on it.
         self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}] * 2

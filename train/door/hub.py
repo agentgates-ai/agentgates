@@ -59,14 +59,16 @@ FULL_ROOM = 8.0
 FULL_COPY = 2.0
 FULL_MIN_TOKENS = 1024
 # With "gradient_checkpointing": false every layer's work stays on the GPU for
-# the way back, where otherwise it is worked out again: about 72 bytes a token
-# for each number of a layer's width (its attention's and its feed-forward's,
-# at 16 and 32 bits), and the 16-bit copy each weight was read as. Planned
-# where a GPU holds a row of FULL_KEPT_TOKENS so (the goals' own max_length);
-# until Train your AI session 31 it was not counted, and such a job ran out
-# of memory at its first step.
+# the way back, where otherwise it is worked out again: about 88 bytes a token
+# for each number of Qwen3 4B's width in a step of rows of several lengths
+# (its attention's and its feed-forward's, at 16 and 32 bits), counted as 96,
+# and the 16-bit copy each weight was read as. Worked out from the libraries'
+# sources, never measured. Planned where a GPU holds a row of FULL_KEPT_TOKENS
+# so (the goals' own max_length), and never for a mixture of experts, which
+# keeps more (door/jobs.py); until Train your AI session 31 it was not
+# counted, and such a job ran out of memory at its first step.
 FULL_KEPT_TOKENS = 4096
-FULL_KEPT_BYTES = 72
+FULL_KEPT_BYTES = 96
 # Spread across GPUs, each also holds the layer being worked on, in full,
 # and the next one fetched ahead.
 LAYERS_HELD = 2

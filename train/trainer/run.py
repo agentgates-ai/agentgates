@@ -542,10 +542,21 @@ def served_dpo_trainer():
     return ServedDPOTrainer
 
 
-def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int]:
+def reward_prompt_limit(s: dict, named: dict, budget: int) -> int:
+    """The most tokens a reward prompt may hold where a step has room for
+    `budget`: what is left of it for one prompt beside its answers, or the
+    "max_length" the job's own settings name where that is less. The goal's
+    default holds none shorter: GRPO takes no such length, and prompts over
+    2,048 tokens that fit were left out for it (the second model's review of
+    Train your AI session 31)."""
+    room = budget // max(1, int(s["generations"])) - int(s["max_completion_length"])
+    return max(64, min(room, int(named["max_length"])) if named.get("max_length") else room)
+
+
+def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int, int]:
     """Reward rows whose prompt fits `limit` tokens (the base model's own
     tokenizer, its messages counted by their words and a few tokens more),
-    and how many were left out."""
+    how many were left out, and the longest one kept."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
@@ -554,8 +565,9 @@ def fit_rows(rows: list[dict], path: str, limit: int) -> tuple[list[dict], int]:
         p = r.get("prompt", "")
         return p if isinstance(p, str) else "\n".join(str(m.get("content") or "") for m in p if isinstance(m, dict))
 
-    kept = [r for r in rows if len(tok(text_of(r), add_special_tokens=False)["input_ids"]) + 16 <= limit]
-    return kept, len(rows) - len(kept)
+    held = [(r, len(tok(text_of(r), add_special_tokens=False)["input_ids"]) + 16) for r in rows]
+    kept = [(r, n) for r, n in held if n <= limit]
+    return [r for r, _ in kept], len(rows) - len(kept), max((n for _, n in kept), default=0)
 
 
 def reward_writer(path: str) -> tuple[bool, object, str | None]:
@@ -926,15 +938,11 @@ def main(job_path: str) -> None:
         # The GPU's room beside the weights is one row's at 4 bits (the
         # second model's review of session 21). A pair of answers is two
         # rows; the reward goal writes `generations` answers a step.
-        per_row = budget // 2 if goal == "prefer" else budget
         if goal == "reward":
-            per_row = budget // max(1, int(s["generations"])) - int(s["max_completion_length"])
-        if goal != "imitate" and int(s["max_length"]) > per_row:
-            s["max_length"] = max(64, per_row)
+            s["max_length"] = reward_prompt_limit(s, job.get("settings", {}), budget)
+        elif goal == "prefer" and int(s["max_length"]) > budget // 2:
+            s["max_length"] = max(64, budget // 2)
             say(f"{how} this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
-        did = within_budget(goal, s, budget, bits) if goal == "reward" else None
-        if did:
-            say(f"{how} {did}")
     if goal == "imitate":
         named = job.get("settings", {})
         # The training rows alone decide the job's settings (a chat with
@@ -1001,13 +1009,20 @@ def main(job_path: str) -> None:
             if did:
                 say(f"{how} {did}")
     if budget and goal == "reward":
-        train, over = fit_rows(train, job["base"]["path"], int(s["max_length"]))
+        # Whose limit it is: the settings' own "max_length", or the GPU's.
+        asked = reward_prompt_limit(s, {}, budget) > int(s["max_length"])
+        train, over, longest = fit_rows(train, job["base"]["path"], int(s["max_length"]))
         if evals:
-            evals, _ = fit_rows(evals, job["base"]["path"], int(s["max_length"]))
+            evals, _, _ = fit_rows(evals, job["base"]["path"], int(s["max_length"]))
         if over:
-            say(f"{how} a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
+            say(f"\"max_length\" is {s['max_length']}: {over} longer prompts were left out (a higher one keeps them)" if asked else
+                f"{how} a prompt of about {s['max_length']} tokens fits beside {s['generations']} answers: {over} longer were left out")
         if not train:
-            raise SystemExit(f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers {how} on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
+            raise SystemExit(f"no prompt fits \"max_length\" {s['max_length']}: raise it in the settings" if asked else
+                             f"no prompt fits {s['max_length']} tokens beside {s['generations']} answers {how} on this GPU: fewer generations, shorter answers, or a machine with a larger GPU")
+        did = within_budget(goal, s, budget, bits, longest)
+        if did:
+            say(f"{how} {did}")
     what = {"imitate": "examples", "prefer": "pairs"}.get(goal, "rows")
     say(f"{len(train)} {what} to train on" + (f", {len(evals)} to evaluate on" if evals else ""))
     # A short run with a warm-up spends its first step at a learning rate of
