@@ -162,6 +162,10 @@ class Jobs:
         self.grant = grant  # () -> the grant header text, or None
         self.gpus = gpus
         self.trainer = trainer
+        # How many bytes of earlier models are still on their way to storage,
+        # or None where a model encrypted here does not go there by itself
+        # (the door says: the owner's computer gave it no store grant).
+        self.to_store = lambda: None
         # The step that keeps the weights an adapter trains on, when they are
         # a model's of the owner's own (a test's stand-in when it names one).
         self.keeper: list[str] | None = None
@@ -349,7 +353,7 @@ class Jobs:
                 raise JobError(f'{start_from["model"]} is an adapter: it goes on as an adapter (leave out "method", or "lora")', code="bad_setting")
             if start_from["method"] != "lora" and settings.get("method", "lora") == "lora":
                 # An adapter on top of a model trained in full.
-                start_from["on"] = {"model": start_from["model"], "path": start_from["path"]}
+                start_from["on"] = {"model": start_from["model"], "path": start_from["path"], "opened": start_from["model"]}
         if entry is not None and entry.get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
         parallel = self._parallel_for(base, entry, settings, goal) if goal != "code" and entry is not None and self.gpus else None
@@ -361,9 +365,10 @@ class Jobs:
                            "every layer of the model from every GPU: train it here with imitate or prefer, or with reward on a machine whose GPU holds it",
                            code="reward_spread")
         if entry is not None:
-            self._room_for(base, entry, settings, start_from)
+            self._room_for(base, entry, settings if goal != "code" else {}, start_from if goal != "code" else None, bool(seal_to))
         if parallel and parallel.get("tokens"):
-            self._rows_fit(base, goal, settings, int(parallel["tokens"]), "at 4 bits" if parallel.get("bits") == 4 else "with every weight trained")
+            self._rows_fit(base, goal, settings, int(parallel["tokens"]), "at 4 bits" if parallel.get("bits") == 4 else "with every weight trained",
+                           rows.shortest_prompt([self.files.path(n) for n in names]) if goal == "reward" else 0)
         if parallel and parallel.get("bits") == 4 and entry is not None and entry.get("moe") and settings.get("gradient_checkpointing") is False:
             # Each layer's experts are read back to 16 bits as it computes;
             # without its activations worked out again on the way back, every
@@ -430,8 +435,9 @@ class Jobs:
             raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens{spread_words}, more than this machine holds ({have}): "
                            "a machine with a larger GPU, or more of them, trains it", code="does_not_fit")
         if method == "full":
-            need = (hub.full_need(entry, copy, n) + hub.FULL_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
-            each = " on each GPU" if n > 1 else ""
+            # (One GPU's: a copy on each of several needs more.)
+            need = (hub.full_need(entry, copy) + hub.FULL_MIN_TOKENS * hub.full_token_bytes(entry)) / 1e9
+            each = " on one GPU" if n > 1 else ""
             beside = f', the second copy of the model that "{goal}"{" with a beta" if goal == "reward" else ""} compares its answers with included' if copy else ""
             raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory{each} to train{beside}, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
@@ -440,18 +446,21 @@ class Jobs:
                        "a machine with more GPUs, or larger ones, trains it", code="does_not_fit")
 
     @staticmethod
-    def _rows_fit(base: str, goal: str, settings: dict, tokens: int, how: str = "at 4 bits") -> None:
+    def _rows_fit(base: str, goal: str, settings: dict, tokens: int, how: str = "at 4 bits", shortest: int = 0) -> None:
         """JobError when a step at 4 bits, or with every weight trained
         (`how`), holds more than the GPU's room for rows (`tokens`, one row a
         step): a pair of answers is two rows, the reward goal writes
         `generations` answers of `max_completion_length` a step, a prompt of
-        at least 128 tokens beside them."""
+        at least 128 tokens beside each, or as many as its shortest one holds
+        (`shortest`: where even that one does not fit, no prompt is left to
+        train on; longer ones are left out and said)."""
         if goal == "reward":
             gens = int(settings.get("generations", 8))
             answer = int(settings.get("max_completion_length", 512))
-            if gens * (answer + 128) > tokens:
+            if gens * (answer + max(128, shortest)) > tokens:
+                beside = f", each beside a prompt of about {shortest} tokens or more" if shortest > 128 else ""
                 raise JobError(f'{how} this machine\'s GPU holds about {tokens} tokens a step beside {base}\'s weights, and the reward goal writes '
-                               f'{gens} answers of up to {answer} tokens a step: fewer "generations", a shorter "max_completion_length", or a machine with a larger GPU', 409, "rows_too_long")
+                               f'{gens} answers of up to {answer} tokens a step{beside}: fewer "generations", a shorter "max_completion_length", or a machine with a larger GPU', 409, "rows_too_long")
             return
         per_row = tokens // 2 if goal == "prefer" else tokens
         if int(settings.get("max_length", 0)) > per_row:
@@ -459,14 +468,18 @@ class Jobs:
             raise JobError(f'{how} this machine\'s GPU holds about {tokens} tokens a step beside {base}\'s weights ({what} of about {per_row}), and "max_length" asks '
                            f'{settings["max_length"]}: a machine with a larger GPU trains such rows', 409, "rows_too_long")
 
-    def _room_for(self, base: str, entry: dict, settings: dict, start_from: dict | None = None) -> None:
+    def _room_for(self, base: str, entry: dict, settings: dict, start_from: dict | None = None, seals: bool = False) -> None:
         """JobError when the base model still to be fetched is more than this
         machine may move (a plain machine's data cap) or hold (its disk, with
         room for what training writes): said before the job starts, never
         after hours of it (the second model's review of session 21, finding
         2: read at 4 bits, a model's files are about three times what the GPU
         holds). What training writes is counted with nothing left to fetch
-        too: a machine that goes on from a model holds its base already."""
+        too: a machine that goes on from a model holds its base already. And
+        what storing the trained model moves through a plain machine (`seals`:
+        it is encrypted, and goes to storage by itself where the owner's
+        computer lets it): past its allowance the machine takes no call for
+        the rest of its paid time."""
         try:
             missing = self.models._missing(entry)
         except (OSError, KeyError, TypeError):
@@ -476,27 +489,46 @@ class Jobs:
         # byte through the door): a twentieth of the cap, two GB at most.
         if missing > 0 and meter is not None and meter.sync() + missing + min(2_000_000_000, meter.cap // 20) > meter.cap:
             raise JobError(f"{base}'s files are {missing / 1e9:.0f} GB to fetch, and " + meter.words(missing), 409, "data_cap")
+        at16 = hub.train_bytes(entry)
+        on = (start_from or {}).get("on")
+        full = settings.get("method") == "full"
+        # At 32 bits, or at 16 where that is more than a confidential
+        # machine opens (_opens_in_memory).
+        halved = full and 2 * at16 + OPEN_SPARE > OPENED_MAX
+        makes = (at16 if halved else 2 * at16) if full else at16 + 200_000_000 if on else 200_000_000
+        going = self.to_store() if meter is not None and seals and (full or on) else None
+        if going is not None:
+            moves = max(0, missing) + going + makes
+            if meter.sync() + moves + min(2_000_000_000, meter.cap // 20) > meter.cap:
+                holds = "every weight" if full else f"the weights of {on['model']} it trains on"
+                raise JobError(f"the model this job makes holds {holds}, about {makes / 1e9:.0f} GB, and sending it to storage once it is trained would take this machine past what it may move: "
+                               + meter.words(moves) + ', or leave "sealTo" out, and the model stays on this machine\'s disk alone', 409, "data_cap")
         # What training writes beside the model: an adapter, little; on top
         # of a model trained in full, that model's weights at 16 bits; every
         # weight trained, the model at 32 bits, twice that. Both are written
         # once more when the trained model is encrypted.
-        at16 = hub.train_bytes(entry)
-        on = (start_from or {}).get("on")
         writes, what = 2_000_000_000, ""
-        if settings.get("method") == "full":
-            writes, what = 4 * at16, " (the model at 32 bits, and its encrypted copy)"
+        if full:
+            # Kept at 16 bits, the most at once is the model at 32 with that
+            # copy beside it, before the one goes; else the model and its
+            # encrypted copy, which asks for a GB more than it writes
+            # (seal.py seal_output; an adapter's 2 GB above hold that GB).
+            writes = 3 * at16 if halved else 4 * at16 + OPEN_SPARE
+            parts = ["the model at 32 bits", "the copy at 16 it is kept as" if halved else "its encrypted copy"]
             if settings.get("save_every"):
                 # Each checkpoint holds the weights and Adam's two means at 32
                 # bits, six times the 16-bit size: two are kept, and a third
                 # is written before the oldest goes (trainer/run.py).
-                writes, what = writes + 3 * 6 * at16, ' (the model at 32 bits, its encrypted copy, and the three checkpoints "save_every" holds at once)'
+                writes += 3 * 6 * at16
+                parts.append('the three checkpoints "save_every" holds at once')
+            what = f" ({', '.join(parts)}{'' if halved else ', and a GB kept free'})"
         elif on:
             writes, what = 2 * at16 + 2_000_000_000, f" (the weights of {on['model']} it trains on, kept beside it at 16 bits, and their encrypted copy)"
         try:
             free = shutil.disk_usage(self.models.root).free
         except OSError:
             return
-        if missing + writes > free:
+        if max(0, missing) + writes > free:
             fetch = f"{base}'s files are {missing / 1e9:.0f} GB to fetch and training" if missing > 0 else "training"
             raise JobError(f"{fetch} writes about {writes / 1e9:.0f} GB{' more' if missing > 0 else ''}{what}, and this machine's disk has {free / 1e9:.0f} GB free: "
                            "delete the output of a job you no longer need there (agentgates train forget <job>), or train it on a machine with a larger disk", 409, "disk_full")
@@ -543,7 +575,7 @@ class Jobs:
                 # the base's folder for it.
                 on = {"model": None, "path": None, "why": str(err)}
             else:
-                on = {"model": under["model"], "path": str(under["path"])} if under else None
+                on = {"model": under["model"], "path": str(under["path"]), "opened": under["opened"]} if under else None
         return {"model": model, "path": str(folder), "method": method, "base": opened_base, "goal": state.get("goal") or record.get("goal"), "on": on}
 
     def _gpu_shape(self) -> str:
@@ -568,7 +600,7 @@ class Jobs:
         weights), or None: until it ends, the model stays opened here."""
         job_id = self.current()
         start = ((read_json(self.root / job_id / "status.json") or {}).get("from") or {}) if job_id else {}
-        return job_id if model in (start.get("model"), (start.get("on") or {}).get("model")) else None
+        return job_id if model in (start.get("model"), (start.get("on") or {}).get("opened")) else None
 
     def owner_code(self) -> dict | None:
         """When the owner's own code first ran on this machine, or None."""
@@ -674,7 +706,8 @@ class Jobs:
                              if plan.get("parallel") == "shard" else f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
                     self._log(job_id, where + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
                 elif plan.get("tokens"):
-                    self._log(job_id, f"every weight is trained, about {plan.get('perGpuGb')} GB on {'the GPU' if plan.get('gpus') == 1 else 'each GPU, a copy on each'} (an estimate), with room for about {plan['tokens']} tokens a step")
+                    where = "each GPU, a copy on each" if plan.get("gpus") != 1 else "the GPU" if len(self.gpus) == 1 else f"the first of its {len(self.gpus)} GPUs (a copy on each would not fit)"
+                    self._log(job_id, f"every weight is trained, about {plan.get('perGpuGb')} GB on {where} (an estimate), with room for about {plan['tokens']} tokens a step")
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:
@@ -803,7 +836,9 @@ class Jobs:
         if size + OPEN_SPARE <= OPENED_MAX:
             return
         words = f"{size / 1e9:.0f} GB at 32 bits, more than a confidential machine opens in its memory ({OPENED_MAX / 1e9:.0f} GB)"
-        self._set(job_id, phase="keeping the trained model at 16 bits")
+        # Trained: a restart from here on finds it done (_recover), its
+        # encryption to ask for again, never a failed job.
+        self._set(job_id, state="sealing", phase="keeping the trained model at 16 bits")
         kept = self.root / job_id / WEIGHTS
         code = self._keep_at_16(job_id, str(out_dir), stop)
         made = sorted(kept.glob("*.safetensors")) if code == 0 and not stop.is_set() else []
@@ -994,8 +1029,9 @@ class Jobs:
         if self.trainer:
             return [*self.trainer, job_json], str(folder), env
         runner = str(Path(__file__).resolve().parent.parent / "trainer" / "run.py")
-        if (job.get("parallel") or {}).get("bits") == 4 and (job.get("parallel") or {}).get("parallel") != "shard":
-            # Read at 4 bits, one GPU holds it: one process, on the first.
+        if (job.get("parallel") or {}).get("parallel") == "one":
+            # One GPU trains it (at 4 bits, or every weight where a copy on
+            # each does not fit): one process, on the first.
             if len(self.gpus) > 1:
                 env["CUDA_VISIBLE_DEVICES"] = "0"
             return [sys.executable, runner, job_json], str(folder), env
@@ -1017,7 +1053,7 @@ class Jobs:
             if status.get("state") not in END_STATES:
                 shutil.rmtree(d / WEIGHTS, ignore_errors=True)
             if status.get("state") == "sealing":
-                status.update(state="done", phase="done", ended=now_iso(), sealed=cut)
+                status.update(state="done", phase="done", ended=now_iso(), **({"sealed": cut} if status.get("sealTo") else {}))
                 write_json(d / "status.json", status)
             elif status.get("state") not in END_STATES:
                 status.update(state="failed", phase="failed", ended=now_iso(), error="the machine restarted while this job ran")

@@ -360,6 +360,7 @@ class Door:
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None, engine=engine)
         self.jobs.serving = self.serving.busy
         self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
+        self.jobs.to_store = self.to_store
         self.jobs.plain = self.plain
         self.jobs.rent = self.rent is not None
         self.jobs.owner_code_path = data_root / "door" / "owner-code.json"
@@ -429,6 +430,14 @@ class Door:
             states[model] = cur
             write_json(self.keep_path, states)
             return cur
+
+    def to_store(self) -> int | None:
+        """How many bytes of the models being stored are still to be sent, or
+        None where this machine holds no store grant and stores none."""
+        if self.store_grant() is None:
+            return None
+        return sum(max(0, int(s.get("total") or 0) - int(s.get("sent") or 0)) for m, s in self.keep_states().items()
+                   if s.get("state") == "storing" and self._keep_running(m))
 
     def _keep_running(self, model: str) -> bool:
         s = self.keep_state(model)

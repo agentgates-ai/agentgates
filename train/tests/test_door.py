@@ -1091,8 +1091,8 @@ class TrainerPlanTests(unittest.TestCase):
 
     def test_a_step_reads_no_more_rows_than_the_gpu_holds_beside_the_weights(self):
         within = self.trainer.within_budget
-        def after(goal, budget, bits=16, **s):
-            did = within(goal, s, budget, bits)
+        def after(goal, budget, bits=16, longest=None, **s):
+            did = within(goal, s, budget, bits, longest)
             return s["batch_size"], s["grad_accum"], did
         # Every weight trained: the rows asked train together where they fit
         # (two of 4,096 tokens in 9,000), one a step where they do not.
@@ -1106,6 +1106,12 @@ class TrainerPlanTests(unittest.TestCase):
         # The reward goal writes every answer to a prompt in one step.
         self.assertEqual(after("reward", 9000, batch_size=16, grad_accum=2, max_length=300, generations=8, max_completion_length=512), (8, 4, "one prompt and its answers a step, 4 gathered"))
         self.assertEqual(after("reward", 9000, batch_size=8, grad_accum=2, max_length=300, generations=8, max_completion_length=512), (8, 2, None))
+        # Counted by the longest row there is, where it is known: rows of 900
+        # tokens train together though 16,384 are allowed.
+        self.assertEqual(after("imitate", 7000, longest=900, batch_size=2, grad_accum=8, max_length=16384), (2, 8, None))
+        self.assertEqual(after("imitate", 7000, longest=4000, batch_size=2, grad_accum=8, max_length=16384), (1, 16, "one row a step, 16 gathered"))
+        self.assertEqual(after("prefer", 7000, longest=1800, batch_size=2, grad_accum=4, max_length=4096), (2, 4, None))
+        self.assertEqual(after("imitate", 7000, 4, longest=100, batch_size=2, grad_accum=8, max_length=4096), (1, 16, "one row a step, 16 gathered"))
 
     def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
         steps = self.trainer.planned_steps
@@ -1606,24 +1612,51 @@ class DoorTests(DoorCase):
         disk.start()
         self.addCleanup(disk.stop)
         status, body = ask("imitate", "train.jsonl")
-        self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912}), body)
-        status, body = ask("imitate", "train.jsonl", max_length=8192)
+        self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 18176}), body)
+        self.assertEqual(ask("imitate", "train.jsonl", max_length=16384)[0], 200, "a chat with tools' longest row")
+        status, body = ask("imitate", "train.jsonl", max_length=20000)
         self.assertEqual((status, body["code"]), (409, "rows_too_long"))
-        self.assertIn("with every weight trained this machine's GPU holds about 6912 tokens a step", body["error"])
+        self.assertIn("with every weight trained this machine's GPU holds about 18176 tokens a step", body["error"])
         status, body = ask("prefer", "pairs.jsonl")
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
-        self.assertIn('needs about 83 GB of GPU memory to train, the second copy of the model that "prefer" compares its answers with included', body["error"])
+        self.assertIn('needs about 81 GB of GPU memory to train, the second copy of the model that "prefer" compares its answers with included', body["error"])
         self.put_file("asks.jsonl", b'{"prompt":"a","outcomes":{"long":1,"flat":0}}\n')
         status, body = ask("reward", "asks.jsonl")
         self.assertEqual((status, body["job"]["parallel"]["perGpuGb"]), (200, 64.4), body)
         status, body = ask("reward", "asks.jsonl", beta=0.04)
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
         self.assertIn('that "reward" with a beta compares its answers with', body["error"])
-        # Two of that GPU, a copy on each: every gradient held twice.
+        # Beside eight answers of 512 tokens, about 1,760 a prompt: where even
+        # the shortest is longer, none is left to train on, and the job is
+        # refused before its base model is fetched. With one that fits it
+        # runs, the longer ones left out and said.
+        long_ask = json.dumps({"prompt": "price moved " * 1100, "outcomes": {"long": 1, "flat": 0}}).encode() + b"\n"
+        self.put_file("long.jsonl", long_ask)
+        status, body = ask("reward", "long.jsonl")
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        self.assertIn("8 answers of up to 512 tokens a step, each beside a prompt of about 2199 tokens or more", body["error"])
+        self.put_file("mixed.jsonl", long_ask + b'{"prompt":"a","outcomes":{"long":1,"flat":0}}\n')
+        self.assertEqual(ask("reward", "mixed.jsonl")[0], 200)
+        self.assertEqual(ask("reward", "long.jsonl", generations=4)[0], 200)
+        # Two of that GPU: a copy on each would hold every gradient twice, so
+        # the first trains it alone, one process on it.
         self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}] * 2
         status, body = ask("imitate", "train.jsonl")
+        self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 18176}), body)
+        job = self.wait_state(self.post_json("/jobs", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"method": "full"}})[1]["job"]["id"])
+        self.assertEqual(job["state"], "done", job)
+        self.assertIn("every weight is trained, about 64.4 GB on the first of its 2 GPUs (a copy on each would not fit) (an estimate)", (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text())
+        trainer, self.door.jobs.trainer = self.door.jobs.trainer, None
+        try:
+            folder = self.root / "data" / "jobs" / job["id"]
+            cmd, _, env = self.door.jobs._command(job["id"], {"goal": "imitate", "parallel": body["job"]["parallel"] if "job" in body else None}, json.loads((folder / "job.json").read_text()), None, folder / "data")
+            self.assertEqual((cmd[0], env.get("CUDA_VISIBLE_DEVICES")), (sys.executable, "0"))
+        finally:
+            self.door.jobs.trainer = trainer
+        # A pair of answers fits neither way: the size named is one GPU's.
+        status, body = ask("prefer", "pairs.jsonl")
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
-        self.assertIn("needs about 83 GB of GPU memory on each GPU to train, more than this machine holds", body["error"])
+        self.assertIn("needs about 81 GB of GPU memory on one GPU to train", body["error"])
         self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
         # An adapter on it trains as before, with no word on rows.
         status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"]})
@@ -1755,6 +1788,20 @@ class DoorTests(DoorCase):
         (folder / "status.json").write_text(json.dumps({"id": "j_0123456789", "state": "training"}))
         jobs = Jobs(self.root / "data" / "jobs", self.door.models, self.door.files, api="x", grant=lambda: None, gpus=[])
         self.assertEqual(jobs.get("j_0123456789")["state"], "failed")
+
+    def test_a_job_the_restart_cut_off_once_it_was_trained_reads_as_done(self):
+        # Its model written again at 16 bits, or encrypted, when the machine
+        # restarted: trained, never failed; only one whose encryption was
+        # asked for is told to ask again.
+        for name, more in (("j_0123456781", {"sealTo": "k2.x"}), ("j_0123456782", {"sealTo": None})):
+            folder = self.root / "data" / "jobs" / name
+            (folder / "weights").mkdir(parents=True)
+            (folder / "status.json").write_text(json.dumps({"id": name, "state": "sealing", "phase": "keeping the trained model at 16 bits", **more}))
+        jobs = Jobs(self.root / "data" / "jobs", self.door.models, self.door.files, api="x", grant=lambda: None, gpus=[])
+        asked, plain = jobs.get("j_0123456781"), jobs.get("j_0123456782")
+        self.assertEqual((asked["state"], asked["sealed"]["code"]), ("done", "seal_failed"))
+        self.assertEqual((plain["state"], plain.get("sealed")), ("done", None))
+        self.assertFalse((self.root / "data" / "jobs" / "j_0123456781" / "weights").exists(), "half a copy goes")
 
 
 class FakeMachineKey:

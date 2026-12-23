@@ -1087,6 +1087,24 @@ def check_file(goal: str, path: Path, sample: int | None = 200) -> int:
     return n
 
 
+def shortest_prompt(paths: list[Path], sample: int = 200) -> int:
+    """About the fewest tokens a reward prompt of these files holds (the
+    first `sample` rows of each): six characters a token, runs of spaces
+    counted as one, so fewer than a tokenizer makes of words or numbers. A
+    prompt said not to fit does not; the trainer counts each one exactly.
+    0 when none is read."""
+    fewest = None
+    for path in paths:
+        for i, (_, row) in enumerate(read_rows(path)):
+            if i >= sample:
+                break
+            prompt = row.get("prompt")
+            text = prompt if isinstance(prompt, str) else "".join(str(m.get("content") or "") for m in prompt if isinstance(m, dict)) if isinstance(prompt, list) else ""
+            tokens = len(" ".join(text.split())) // 6
+            fewest = tokens if fewest is None else min(fewest, tokens)
+    return fewest or 0
+
+
 def answer_label(text: str, labels) -> str | None:
     """The label an answer chose: its last "ANSWER: x" line naming a known
     label (case does not matter)."""

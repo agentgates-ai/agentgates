@@ -69,19 +69,23 @@ def say(line: str) -> None:
     print(f"[trainer] {line}", flush=True)
 
 
-def within_budget(goal: str, s: dict, budget: int, bits: int) -> str | None:
+def within_budget(goal: str, s: dict, budget: int, bits: int, longest: int | None = None) -> str | None:
     """Sets how many rows a step reads, so a step holds at most `budget`
     tokens on a GPU (the door's estimate of what it has beside the weights:
     hub.py's plan at 4 bits, or with every weight trained): one row a step,
     or one pair of answers, or one prompt's answers, the rest gathered over
     more steps. At 4 bits always; with every weight trained only where the
     rows asked do not fit together, so a job that fits trains as before.
-    What it did, in words, or None. (`max_length` is held to it apart.)"""
-    each = {"imitate": 1, "prefer": 2, "reward": 1}[goal]
+    `longest`: the most tokens one row holds, or one pair's two (every row
+    of a batch is filled up to its longest); a row of `max_length` where it
+    is not known. What it did, in words, or None. (`max_length` is held to
+    the budget apart.)"""
     one = int(s.get("generations", 1)) if goal == "reward" else 1
     batch = max(1, int(s["batch_size"]))
-    length = int(s["max_length"]) + (int(s.get("max_completion_length", 0)) if goal == "reward" else 0)
-    if batch <= one or (bits != 4 and batch * each * length <= budget):
+    length = longest or int(s["max_length"]) * (2 if goal == "prefer" else 1)
+    if goal == "reward":
+        length += int(s.get("max_completion_length", 0))
+    if batch <= one or (bits != 4 and batch * length <= budget):
         return None
     # (The reward goal's batch is a multiple of its answers to one prompt.)
     gathered = max(1, batch // one)
@@ -928,7 +932,7 @@ def main(job_path: str) -> None:
         if goal != "imitate" and int(s["max_length"]) > per_row:
             s["max_length"] = max(64, per_row)
             say(f"{how} this GPU holds about {budget} tokens a step: \"max_length\" is {s['max_length']}")
-        did = within_budget(goal, s, budget, bits) if goal != "imitate" else None
+        did = within_budget(goal, s, budget, bits) if goal == "reward" else None
         if did:
             say(f"{how} {did}")
     if goal == "imitate":
@@ -974,7 +978,7 @@ def main(job_path: str) -> None:
             if "grad_accum" not in named:
                 s["grad_accum"] = 4
         # Settled now that a row's length is: before the passes are counted.
-        did = within_budget(goal, s, budget, bits) if budget else None
+        did = within_budget(goal, s, budget, bits, max((len(r["input_ids"]) for r in train), default=None)) if budget else None
         if did:
             say(f"{how} {did}")
         if tools:
@@ -990,6 +994,10 @@ def main(job_path: str) -> None:
         train, rows_record = preference_rows(train, chat_path, int(s["max_length"]), where=where_train)
         if evals:
             evals, _ = preference_rows(evals, chat_path, int(s["max_length"]), "evaluate on", where=where_eval)
+        if budget:
+            did = within_budget(goal, s, budget, bits, max((2 * (len(r["prompt_ids"]) + max(len(r["chosen_ids"]), len(r["rejected_ids"]))) for r in train), default=None))
+            if did:
+                say(f"{how} {did}")
     if budget and goal == "reward":
         train, over = fit_rows(train, job["base"]["path"], int(s["max_length"]))
         if evals:
@@ -1061,6 +1069,15 @@ def main(job_path: str) -> None:
         **({"eval_strategy": "epoch"} if eval_ds is not None else {}),
     )
 
+    if method == "full":
+        # Autocast keeps a 16-bit copy of every 32-bit weight it reads until
+        # the pass ends (PyTorch's aten/src/ATen/autocast_mode.cpp): an eighth
+        # more than the weights, their gradients and Adam hold together, and
+        # not in the plan. Off, a weight is read at 16 bits where it is used,
+        # once a pass as before (each pass enters autocast anew, an answer's
+        # every token too), and the copy goes with its layer. (Accelerate's
+        # contexts take this default: AutocastKwargs.cache_enabled is None.)
+        torch.set_autocast_cache_enabled(False)
     callbacks = [Progress(job).callback()]
     loading = spread.OwnMemoryPeak().__enter__()
     base_path = read_from

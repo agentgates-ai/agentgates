@@ -16,6 +16,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -238,7 +239,7 @@ class OnTopTests(Case):
         full = self.trained_in_full()
         job = self.job(A)
         self.assertEqual(job["state"], "done", (job, self.call("GET", f"/jobs/{job['id']}/logs?from=0&max=9999")[1]["text"]))
-        self.assertEqual(job["from"]["on"], {"model": A, "path": str(full)})
+        self.assertEqual(job["from"]["on"], {"model": A, "path": str(full), "opened": A})
         out = self.output(job)
         # Trained on the weights the trained model holds, at 16 bits: that
         # model's, never the base's.
@@ -279,7 +280,7 @@ class OnTopTests(Case):
         self.assertEqual(self.call("DELETE", f"/opened/{A}")[0], 200)
         job = self.job(B)
         self.assertEqual(job["state"], "done", job)
-        self.assertEqual((job["from"]["method"], job["from"]["on"]), ("lora", {"model": A, "path": str(folder / "weights")}))
+        self.assertEqual((job["from"]["method"], job["from"]["on"]), ("lora", {"model": A, "path": str(folder / "weights"), "opened": None}))
         record = json.loads((self.output(job) / "model.json").read_text())
         self.assertEqual((record["on"]["model"], record["from"], record["root"]["id"]), (A, B, "toy-1b"))
         self.assertEqual(record["loaded"], json.loads((folder / "model.json").read_text())["loaded"])
@@ -366,23 +367,114 @@ class OnTopTests(Case):
         self.assertIn("agentgates train forget", body["error"])
         with free(19):
             self.assertEqual(ask(**{"from": A})[0], 200)
-        with free(60):  # every weight at 32 bits (16 GB), and encrypted: 32 GB
+        # Its owner's own code keeps none of them.
+        with free(3):
+            self.assertEqual(ask(goal="code", data=[], code={"run": "true"}, **{"from": A})[0], 200)
+        with free(34):  # every weight at 32 bits (16 GB), encrypted, and the GB encrypting keeps free
             self.assertEqual(ask(settings={"method": "full"})[0], 200)
-        with free(30):
+        with free(32.5):
             status, body = ask(settings={"method": "full"})
         self.assertEqual((status, body["code"]), (409, "disk_full"), body)
-        self.assertIn("writes about 32 GB (the model at 32 bits", body["error"])
+        self.assertIn("writes about 33 GB (the model at 32 bits, its encrypted copy, and a GB kept free)", body["error"])
         # Checkpoints of every weight: three at once, 48 GB each.
         with free(170):
             status, body = ask(settings={"method": "full", "save_every": 10})
         self.assertEqual((status, body["code"]), (409, "disk_full"), body)
-        self.assertIn('writes about 176 GB (the model at 32 bits, its encrypted copy, and the three checkpoints "save_every" holds at once)', body["error"])
+        self.assertIn('writes about 177 GB (the model at 32 bits, its encrypted copy, the three checkpoints "save_every" holds at once, and a GB kept free)', body["error"])
         with free(180):
             self.assertEqual(ask(settings={"method": "full", "save_every": 10})[0], 200)
         with free(3):  # an adapter's checkpoints are small
             self.assertEqual(ask(settings={"save_every": 10})[0], 200)
         with free(3):
             self.assertEqual(ask()[0], 200)
+        # One a confidential machine's memory would not open at 32 bits is
+        # kept at 16 (Qwen3 14B's size): the most at once is the two, 59 and
+        # 30 GB, and never its encrypted copy beside the one at 32.
+        catalog["models"][0].update(params=14_768_307_200)
+        self.door.jobs.gpus = [{"name": "NVIDIA B300", "memoryGb": 268}]
+        with free(92):
+            self.assertEqual(ask(settings={"method": "full"})[0], 200)
+        with free(80):
+            status, body = ask(settings={"method": "full"})
+        self.assertEqual((status, body["code"]), (409, "disk_full"), body)
+        self.assertIn("writes about 89 GB (the model at 32 bits, the copy at 16 it is kept as)", body["error"])
+
+    def test_what_storing_the_trained_model_moves_is_counted_before_a_plain_machine_trains_it(self):
+        # A plain machine moves no more than its price covers, and past that
+        # it takes no call for the rest of its paid time. (The second model's
+        # review of Train your AI session 31: two jobs on top of a full
+        # Qwen3 4B took a 40 GB machine past it, the second without a word.)
+        from door.jobs import JobError
+        from door.models import DataMeter
+
+        self.door.models.fetch("toy-1b")
+        self.wait_until(lambda: self.door.models.ready("toy-1b"), what="the base model")
+        net = [0]
+
+        def moved(gb: float) -> None:
+            net[0] = 0
+            self.door.meter = self.door.models.meter = DataMeter(40 * 10**9, self.root / "data" / "door" / f"meter-{gb}.json", counters=lambda: net[0])
+            net[0] = int(gb * 1e9)
+
+        entry = {**json.loads(self.catalog.read_text())["models"][0], "params": 4_000_000_000}
+
+        def refused(seals=True, on=A, **settings):
+            try:
+                with mock.patch("door.jobs.shutil.disk_usage", return_value=mock.Mock(free=10**12)):
+                    self.door.jobs._room_for("toy-1b", entry, settings, {"on": {"model": on}} if on else None, seals)
+            except JobError as err:
+                self.assertEqual((err.status, err.code), (409, "data_cap"), err)
+                return str(err)
+            return None
+
+        moved(31)
+        self.assertIsNone(refused(), "with no store grant nothing goes to storage by itself")
+        self.door.store_grant_path.write_text(json.dumps({"header": "x", "until": time.time() + 3600}))
+        said = refused()
+        self.assertIn(f"the model this job makes holds the weights of {A} it trains on, about 8 GB, and sending it to storage once it is trained would take this machine past what it may move", said)
+        self.assertIn("has moved 31.0 GB of the 40 GB its price covers", said)
+        self.assertIn('or leave "sealTo" out, and the model stays on this machine\'s disk alone', said)
+        self.assertIsNone(refused(seals=False), "kept on this machine alone")
+        self.assertIsNone(refused(on=None), "an adapter on its base is small")
+        self.assertIn("holds every weight, about 16 GB", refused(on=None, method="full"))
+        moved(24)
+        self.assertIsNone(refused())
+        # An earlier job's model still on its way there counts too.
+        self.door._set_keep(B, state="storing", sent=200_000_000, total=8_200_000_000, pid=os.getpid(), thread=threading.current_thread().name)
+        self.assertEqual(self.door.to_store(), 8_000_000_000)
+        self.assertIn("this needs 16.2 GB more", refused())
+        self.door._set_keep(B, state="stored", sent=8_200_000_000)
+        self.assertIsNone(refused())
+        moved(39)
+        self.assertIsNotNone(refused())
+        self.door.meter = self.door.models.meter = None
+        self.assertIsNone(refused(), "a confidential machine has no such cap")
+
+    def test_an_adapter_the_owners_own_code_trains_on_the_weights_another_carries_is_served_on_those(self):
+        # Their code loads FROM_WEIGHTS_DIR and saves an adapter, whose config
+        # names that folder: known by the folder above it, and never put on
+        # the base's weights.
+        self.trained_in_full()
+        folder = self.opened(B, copy=self.output(self.job(A)))
+        self.assertEqual(self.call("DELETE", f"/opened/{A}")[0], 200)
+        code = ("import json, os; o = os.environ['OUTPUT_DIR']; "
+                "json.dump({'r': 16, 'base_model_name_or_path': os.environ['FROM_WEIGHTS_DIR']}, open(os.path.join(o, 'adapter_config.json'), 'w')); "
+                "open(os.path.join(o, 'adapter_model.safetensors'), 'wb').write(b'theirs')")
+        job = self.job(B, goal="code", data=[], code={"run": f'{sys.executable} -c "{code}"'})
+        self.assertEqual(job["state"], "done", job)
+        s, spec = self.serve(job["id"])
+        self.assertEqual((s["base"], s["root"], s["reads"], spec["weights"]), (A, "toy-1b", B, str(folder / "weights")))
+        # The model whose folder holds them is not taken away meanwhile.
+        status, body = self.call("DELETE", f"/opened/{B}")
+        self.assertEqual((status, body["code"]), (409, "serving"), body)
+        self.call("DELETE", "/serve")
+        # Not here, or here without them: refused, naming the one to open.
+        shutil.rmtree(folder / "weights")
+        self.assertEqual(self.post("/serve", {"model": job["id"]})[1]["code"], "no_weights")
+        self.assertEqual(self.call("DELETE", f"/opened/{B}")[0], 200)
+        status, body = self.post("/serve", {"model": job["id"]})
+        self.assertEqual((status, body["code"]), (409, "weights_not_here"), body)
+        self.assertIn(f"agentgates train load {B}", body["error"])
 
     def test_a_job_that_makes_no_model_leaves_no_weights_and_one_that_cannot_keep_them_never_trains(self):
         self.trained_in_full()
@@ -440,12 +532,17 @@ class OpenTests(Case):
             dest.mkdir(parents=True, exist_ok=True)
             (dest / "config.json").write_text("{}")
             (dest / "model.json").write_text(json.dumps({"method": "full", "base": {"id": "toy-1b"}}))
+            with (dest / "model.safetensors").open("wb") as f:
+                f.truncate(size)  # its size, and no disk
 
-        (self.door.sealed.sealed_root / model).mkdir(parents=True, exist_ok=True)
+        sealed = self.door.sealed.sealed_root / model
+        sealed.mkdir(parents=True, exist_ok=True)
+        (sealed / "0000.sealed").write_bytes(b"x")
         key = mock.Mock()
         key.public.key_id.return_value = "k"
         self.door.sealed._key = key
-        manifest = {"model": model, "owner": self.door.owner, "files": [], "bytes": size, "filesHash": files_hash}
+        files = [{"name": "config.json", "bytes": 2, "sealed": "0000.sealed", "sealedBytes": 1}, {"name": "model.safetensors", "bytes": size, "sealed": "0000.sealed", "sealedBytes": 1}]
+        manifest = {"model": model, "owner": self.door.owner, "files": files, "bytes": size, "filesHash": files_hash}
         with mock.patch.object(seal, "read_manifest", return_value=manifest), mock.patch.object(seal, "content_key_with", return_value=b"0" * 32), mock.patch.object(seal, "open_sealed", write):
             status, body = self.post(f"/sealed/{model}/open", {"grant": "v2.x"})
             self.assertEqual(status, 202, body)
@@ -453,9 +550,10 @@ class OpenTests(Case):
         return self.door.sealed.opened(model)
 
     def test_a_model_opened_here_is_not_opened_again_and_one_nobody_uses_makes_room(self):
-        # What is free, by what is opened: memory for two such models.
-        total = 34_000_000_000
-        size = 15_000_000_000
+        # What is free, by what is opened: memory for two such models, and
+        # the GB that is kept free.
+        size = 50_000_000
+        total = (1 << 30) + 2 * size + 10_000_000
         held = lambda: sum(1 for m in (A, B, C) if self.door.sealed.opened_dir(m).is_dir())  # noqa: E731
         with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size, total=total)):
             self.assertEqual(self.grant(A, size)["state"], "opened")
@@ -470,6 +568,42 @@ class OpenTests(Case):
             status, body = self.post("/jobs/check", {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "from": B})
             self.assertEqual(status, 409)
             self.assertIn(f"agentgates train load {B}", body["error"])
+            # One that closing every unused model would not make room for
+            # fails, and closes none.
+            self.call("DELETE", "/serve")
+            big = self.grant("m_" + "d" * 20, 4 * size)
+            self.assertEqual(big["state"], "failed", big)
+            self.assertEqual([self.door.sealed.opened(m)["state"] for m in (A, C)], ["opened", "opened"])
+
+    def test_one_whose_files_changed_since_it_was_opened_is_opened_anew(self):
+        # Its owner's own code may have written over them, or moved them:
+        # asked for again, it is the model its encrypted copy holds.
+        size = 50_000_000
+        total = (1 << 30) + 2 * size + 10_000_000
+        held = lambda: sum(1 for m in (A, B) if self.door.sealed.opened_dir(m).is_dir())  # noqa: E731
+        with mock.patch("door.sealed.shutil.disk_usage", side_effect=lambda p: mock.Mock(free=total - held() * size, total=total)):
+            self.grant(A, size)
+            self.grant(B, size)
+            folder = self.door.sealed.opened_dir(A)
+            for change in (lambda: (folder / "config.json").write_text("[]"), lambda: (folder / "config.json").unlink(), lambda: shutil.rmtree(folder)):
+                at = self.door.sealed.opened(A)["openedAt"]
+                time.sleep(0.05)  # a file's time is kept a few milliseconds coarse
+                change()
+                again = self.grant(A, size)
+                self.assertEqual(again["state"], "opened", again)
+                self.assertGreater(again["openedAt"], at)
+                self.assertEqual((folder / "config.json").read_text(), "{}")
+                # What was left of it made the room: no other model was closed.
+                self.assertEqual(self.door.sealed.opened(B)["state"], "opened")
+            at = self.door.sealed.opened(A)["openedAt"]
+            self.assertEqual(self.grant(A, size)["openedAt"], at)
+            # Never under a job that reads it: that job ends first.
+            time.sleep(0.05)
+            (folder / "config.json").write_text("[]")
+            with mock.patch.object(self.door.jobs, "reads", side_effect=lambda m: "j_running" if m == A else None), self.assertRaises(AssertionError) as refused:
+                self.grant(A, size)
+            self.assertIn("its files were changed since it was opened: load it again once that ends", str(refused.exception))
+            self.assertEqual((folder / "config.json").read_text(), "[]")
 
 
 class FullModelTests(Case):
@@ -477,10 +611,15 @@ class FullModelTests(Case):
     machine's memory would not hold."""
 
     def test_one_too_large_for_a_confidential_machines_memory_is_kept_at_16_bits(self):
+        states, put = [], self.door.jobs._set
+        self.door.jobs._set = lambda job_id, **fields: (states.append((fields.get("state"), fields.get("phase"))), put(job_id, **fields))[1]
         with mock.patch("door.jobs.OPENED_MAX", (1 << 30) + 10):
             job = self.job(None, {"method": "full"})
         out = self.output(job)
         self.assertEqual(job["state"], "done", job)
+        # Trained already while it is written again: a restart meanwhile
+        # finds it done, never a failed job.
+        self.assertIn(("sealing", "keeping the trained model at 16 bits"), states)
         tensors = read_tensors(out / "model.safetensors")
         self.assertEqual(tensors["a.weight"], ("BF16", [len(VALUES)], b"".join(struct.pack("<H", bf16(v)) for v in VALUES)))
         self.assertEqual(json.loads((out / "model.json").read_text())["method"], "full", "its record stays")

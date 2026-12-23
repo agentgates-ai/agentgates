@@ -49,9 +49,9 @@ LORA_ROOM = 1.25
 FULL_ROOM = 8.0
 # Every weight trained takes all of FULL_ROOM (the weights, their gradients
 # and Adam's two means, each at 32 bits), so the rows of a step are counted
-# beside it (token_bytes): until Train your AI session 31 they were not, and
-# Qwen3 4B on an 80 GB card was planned with room for 7,135 tokens a step
-# where its default step reads 8,192. A job that compares its answers with
+# beside it (full_token_bytes): until Train your AI session 31 they were not.
+# (Autocast's 16-bit copy of the weights is turned off where every weight
+# trains, trainer/run.py.) A job that compares its answers with
 # the model's as it began (second_copy) also holds a second copy of it at 32
 # bits (TRL's reference model, dpo_trainer.py and grpo_trainer.py): twice the
 # 16-bit size more. A GPU holds a row of at least FULL_MIN_TOKENS, or the
@@ -509,18 +509,41 @@ def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
 
 
 def token_bytes(entry: dict) -> int:
-    """A row's GPU memory per token while it trains, an estimate: its word
-    scores over the whole vocabulary (in 16 and 32 bits, and their
-    gradients, 12 bytes a word) and each layer's kept input, twice over.
-    Unknown sizes are guessed from the parameters (a 152,000-word vocabulary,
-    a width from 12 x layers x width squared)."""
+    """A row's GPU memory per token while an adapter trains at 4 bits, an
+    estimate: its word scores over the whole vocabulary (in 16 and 32 bits,
+    and their gradients, 12 bytes a word) and each layer's kept input, twice
+    over. More than a row takes: 0.9 MB a token measured on Qwen3 14B where
+    this counts 2.6 (Train your AI session 21), since TRL works its scores
+    out in tiles (full_token_bytes)."""
+    vocab, layers, hidden = _shape(entry)
+    return 12 * vocab + 4 * hidden * layers
+
+
+def full_token_bytes(entry: dict) -> int:
+    """The same where every weight trains: each layer's kept input at 32 bits
+    (the weights are, so what goes from layer to layer is) and half as much
+    again for the layer being worked on, and two bytes a word of the
+    vocabulary for its scores. TRL 1.19 never holds a row's scores over the
+    whole vocabulary, for any goal: it works them out 4,096 tokens by 32,768
+    words at a time (trl/kernels/chunked_logprob.py), a room of its own that
+    this more than covers from a few thousand tokens on. (The second model's
+    review of Train your AI session 31: twelve bytes a word left out rows
+    that fit.)"""
+    vocab, layers, hidden = _shape(entry)
+    return 2 * vocab + 6 * hidden * layers
+
+
+def _shape(entry: dict) -> tuple[int, int, int]:
+    """A model's vocabulary, layers and width; unknown ones guessed from the
+    parameters (a 152,000-word vocabulary, a width from 12 x layers x width
+    squared)."""
     vocab = entry.get("vocab") if isinstance(entry.get("vocab"), int) and entry.get("vocab") > 0 else 152_000
     layers = entry.get("layers") if isinstance(entry.get("layers"), int) and entry.get("layers") > 0 else 48
     hidden = entry.get("hidden") if isinstance(entry.get("hidden"), int) and entry.get("hidden") > 0 else None
     if hidden is None:
         params = entry.get("params") if isinstance(entry.get("params"), int) and entry.get("params") > 0 else train_bytes(entry) // 2
         hidden = max(1024, int((params / (12 * layers)) ** 0.5))
-    return 12 * vocab + 4 * hidden * layers
+    return vocab, layers, hidden
 
 
 def four_bit_need(entry: dict) -> float:
@@ -575,17 +598,17 @@ def full_need(entry: dict, copy: bool = False, gpus: int = 1) -> float:
 
 
 def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False) -> dict | None:
-    """Every weight trained, on one GPU or as a copy on each, or None when a
-    GPU does not hold it with a row of FULL_MIN_TOKENS. `tokens`: about how
-    many a step holds on each GPU, all its rows together."""
-    if not gpus_gb:
-        return None
-    need = full_need(entry, copy, len(gpus_gb))
-    tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
-    if tokens < FULL_MIN_TOKENS:
-        return None
-    n = len(gpus_gb)
-    return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
+    """Every weight trained: as a copy on each GPU, else on the first alone
+    where one holds it and a copy on each would not (its gradients twice
+    over: full_need), or None when no GPU holds it with a row of
+    FULL_MIN_TOKENS. `tokens`: about how many a step holds on each GPU, all
+    its rows together."""
+    for n in dict.fromkeys((len(gpus_gb), 1)) if gpus_gb else ():
+        need = full_need(entry, copy, n)
+        tokens = int((min(gpus_gb[:n]) * 1e9 - need) // full_token_bytes(entry))
+        if tokens >= FULL_MIN_TOKENS:
+            return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
+    return None
 
 
 def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False) -> dict | None:

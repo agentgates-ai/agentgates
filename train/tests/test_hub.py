@@ -164,12 +164,19 @@ class HubTests(unittest.TestCase):
         # the preference goal's second copy of the model (Train your AI
         # session 31: Qwen3 4B was planned on 80 GB with room for neither).
         qwen4 = {"params": 4_022_468_096, "architecture": "Qwen3ForCausalLM", "layers": 36, "hidden": 2560, "vocab": 151_936}
-        self.assertEqual(hub.plan_for(qwen4, [80], "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912})
+        self.assertEqual(hub.plan_for(qwen4, [80], "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 18176})
         self.assertIsNone(hub.plan_for(qwen4, [80], "full", copy=True))
-        self.assertEqual(hub.plan_for(qwen4, [96], "full", copy=True), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 6912})
-        # A copy on each of several GPUs holds every gradient twice.
-        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full"), {"parallel": "replica", "gpus": 4, "perGpuGb": 80.4, "tokens": 6912})
-        self.assertIsNone(hub.plan_for(qwen4, [80] * 2, "full"))
+        self.assertEqual(hub.plan_for(qwen4, [96], "full", copy=True), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 17920})
+        # A token's room there: each layer's input at 32 bits and half as
+        # much again, and two bytes a word: TRL works the scores out in
+        # tiles, never a row's over the whole vocabulary at once.
+        self.assertEqual(hub.full_token_bytes(qwen4), 2 * 151_936 + 6 * 2560 * 36)
+        # A copy on each of several GPUs holds every gradient twice; where
+        # that is too much and one GPU would hold the job, the first trains it.
+        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full"), {"parallel": "replica", "gpus": 4, "perGpuGb": 80.4, "tokens": 17920})
+        self.assertEqual(hub.plan_for(qwen4, [80] * 2, "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 18176})
+        self.assertIsNone(hub.plan_for(qwen4, [80] * 2, "full", copy=True))
+        self.assertIsNone(hub.plan_for(qwen4, [], "full"))
         # Which jobs hold one: TRL's reference model, where every weight trains.
         self.assertEqual([hub.second_copy(g, s) for g, s in (("prefer", {}), ("reward", {}), ("reward", {"beta": 0.04}), ("reward", {"beta": 0}), ("imitate", {"beta": 1}), (None, None))],
                          [True, False, True, False, False, False])

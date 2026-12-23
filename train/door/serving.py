@@ -440,15 +440,14 @@ class Serving:
                 under = self.sealed.weights_under(model, folder)
             except SealError as err:
                 raise ServeError(str(err), err.status, err.code)
-            outside = under is not None and folder not in under["path"].parents
-            if outside and self.rent:
+            if under and under["opened"] and self.rent:
                 why = rent_refusal(under["path"])
                 if why:
                     raise ServeError(why, 409, "rent_files")
             return {"kind": kind, "method": "lora", "path": str(folder), "base": base, **trained_four_bits(record),
                     **({"on": under["model"], "weights": str(under["path"])} if under else {}),
-                    # That model's own opened files, where the adapter holds none.
-                    **({"reads": under["model"]} if outside else {})}
+                    # The opened model whose files it reads, where it holds none.
+                    **({"reads": under["opened"]} if under and under["opened"] else {})}
         if not (folder / "config.json").is_file():
             raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
         return {"kind": kind, "method": "full", "path": str(folder), "base": base}

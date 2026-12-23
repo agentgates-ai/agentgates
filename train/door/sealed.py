@@ -252,15 +252,22 @@ class Sealed:
         except SealError:
             raise SealError("this machine's key does not open that grant: it was made for another machine, another model or another key", "cannot_open", 403)
         was = read_json(self.state_path(model)) or {}
-        if was.get("state") == "opened" and was.get("filesHash") == m["filesHash"] and self.opened_dir(model).is_dir():
+        if was.get("state") == "opened" and was.get("filesHash") == m["filesHash"] and self._whole(model, m):
             for i in range(len(content_key)):
                 content_key[i] = 0
             return was
+        if was.get("state") == "opened" and in_use(model):
+            for i in range(len(content_key)):
+                content_key[i] = 0
+            raise SealError(f"{model} is opened here and in use (it is served, or a running job goes on from it), and its files were changed since it was opened: load it again once that ends", "busy", 409)
         state = {"model": m["model"], "state": "opening", "files": len(m["files"]), "bytes": m["bytes"], "filesHash": m["filesHash"], "at": time.time(), "key": key_id}
         write_json(self.state_path(model), state)
 
         def run() -> None:
             try:
+                # What is left of it from before is not whole (above), and
+                # nobody reads it: it makes room first.
+                shutil.rmtree(self.opened_dir(model), ignore_errors=True)
                 self._make_room(model, m["bytes"] + OPEN_SPARE, in_use)
                 self._room_or_words(m["bytes"])
                 seal.open_sealed(folder, self.opened_dir(model), bytes(content_key))
@@ -280,6 +287,17 @@ class Sealed:
         thread.start()
         return state
 
+    def _whole(self, model: str, m: dict) -> bool:
+        """Whether an opened model's folder holds every file its manifest
+        lists, at its size and not written since it was opened: one whose
+        files its owner's own code moved or changed is opened anew."""
+        folder, opened = self.opened_dir(model), (read_json(self.state_path(model)) or {}).get("openedAt") or 0
+        try:
+            files = [(folder / f["name"]).stat() for f in m["files"]]
+        except OSError:
+            return False
+        return folder.is_dir() and all(s.st_size == f["bytes"] and s.st_mtime <= opened for s, f in zip(files, m["files"]))
+
     def _room_or_words(self, size: int) -> None:
         """SealError when the memory opened models live in does not hold one
         of this size. Said as memory: "the machine's disk has no room" sent
@@ -294,13 +312,19 @@ class Sealed:
 
     def _make_room(self, model: str, need: int, in_use) -> None:
         """Closes models opened here before, the oldest first, while there is
-        no room to open this one; never one in use."""
-        for p in sorted(self.opened_root.glob("m_*.json"), key=lambda p: p.stat().st_mtime):
+        no room to open this one; never one in use, and none at all where
+        closing every one of them would not make the room."""
+        def size(folder: Path) -> int:
+            return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+
+        unused = [p for p in sorted(self.opened_root.glob("m_*.json"), key=lambda p: p.stat().st_mtime)
+                  if p.stem != model and (read_json(p) or {}).get("state") == "opened" and not in_use(p.stem)]
+        if shutil.disk_usage(self.opened_files).free + sum(size(self.opened_dir(p.stem)) for p in unused) < need:
+            return
+        for p in unused:
             if shutil.disk_usage(self.opened_files).free >= need:
                 return
             other = p.stem
-            if other == model or (read_json(p) or {}).get("state") != "opened" or in_use(other):
-                continue
             shutil.rmtree(self.opened_dir(other), ignore_errors=True)
             write_json(p, {**(read_json(p) or {}), "state": "gone", "error": f"closed to make room for {model}: load it again (agentgates train load {other})"})
 
@@ -327,7 +351,9 @@ class Sealed:
     def weights_under(self, name: str, folder: Path) -> dict | None:
         """What an adapter in `folder` was trained on, when that is not its
         base model: {"model": the model trained in full under it, "path": the
-        folder of its weights}; None for an adapter on its base.
+        folder of its weights, "opened": the opened model that folder is of,
+        or None where it is the adapter's own}; None for an adapter on its
+        base.
 
         From train 0.20.1 on the adapter's own folder holds them (WEIGHTS; its
         model.json's "on"). Before, its model.json named the base alone,
@@ -340,14 +366,28 @@ class Sealed:
             inside, model = folder / WEIGHTS, on.get("model") if isinstance(on, dict) else None
             if not isinstance(model, str) or not (inside / "config.json").is_file() or not any(inside.glob("*.safetensors")):
                 raise SealError(f"{name} was trained on top of {model or 'a model trained in full'}, and its folder does not hold the weights it was trained on", "no_weights", 409)
-            return {"model": model, "path": inside}
-        named = Path(str((read_json(folder / "adapter_config.json") or {}).get("base_model_name_or_path") or "")).name
+            return {"model": model, "path": inside, "opened": None}
+        where = Path(str((read_json(folder / "adapter_config.json") or {}).get("base_model_name_or_path") or ""))
+        if where.name == WEIGHTS and seal.MODEL_ID.fullmatch(where.parent.name):
+            # Its owner's own code trained it on the weights an adapter of
+            # theirs carries (FROM_WEIGHTS_DIR): served on those, and with
+            # its adapter off as the model they are.
+            try:
+                carrier = self.opened_folder(where.parent.name)
+            except SealError:
+                raise SealError(f"{name} is an adapter trained on the weights {where.parent.name} carries, and it holds the adapter alone: "
+                                f"open {where.parent.name} on this machine too (agentgates train load {where.parent.name}), then ask again", "weights_not_here", 409)
+            under = self.weights_under(where.parent.name, carrier)
+            if under is None or under["path"] != carrier / WEIGHTS:
+                raise SealError(f"{name} is an adapter trained on the weights {where.parent.name} carried, and its folder does not hold them now", "no_weights", 409)
+            return {**under, "opened": where.parent.name}
+        named = where.name
         if not seal.MODEL_ID.fullmatch(named):
             return None
         try:
-            return {"model": named, "path": self.opened_folder(named)}
+            return {"model": named, "path": self.opened_folder(named), "opened": named}
         except SealError:
-            raise SealError(f"{name} is an adapter trained on top of {named}, a model trained in full, and it holds the adapter alone (an image before 0.20.1 trained it): "
+            raise SealError(f"{name} is an adapter trained on top of {named}, a model trained in full, and it holds the adapter alone (an image before 0.20.1 trained it, or its owner's own code): "
                             f"open {named} on this machine too (agentgates train load {named}), then ask again", "weights_not_here", 409)
 
     def close(self, model: str) -> bool:
