@@ -61,7 +61,7 @@ The owner copies the encrypted model (`agentgates train keep`), which the CLI pr
 
 What is left out of the encrypted copy is said in the job's status: hidden files, links, names of other characters, and the trainer's resumable states (`checkpoint-<n>/`), which go in when the job's weights are only there or when asked.
 
-What the encryption does not cover: while a model trains, it is plain inside the machine's confidential memory and in the job's output on its disk, which the machine's key service encrypts, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
+What the encryption does not cover: while a model trains, it is plain inside the machine's confidential memory and in the job's output on its disk (an adapter on top of a model trained in full holds that model's weights, so they are there too), which the machine's key service encrypts, until the owner deletes that output (`DELETE /jobs/<id>/outputs`, `agentgates train forget`) or the machine ends with its disk.
 
 ## A plain machine
 

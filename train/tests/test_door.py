@@ -1619,6 +1619,12 @@ class DoorTests(DoorCase):
         status, body = ask("reward", "asks.jsonl", beta=0.04)
         self.assertEqual((status, body["code"]), (400, "does_not_fit"))
         self.assertIn('that "reward" with a beta compares its answers with', body["error"])
+        # Two of that GPU, a copy on each: every gradient held twice.
+        self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}] * 2
+        status, body = ask("imitate", "train.jsonl")
+        self.assertEqual((status, body["code"]), (400, "does_not_fit"))
+        self.assertIn("needs about 83 GB of GPU memory on each GPU to train, more than this machine holds", body["error"])
+        self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
         # An adapter on it trains as before, with no word on rows.
         status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"]})
         self.assertEqual((status, body["job"]["parallel"]), (200, {"parallel": "one", "gpus": 1}), body)

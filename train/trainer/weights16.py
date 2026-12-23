@@ -18,7 +18,7 @@ PyTorch rounds it when the trainer and the serving processes load a model, but
 the parts the model's own code keeps at 32 bits (transformers'
 _keep_in_fp32_modules_strict: a mixture's router, a few convolutions), kept as
 they are. One piece of a tensor in memory at a time, however large the model.
-Its configuration, tokenizer and chat template are copied; nothing else is
+Its configuration, tokenizer and chat templates are copied; nothing else is
 (the trainer's own record of its settings is a pickle, and no loader reads
 it).
 """
@@ -28,11 +28,15 @@ from __future__ import annotations
 import json
 import math
 import re
+import resource
 import shutil
 import sys
+import time
 from pathlib import Path
 
 TEXT = (".json", ".txt", ".jinja", ".model", ".tiktoken")
+# transformers' CHAT_TEMPLATE_DIR.
+TEMPLATES = "additional_chat_templates"
 BYTES = {"F64": 8, "F32": 4, "F16": 2}
 # How wide a value of each kind is, for the order a file holds them in: the
 # widest first (safetensors' own order), so none starts at a place its kind
@@ -120,12 +124,21 @@ def write(src: Path, dst: Path, keep: list[str] | None = None, to16=sixteen) -> 
             (dst / p.name).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         else:
             shutil.copyfile(p, dst / p.name)
+    # A tokenizer with more than one chat template keeps the others in this
+    # folder, the one a chat with tools is written by among them.
+    more = src / TEMPLATES
+    if more.is_dir():
+        (dst / TEMPLATES).mkdir()
+        for p in sorted(more.glob("*.jinja")):
+            shutil.copyfile(p, dst / TEMPLATES / p.name)
     return {"files": len(weights), "bytes": total, "kept": keep}
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("usage: weights16.py <the model's folder> <where they go>")
+    started = time.time()
     made = write(Path(sys.argv[1]), Path(sys.argv[2]))
     print(f"[trainer] the weights it trains on: {made['files']} files at 16 bits, {made['bytes'] / 1e9:.1f} GB"
-          + (f" (kept at 32 bits, as the model's own code keeps them: {', '.join(made['kept'])})" if made["kept"] else ""), flush=True)
+          + (f" (kept at 32 bits, as the model's own code keeps them: {', '.join(made['kept'])})" if made["kept"] else "")
+          + f", written in {time.time() - started:.0f} s with {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB of memory at most", flush=True)

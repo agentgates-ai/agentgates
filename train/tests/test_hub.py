@@ -167,7 +167,9 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.plan_for(qwen4, [80], "full"), {"parallel": "one", "gpus": 1, "perGpuGb": 64.4, "tokens": 6912})
         self.assertIsNone(hub.plan_for(qwen4, [80], "full", copy=True))
         self.assertEqual(hub.plan_for(qwen4, [96], "full", copy=True), {"parallel": "one", "gpus": 1, "perGpuGb": 80.4, "tokens": 6912})
-        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full"), {"parallel": "replica", "gpus": 4, "perGpuGb": 64.4, "tokens": 14336})
+        # A copy on each of several GPUs holds every gradient twice.
+        self.assertEqual(hub.plan_for(qwen4, [96] * 4, "full"), {"parallel": "replica", "gpus": 4, "perGpuGb": 80.4, "tokens": 6912})
+        self.assertIsNone(hub.plan_for(qwen4, [80] * 2, "full"))
         # Which jobs hold one: TRL's reference model, where every weight trains.
         self.assertEqual([hub.second_copy(g, s) for g, s in (("prefer", {}), ("reward", {}), ("reward", {"beta": 0.04}), ("reward", {"beta": 0}), ("imitate", {"beta": 1}), (None, None))],
                          [True, False, True, False, False, False])

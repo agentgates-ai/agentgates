@@ -289,7 +289,7 @@ class Sealed:
         room = shutil.disk_usage(self.opened_files)
         if room.free < size + OPEN_SPARE:
             raise SealError(f"it is {size / 1e9:.1f} GB, and this machine opens models in its memory: {room.free / 1e9:.1f} of {room.total / 1e9:.1f} GB are free, "
-                            f"{OPEN_SPARE / 1e9:.0f} kept so. " + ("Close another opened model and load it again" if room.total >= size + OPEN_SPARE else
+                            f"{OPEN_SPARE / 1e9:.0f} kept so. " + ("The model served now, or the one a running job goes on from, holds the rest: load it again once that ends" if room.total >= size + OPEN_SPARE else
                             "A plain machine opens it on its disk, where that machine's host can read it"), "no_memory", 507)
 
     def _make_room(self, model: str, need: int, in_use) -> None:

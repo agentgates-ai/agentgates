@@ -564,10 +564,14 @@ def second_copy(goal: str | None, settings: dict | None) -> bool:
     return goal == "prefer" or (goal == "reward" and float((settings or {}).get("beta") or 0) > 0)
 
 
-def full_need(entry: dict, copy: bool = False) -> float:
-    """The GPU memory every weight trained needs beside its rows (`copy`:
-    second_copy)."""
-    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0))
+def full_need(entry: dict, copy: bool = False, gpus: int = 1) -> float:
+    """The GPU memory every weight trained needs beside its rows, on each
+    GPU (`copy`: second_copy). With a copy on each of several, every gradient
+    is held twice, at 32 bits: the weight's own, and in the bucket PyTorch
+    sends it to the others in (DistributedDataParallel's
+    gradient_as_bucket_view, off in accelerate; transformers does not set
+    it)."""
+    return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0) + (FULL_COPY if gpus > 1 else 0.0))
 
 
 def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False) -> dict | None:
@@ -576,7 +580,7 @@ def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False) -> dict | N
     many a step holds on each GPU, all its rows together."""
     if not gpus_gb:
         return None
-    need = full_need(entry, copy)
+    need = full_need(entry, copy, len(gpus_gb))
     tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
     if tokens < FULL_MIN_TOKENS:
         return None

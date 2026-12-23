@@ -359,10 +359,12 @@ class Serving:
         return s["model"] if s and s.get("state") in LIVE else None
 
     def holds(self, model: str) -> bool:
-        """Whether this model is served now, or is the one the served adapter
-        sits on: neither is deleted or opened anew under it."""
+        """Whether this model is served now, or is the one whose files the
+        served adapter reads (one an older image trained on top of it, which
+        holds no weights of its own): neither is deleted or opened anew under
+        it."""
         served = self.busy()
-        return served is not None and model in (served, (self.state() or {}).get("base"))
+        return served is not None and model in (served, (self.state() or {}).get("reads"))
 
     def health(self) -> dict:
         """For the open /health: the state and, when it failed, a fixed code.
@@ -438,12 +440,15 @@ class Serving:
                 under = self.sealed.weights_under(model, folder)
             except SealError as err:
                 raise ServeError(str(err), err.status, err.code)
-            if under and self.rent and folder not in under["path"].parents:
+            outside = under is not None and folder not in under["path"].parents
+            if outside and self.rent:
                 why = rent_refusal(under["path"])
                 if why:
                     raise ServeError(why, 409, "rent_files")
             return {"kind": kind, "method": "lora", "path": str(folder), "base": base, **trained_four_bits(record),
-                    **({"on": under["model"], "weights": str(under["path"])} if under else {})}
+                    **({"on": under["model"], "weights": str(under["path"])} if under else {}),
+                    # That model's own opened files, where the adapter holds none.
+                    **({"reads": under["model"]} if outside else {})}
         if not (folder / "config.json").is_file():
             raise ServeError(f"{model} holds no model this machine can serve: no adapter_config.json, no config.json", 409, "no_model")
         return {"kind": kind, "method": "full", "path": str(folder), "base": base}
@@ -541,6 +546,7 @@ class Serving:
                 # What it answers as with its adapter off: the model under it.
                 "model": model, "kind": target["kind"], "method": target["method"], "base": target.get("on") or target["base"], "thinking": thinking,
                 **({"root": target["base"]} if target.get("on") else {}),
+                **({"reads": target["reads"]} if target.get("reads") else {}),
                 "state": "fetching" if fetch else "loading", "phase": f"fetching the base model {target['base']}" if fetch else "loading the model into the GPUs' memory",
                 "startedAt": now_iso(), "readyAt": None, "endedAt": None, "by": None, "why": None, "code": None,
                 "answered": 0, "tokensIn": 0, "tokensOut": 0, "lastAt": None, "image": self.version,
@@ -730,7 +736,7 @@ class Serving:
             # Its fingerprint, from the files it is about to load.
             self._set(phase="reading the model's files")
             files = files_digest(Path(target["path"])) if target["path"] else hashlib.sha256(json.dumps(self.models.entry(target["base"]), sort_keys=True).encode("utf-8")).hexdigest()
-            if target.get("weights") and Path(target["path"]) not in Path(target["weights"]).parents:
+            if target.get("reads"):
                 files += files_digest(Path(target["weights"]))
             asked = dict(state.get("asked") or {"engine": "auto", "eager": False, "context": None})
             # Read at 4 bits with nothing asked when only so the GPUs hold it:

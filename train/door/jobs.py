@@ -430,9 +430,10 @@ class Jobs:
             raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens{spread_words}, more than this machine holds ({have}): "
                            "a machine with a larger GPU, or more of them, trains it", code="does_not_fit")
         if method == "full":
-            need = (hub.full_need(entry, copy) + hub.FULL_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
+            need = (hub.full_need(entry, copy, n) + hub.FULL_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
+            each = " on each GPU" if n > 1 else ""
             beside = f', the second copy of the model that "{goal}"{" with a beta" if goal == "reward" else ""} compares its answers with included' if copy else ""
-            raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory to train{beside}, more than this machine holds ({have}): '
+            raise JobError(f'every weight of {base} needs about {need:.0f} GB of GPU memory{each} to train{beside}, more than this machine holds ({have}): '
                            'train adapters ("method": "lora"), or every weight on a machine with more GPU memory', code="does_not_fit")
         four = "" if hub.four_bit_problem(entry) else f', or about {need4:.0f} GB on one GPU with its weights read at 4 bits and rows of {hub.FOUR_BIT_MIN_TOKENS} tokens ("bits": 4)'
         raise JobError(f"{base} needs about {need:.0f} GB of GPU memory to train adapters{four}, more than this machine holds ({have}): "
@@ -484,6 +485,11 @@ class Jobs:
         writes, what = 2_000_000_000, ""
         if settings.get("method") == "full":
             writes, what = 4 * at16, " (the model at 32 bits, and its encrypted copy)"
+            if settings.get("save_every"):
+                # Each checkpoint holds the weights and Adam's two means at 32
+                # bits, six times the 16-bit size: two are kept, and a third
+                # is written before the oldest goes (trainer/run.py).
+                writes, what = writes + 3 * 6 * at16, ' (the model at 32 bits, its encrypted copy, and the three checkpoints "save_every" holds at once)'
         elif on:
             writes, what = 2 * at16 + 2_000_000_000, f" (the weights of {on['model']} it trains on, kept beside it at 16 bits, and their encrypted copy)"
         try:
@@ -532,8 +538,12 @@ class Jobs:
             except S.SealError as err:
                 if goal != "code":
                     raise JobError(f'"from": {err}', err.status, err.code)
-                under = None  # (its owner's own code reads the folder as it likes)
-            on = {"model": under["model"], "path": str(under["path"])} if under else None
+                # Its owner's own code runs all the same, told in its log that
+                # what the adapter was trained on is not here, and never given
+                # the base's folder for it.
+                on = {"model": None, "path": None, "why": str(err)}
+            else:
+                on = {"model": under["model"], "path": str(under["path"])} if under else None
         return {"model": model, "path": str(folder), "method": method, "base": opened_base, "goal": state.get("goal") or record.get("goal"), "on": on}
 
     def _gpu_shape(self) -> str:
@@ -744,6 +754,9 @@ class Jobs:
                 # renters no more, whatever happens next.
                 write_json(self.owner_code_path, {"at": now_iso(), "job": job_id})
             self._set(job_id, state="training", phase="training", started=now_iso())
+            missing = ((job.get("from") or {}).get("on") or {}).get("why")
+            if missing:
+                self._log(job_id, f"FROM_WEIGHTS_DIR is not set: {missing}")
             self._log(job_id, "training starts: " + (job["code"]["run"] if job["goal"] == "code" else f"preset {job['goal']}"))
             code = self._process(job_id, cmd, cwd, env, stop)
             if stop.is_set():
@@ -775,7 +788,8 @@ class Jobs:
         (trainer/weights16.py): its exit code."""
         folder = self.root / job_id
         return self._process(job_id, [*(self.keeper or [sys.executable, str(Path(__file__).resolve().parent.parent / "trainer" / "weights16.py")]), source, str(folder / WEIGHTS)],
-                             str(folder), {k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")}, stop)
+                             str(folder), {**{k: v for k, v in os.environ.items() if not k.startswith("AGENTGATES_OWNER")},
+                                           "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1", "USE_HUB_KERNELS": "0"}, stop)
 
     def _opens_in_memory(self, job_id: str, out_dir: Path, stop: threading.Event) -> None:
         """A model trained in full is saved at 32 bits, so a job that goes on
@@ -797,7 +811,7 @@ class Jobs:
             self._log(job_id, f"the trained model stays as it was saved, {words}: a plain machine opens it (its copy at 16 bits could not be made: code {code})")
             shutil.rmtree(kept, ignore_errors=True)
             return
-        for p in sorted(kept.iterdir()):
+        for p in sorted(p for p in kept.iterdir() if p.is_file()):
             os.replace(p, out_dir / p.name)
         shutil.rmtree(kept, ignore_errors=True)
         self._log(job_id, f"the trained model is kept at 16 bits, {sum(p.stat().st_size for p in out_dir.glob('*.safetensors')) / 1e9:.0f} GB, as it is served: it was {words}")
@@ -956,8 +970,11 @@ class Jobs:
             env["FROM_MODEL_DIR"] = job["from"]["path"]
             # The weights an adapter was trained on: its base's, or those of
             # the model trained in full under it.
-            if job["from"]["method"] == "lora" and (job["from"].get("on") or base_dir is not None):
-                env["FROM_WEIGHTS_DIR"] = (job["from"].get("on") or {}).get("path") or str(base_dir)
+            if job["from"]["method"] == "lora":
+                on = job["from"].get("on")
+                under = on["path"] if on else base_dir
+                if under is not None:
+                    env["FROM_WEIGHTS_DIR"] = str(under)
         grant = self.grant()
         if grant:
             env["AGENTGATES_DATA_GRANT"] = grant
