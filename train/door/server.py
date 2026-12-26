@@ -116,6 +116,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
+from .cluster import BODY_MAX as CLUSTER_BODY_MAX
+from .cluster import Cluster, ClusterError, order_in
 from .files import FileError, Files
 from .hub import HubError
 from .jobs import OWNER_CODE_WORDS, JobError, Jobs
@@ -249,7 +251,7 @@ class Door:
     def __init__(self, *, owner: str, data_root: Path, catalog: Path, api: str, version: str, gpus=None, trainer=None, downloader=None, machine_key=None, opened_dir=None, server=None, rent_door: str | None = None,
                  watch: str | None = None, tls_pin: str | None = None, gpu_mode=None, gpu_must_be_confidential: bool = False, starter: dict | None = None,
                  plain: bool = False, data_cap_gb: int | None = None, machine_name: str | None = None, engine: list[str] | None | str = "image",
-                 hub_get=None, app_id: str | None = None):
+                 hub_get=None, app_id: str | None = None, place=None):
         key = agauth.owner_key(owner)
         if key is None:
             raise SystemExit("AGENTGATES_OWNER must be the owner's wallet address")
@@ -338,7 +340,9 @@ class Door:
         kwargs = {"downloader": downloader} if downloader else {}
         self.models = Models(catalog, data_root / "models", hub_get=hub_get, **kwargs)
         self.meter = None
-        if self.plain:
+        # (A cluster's machines have none unless their seller names one: its
+        # price covers their data, most of it what they send each other.)
+        if self.plain and not (place is not None and data_cap_gb is None):
             if not isinstance(data_cap_gb, int) or data_cap_gb < 1:
                 raise SystemExit("a plain machine moves at most the data its price covers: give it a cap in whole GB")
             self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json")
@@ -359,6 +363,9 @@ class Door:
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None, engine=engine)
         self.jobs.serving = self.serving.busy
+        # The first machine of a cluster (cluster.py): the others join it here.
+        self.cluster = Cluster(place, data_root, version) if place is not None else None
+        self.jobs.cluster = self.cluster
         self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
         self.jobs.to_store = self.to_store
         self.jobs.plain = self.plain
@@ -689,6 +696,7 @@ class Door:
             "gpuMode": self.gpu_mode(),
             **({"plain": True, "data": self.meter.state()} if self.meter is not None else {}),
             **({"gpuCheck": self.gpu_check()} if self.gpu_check() is not None else {}),
+            **({"cluster": self.cluster.state(self.gpus)} if self.cluster is not None else {}),
         }
 
 
@@ -907,9 +915,12 @@ class Handler(BaseHTTPRequestHandler):
                                  "gpuMode": self.door.gpu_mode().get("cc"),
                                  **({"plain": True} if self.door.plain else {}),
                                  **({"ownerCode": True} if self.door.jobs.owner_code() is not None else {}),
-                                 **({"gpuCheck": self.door.gpu_check()} if self.door.gpu_check() is not None else {})})
+                                 **({"gpuCheck": self.door.gpu_check()} if self.door.gpu_check() is not None else {}),
+                                 **({"cluster": self.door.cluster.health()} if self.door.cluster is not None else {})})
             return
         seg = [s for s in path.split("/") if s]
+        if seg[:1] == ["cluster"] and self.door.cluster is not None:
+            return self.cluster_route(method, seg)
         # On a machine that serves renters, the AI door asks the chat and
         # reads what is served; every other call is the owner's alone.
         door_ok = (method == "POST" and seg == ["v1", "chat", "completions"]) or (method == "GET" and seg == ["serve"])
@@ -1009,6 +1020,33 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(404, str(err), "unknown_base")
         except ValueError:
             self.refuse(400, "a number in the query does not parse", "bad_query")
+
+    def cluster_route(self, method: str, seg: list[str]) -> None:
+        """The cluster's other machines, each call under the cluster's key,
+        never the owner's signature: what to do next, and the files of it."""
+        c = self.door.cluster
+        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Transfer-Encoding") or length > CLUSTER_BODY_MAX:
+            return self.refuse(413, "a call of the cluster's is a short one", "too_large")
+        body = self.rfile.read(length) if length else b""
+        self.body_read = True
+        if not c.admits(method, self.path, self.headers.get("X-Cluster-Auth"), body):
+            return self.refuse(401, "this call does not carry this cluster's key", "not_this_cluster")
+        try:
+            if method == "POST" and seg == ["cluster", "next"]:
+                return self.send_json(200, c.next(self.json_of(body)))
+            if method == "GET" and seg == ["cluster", "file"]:
+                path, size = c.file(*order_in(self.path))
+                with path.open("rb") as f:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    shutil.copyfileobj(f, self.wfile, 8 << 20)
+                return
+        except (ClusterError, JobError, OSError) as err:
+            return self.refuse(409, str(err), "cluster")
+        return self.refuse(404, "a cluster's calls: POST /cluster/next, GET /cluster/file", "not_found")
 
     @staticmethod
     def small_call(method: str, seg: list[str]) -> bool:

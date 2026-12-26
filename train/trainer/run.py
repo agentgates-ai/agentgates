@@ -892,7 +892,8 @@ def main(job_path: str) -> None:
             raise SystemExit("at 4 bits across GPUs each GPU keeps whole experts, and this model's experts would be cut across them")
     four_words = (", its experts read at 4 bits, every other weight at 16" if shard else ", its weights read at 4 bits") if bits == 4 else ""
     say(f"{goal} on {job['base']['id']} ({job['base']['repo']} at {job['base']['revision'][:12]}), {method}{four_words}, "
-        f"{'GPUs: ' + str(torch.cuda.device_count()) if cuda else 'no GPU'}"
+        f"{'GPUs: ' + str(max(processes, torch.cuda.device_count())) if cuda else 'no GPU'}"
+        + (f" on {job['machines']} machines" if int(job.get("machines") or 1) > 1 else "")
         + (f", spread across {processes} GPUs" if shard else f", {processes} copies" if processes > 1 else ""))
 
     where_train: list[str] = []
@@ -995,7 +996,7 @@ def main(job_path: str) -> None:
             # passes enough for about sixty steps, five at most, unless the
             # settings say.
             if "epochs" not in named and "max_steps" not in named:
-                per_pass = max(1, math.ceil(len(train) / (int(s["batch_size"]) * int(s["grad_accum"]) * max(1, torch.cuda.device_count()))))
+                per_pass = max(1, math.ceil(len(train) / (int(s["batch_size"]) * int(s["grad_accum"]) * max(processes, torch.cuda.device_count()))))
                 s["epochs"] = max(1, min(5, math.ceil(60 / per_pass)))
                 if s["epochs"] > 1:
                     say(f"{s['epochs']} passes over the {len(train)} examples ({per_pass} steps a pass)")
@@ -1028,7 +1029,8 @@ def main(job_path: str) -> None:
     # A short run with a warm-up spends its first step at a learning rate of
     # zero (a run of one step learns nothing): under 34 steps there is none,
     # unless the settings name one.
-    steps = planned_steps(goal, len(train), s, max(1, torch.cuda.device_count()))
+    # (One process a GPU, on every machine of a cluster.)
+    steps = planned_steps(goal, len(train), s, max(processes, torch.cuda.device_count()))
     if "warmup" not in job.get("settings", {}) and steps < WARMUP_FROM_STEPS:
         s["warmup"] = 0.0
         say(f"about {steps} steps: no warm-up")

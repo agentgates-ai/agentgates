@@ -1,0 +1,458 @@
+"""One job on several machines (door/cluster.py): Python's standard library,
+no GPU, three machines on this computer, each with a folder of its own.
+
+    python3 -m unittest tests.test_cluster
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+from door import cluster as C  # noqa: E402
+from door import launch  # noqa: E402
+from door.jobs import JobError  # noqa: E402
+from door.models import Models  # noqa: E402
+from door.server import Door, serve  # noqa: E402
+from test_door import OWNER, Downloader, fake_catalog  # noqa: E402
+
+KEY = "ab" * 32
+H200 = {"name": "NVIDIA H200", "memoryGb": 141}
+
+# A trainer stand-in, started on every machine: it writes what it was told
+# and found, then does what the job's name says of its machine.
+STAND_IN = r'''
+import hashlib, json, os, sys, time
+job = json.load(open(sys.argv[1]))
+rank = os.environ["NODE_RANK"]
+folder = os.path.dirname(sys.argv[1])
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+seen = {"env": {k: os.environ.get(k) for k in ("NUM_NODES", "NODE_RANK", "GPUS_PER_NODE", "MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "FILES_DIR", "OUTPUT_DIR", "BASE_MODEL_DIR", "AGENTGATES_CLUSTER_KEY")},
+        "pid": os.getpid(), "data": [sha(p) for p in job["data"]], "paths": job["data"] + [job["output"], job["progress"], job["base"]["path"]],
+        "base": sorted(os.listdir(job["base"]["path"])), "gpus": job["gpus"], "machines": job["machines"], "parallel": job["parallel"]}
+out = os.path.join(os.environ["CLUSTER_TEST_OUT"], f"{job['name']}-{rank}.json")
+open(out + ".tmp", "w").write(json.dumps(seen)); os.replace(out + ".tmp", out)
+does = dict(p.split("=") for p in (job["name"] or "").split("--")[1:]).get(rank, "")
+print("machine", rank, "does", does or "its work", flush=True)
+if does == "fails":
+    open(os.path.join(folder, "stopped-5.txt"), "w").write("CUDA out of memory on this one")
+    print("=" * 40, flush=True); sys.exit(3)
+if does == "waits":
+    time.sleep(120)
+if rank == "0":
+    os.makedirs(job["output"], exist_ok=True)
+    open(os.path.join(job["output"], "adapter_model.safetensors"), "wb").write(b"weights")
+'''
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def until(what, seconds: float = 20.0, every: float = 0.05):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = what()
+        if got:
+            return got
+        time.sleep(every)
+    raise AssertionError("it did not happen in time")
+
+
+class PlaceTests(unittest.TestCase):
+    GOOD = {"AGENTGATES_CLUSTER_KEY": KEY, "AGENTGATES_CLUSTER_MACHINES": "4", "AGENTGATES_CLUSTER_RANK": "2", "AGENTGATES_CLUSTER_HEAD": "10.0.0.1"}
+
+    def test_a_machine_of_no_cluster(self):
+        env = {"NUM_NODES": "4", "WORLD_SIZE": "8"}
+        self.assertIsNone(C.place_of(env))
+        self.assertEqual(env, {"NUM_NODES": "4", "WORLD_SIZE": "8"})
+
+    def test_the_seller_s_names_and_a_provider_s(self):
+        env = dict(self.GOOD)
+        self.assertEqual(C.place_of(env), C.Place(4, 2, "10.0.0.1", 29500, bytes.fromhex(KEY)))
+        self.assertNotIn("AGENTGATES_CLUSTER_KEY", env)
+        env = {"AGENTGATES_CLUSTER_KEY": KEY, "NUM_NODES": "8", "NODE_RANK": "0", "PRIMARY_ADDR": "10.65.0.2", "MASTER_ADDR": "10.65.0.2", "MASTER_PORT": "29400",
+               "WORLD_SIZE": "64", "NCCL_IB_HCA": "mlx5"}
+        self.assertEqual(C.place_of(env), C.Place(8, 0, "10.65.0.2", 29500, bytes.fromhex(KEY)))
+        # A process started on this machine alone is one, never one of 64.
+        self.assertEqual(env, {"PRIMARY_ADDR": "10.65.0.2", "NCCL_IB_HCA": "mlx5"})
+        for head in ("fdaa::1", "::1", "head-0.cluster.local"):
+            self.assertEqual(C.place_of({**self.GOOD, "AGENTGATES_CLUSTER_HEAD": head}).head, head)
+
+    def test_settings_that_do_not_add_up(self):
+        for bad in ({"AGENTGATES_CLUSTER_KEY": "short"}, {"AGENTGATES_CLUSTER_MACHINES": "1"}, {"AGENTGATES_CLUSTER_MACHINES": ""}, {"AGENTGATES_CLUSTER_RANK": "4"},
+                    {"AGENTGATES_CLUSTER_RANK": "-1"}, {"AGENTGATES_CLUSTER_HEAD": ""}, {"AGENTGATES_CLUSTER_HEAD": "10.0.0.1 --x"}, {"AGENTGATES_CLUSTER_PORT": "80"}):
+            with self.assertRaises(SystemExit, msg=str(bad)):
+                C.place_of({**self.GOOD, **bad})
+
+    def test_what_a_job_s_processes_are_told(self):
+        place = C.place_of(dict(self.GOOD))
+        with unittest.mock.patch.object(C, "interface_to", return_value="ens1"), unittest.mock.patch.dict(os.environ, {"GLOO_SOCKET_IFNAME": "eth9"}):
+            os.environ.pop("NCCL_SOCKET_IFNAME", None)
+            self.assertEqual(place.env(8), {"NUM_NODES": "4", "NODE_RANK": "2", "GPUS_PER_NODE": "8", "MASTER_ADDR": "10.0.0.1", "MASTER_PORT": "29500", "NCCL_SOCKET_IFNAME": "=ens1"})
+        cmd = launch.across(place, 8, "/data/jobs/j/job.json")
+        self.assertEqual(cmd[1:], ["-m", "torch.distributed.run", "--nnodes", "4", "--nproc-per-node", "8", "--node-rank", "2", "--master-addr", "10.0.0.1",
+                                   "--master-port", "29500", "--max-restarts", "0", launch.RUNNER, "/data/jobs/j/job.json"])
+
+
+class ClusterCase(unittest.TestCase):
+    MACHINES = 3
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.out = self.root / "seen"
+        self.out.mkdir()
+        self.catalog, self.weights = fake_catalog(self.root)
+        self.stand_in = self.root / "stand_in.py"
+        self.stand_in.write_text(STAND_IN)
+        env = unittest.mock.patch.dict(os.environ, {"CLUSTER_TEST_OUT": str(self.out), "AGENTGATES_DOOR_QUIET": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        for name, value in (("BUSY_S", 0.2), ("HOLD_S", 0.5), ("STOP_GRACE_S", 3)):
+            patch = unittest.mock.patch.object(C, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.place = C.Place(self.MACHINES, 0, "127.0.0.1", 29500, bytes.fromhex(KEY))
+        self.door = Door(owner=OWNER, data_root=self.root / "first", catalog=self.catalog, api="http://127.0.0.1:9", version="test", gpus=[dict(H200)],
+                         trainer=[sys.executable, str(self.stand_in)], downloader=Downloader(self.weights), place=self.place, gpu_mode={"cc": "unknown"})
+        self.server = serve(self.door, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.members: list[C.Member] = []
+        self.rows = b'{"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]}\n' * 3
+        import io
+        self.door.files.put("rows.jsonl", io.BytesIO(self.rows), len(self.rows), hashlib.sha256(self.rows).hexdigest())
+
+    def tearDown(self):
+        for job_id in list(self.door.jobs.running):
+            try:
+                self.door.jobs.stop(job_id)
+            except JobError:
+                pass
+        for m in self.members:
+            m.over.set()
+        for m in self.members:
+            m.loop.join(15)
+        until(lambda: not any(r["thread"].is_alive() for r in self.door.jobs.running.values()))
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def join(self, rank: int, gpus=None, version: str = "test", key: str = KEY) -> C.Member:
+        place = C.Place(self.MACHINES, rank, "127.0.0.1", 29500, bytes.fromhex(key))
+        down = Downloader(self.weights)
+        m = C.Member(place, C.Head(place.key, "127.0.0.1", self.port, None), self.root / f"disk-{rank}", Models(self.catalog, self.root / f"disk-{rank}" / "m", downloader=down),
+                     version=version, gpus=gpus or [dict(H200)], api="http://127.0.0.1:9", trainer=[sys.executable, str(self.stand_in)])
+        m.down = down
+        m.loop = threading.Thread(target=m.run, daemon=True)
+        m.loop.start()
+        self.members.append(m)
+        return m
+
+    def whole(self):
+        for rank in range(1, self.MACHINES):
+            self.join(rank)
+        until(lambda: self.door.cluster.missing(self.door.gpus) is None)
+
+    def start(self, name: str, **more) -> str:
+        return self.door.jobs.start({"goal": "imitate", "base": "toy-1b", "data": ["rows.jsonl"], "name": name, **more})["id"]
+
+    def seen(self, name: str, rank: int) -> dict:
+        path = self.out / f"{name}-{rank}.json"
+        until(path.exists)
+        return json.loads(path.read_text())
+
+    def ended(self, job_id: str, seconds: float = 25.0) -> dict:
+        return until(lambda: (s := self.door.jobs.get(job_id))["state"] in ("done", "failed", "stopped") and s, seconds)
+
+    def log(self, job_id: str) -> str:
+        return (self.door.jobs.root / job_id / "log.txt").read_text()
+
+    def bare(self, m: C.Member) -> bool:
+        """Whether a machine holds nothing of a job."""
+        return not any((m.root / d).exists() for d in ("jobs", "files", "opened-files"))
+
+
+class JobTests(ClusterCase):
+    def test_a_job_waits_for_every_machine_then_runs_on_all(self):
+        self.join(1)
+        until(lambda: self.door.cluster.health()["here"] == 2)
+        with self.assertRaises(JobError) as err:
+            self.start("early")
+        self.assertEqual((err.exception.status, err.exception.code), (409, "cluster_not_whole"))
+        self.assertIn("2 of this cluster's 3 machines are here (not here yet: number 3)", str(err.exception))
+        self.join(2)
+        until(lambda: self.door.cluster.missing(self.door.gpus) is None)
+        job_id = self.start("all")
+        done = self.ended(job_id)
+        self.assertEqual(done["state"], "done", self.log(job_id))
+        self.assertEqual(done["parallel"]["gpus"], 3)
+        first = self.seen("all", 0)
+        for rank in range(3):
+            s = self.seen("all", rank)
+            self.assertEqual(s["env"]["NODE_RANK"], str(rank))
+            self.assertEqual({k: s["env"][k] for k in ("NUM_NODES", "GPUS_PER_NODE", "MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "AGENTGATES_CLUSTER_KEY")},
+                             {"NUM_NODES": "3", "GPUS_PER_NODE": "1", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500", "WORLD_SIZE": None, "AGENTGATES_CLUSTER_KEY": None})
+            self.assertEqual((s["gpus"], s["machines"], s["parallel"]), (3, 3, "replica"))
+            self.assertEqual(s["data"], [hashlib.sha256(self.rows).hexdigest()])
+            self.assertIn("model.safetensors", s["base"])
+            home = str(self.root / "first") if rank == 0 else str(self.members[rank - 1].root)
+            for p in s["paths"] + [s["env"]["FILES_DIR"], s["env"]["OUTPUT_DIR"], s["env"]["BASE_MODEL_DIR"]]:
+                self.assertTrue(p.startswith(home + "/"), f"{p} is not under {home}")
+        self.assertEqual(first["env"]["OUTPUT_DIR"], done["output"])
+        self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], ["adapter_model.safetensors"])
+        # Nothing of the job stays on the others; the base model does, and the
+        # next job fetches nothing.
+        for m in self.members:
+            until(lambda: self.bare(m))
+            self.assertTrue((m.root / "models" / "toy-1b" / "model.safetensors").is_file())
+            m.down.calls.clear()
+        self.assertTrue((self.root / "first" / "files" / "rows.jsonl").is_file())
+        self.assertEqual(self.ended(self.start("again"))["state"], "done")
+        self.assertEqual([m.down.calls for m in self.members], [[], []])
+
+    def test_one_machine_s_failure_ends_the_job_on_all(self):
+        self.whole()
+        name = "one--0=waits--1=waits--2=fails"
+        job_id = self.start(name)
+        pids = [self.seen(name, r)["pid"] for r in (0, 1)]
+        done = self.ended(job_id)
+        self.assertEqual(done["state"], "failed")
+        self.assertEqual(done["error"], "machine 3 of 3: CUDA out of memory on this one")
+        self.assertIn("machine 3 of 3, the end of its log:", self.log(job_id))
+        for pid in pids:
+            until(lambda: not alive(pid))
+        for m in self.members:
+            until(lambda: self.bare(m))
+
+    def test_the_first_machine_s_failure_ends_the_others(self):
+        self.whole()
+        name = "first--0=fails--1=waits--2=waits"
+        job_id = self.start(name)
+        pids = [self.seen(name, r)["pid"] for r in (1, 2)]
+        done = self.ended(job_id)
+        self.assertEqual((done["state"], done["error"]), ("failed", "CUDA out of memory on this one"))
+        for pid in pids:
+            until(lambda: not alive(pid))
+
+    def test_a_machine_that_fails_once_the_model_is_written_is_only_said(self):
+        self.whole()
+        job_id = self.start("late--2=fails")
+        done = self.ended(job_id)
+        if done["state"] == "failed":
+            # It failed before the first machine's processes had ended.
+            self.assertIn("machine 3 of 3", done["error"])
+        else:
+            self.assertIn("what they wrote is kept; machine 3 of 3: CUDA out of memory", self.log(job_id))
+
+    def test_its_owner_s_stop_ends_it_everywhere(self):
+        self.whole()
+        name = "stop--0=waits--1=waits--2=waits"
+        job_id = self.start(name)
+        pids = [self.seen(name, r)["pid"] for r in range(3)]
+        self.door.jobs.stop(job_id)
+        self.assertEqual(self.ended(job_id)["state"], "stopped")
+        for pid in pids:
+            until(lambda: not alive(pid))
+        for m in self.members:
+            until(lambda: self.bare(m))
+
+    def test_a_machine_that_starts_again_ends_the_job(self):
+        self.whole()
+        name = "again--0=waits--1=waits--2=waits"
+        job_id = self.start(name)
+        for r in range(3):
+            self.seen(name, r)
+        gone = self.members.pop()
+        gone.over.set()
+        gone.loop.join(15)
+        self.join(2)
+        done = self.ended(job_id)
+        self.assertEqual((done["state"], done["error"]), ("failed", "machine 3 of 3 started again while the job ran"))
+        until(lambda: self.door.cluster.missing(self.door.gpus) is None)
+        self.assertEqual(self.ended(self.start("after"))["state"], "done")
+
+    def test_a_silent_machine_ends_the_job(self):
+        self.whole()
+        name = "silent--0=waits--1=waits--2=waits"
+        job_id = self.start(name)
+        for r in range(3):
+            self.seen(name, r)
+        with unittest.mock.patch.object(C, "QUIET_S", 1.5):
+            gone = self.members[1]
+            gone.over.set()
+            gone.loop.join(15)
+            done = self.ended(job_id)
+        self.assertEqual((done["state"], done["error"]), ("failed", "machine 3 of 3 was not heard from for a minute"))
+
+    def test_a_machine_whose_first_one_is_gone_stops_its_work(self):
+        self.whole()
+        name = "alone--0=waits--1=waits--2=waits"
+        self.start(name)
+        pids = [self.seen(name, r)["pid"] for r in (1, 2)]
+        with unittest.mock.patch.object(C, "QUIET_S", 1.5), unittest.mock.patch.object(C.Head, "next", side_effect=OSError("no route")):
+            for pid in pids:
+                until(lambda: not alive(pid))
+            for m in self.members:
+                until(lambda: self.bare(m))
+
+    def test_machines_that_are_not_alike(self):
+        self.join(1, gpus=[dict(H200), dict(H200)])
+        self.join(2)
+        until(lambda: self.door.cluster.health()["here"] == 3)
+        with self.assertRaises(JobError) as err:
+            self.start("odd")
+        self.assertIn("machine 2 of 3 has 2 GPUs and the first one has 1", str(err.exception))
+
+    def test_another_image(self):
+        self.join(1)
+        self.join(2, version="older")
+        until(lambda: self.door.cluster.health()["here"] == 3)
+        with self.assertRaises(JobError) as err:
+            self.start("odd")
+        self.assertIn("machine 3 of 3 runs another image (older)", str(err.exception))
+
+    def test_the_owner_s_own_code_runs_on_every_machine(self):
+        self.whole()
+        run = 'echo "$NODE_RANK of $NUM_NODES at $MASTER_ADDR:$MASTER_PORT, $(wc -l < "$FILES_DIR/rows.jsonl") rows" > "$CLUSTER_TEST_OUT/code-$NODE_RANK"; echo x > "$OUTPUT_DIR/made-$NODE_RANK"'
+        job_id = self.door.jobs.start({"goal": "code", "data": ["rows.jsonl"], "name": "own", "code": {"run": run}})["id"]
+        self.assertEqual(self.ended(job_id)["state"], "done", self.log(job_id))
+        got = [" ".join((self.out / f"code-{r}").read_text().split()) for r in range(3)]
+        self.assertEqual(got, [f"{r} of 3 at 127.0.0.1:29500, 3 rows" for r in range(3)])
+        self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], ["made-0"])
+
+    def test_a_base_model_one_machine_cannot_fetch(self):
+        self.join(1)
+        bad = self.join(2)
+        bad.models.download = Downloader(self.weights, always_bad={"model.safetensors"})
+        until(lambda: self.door.cluster.missing(self.door.gpus) is None)
+        done = self.ended(self.start("fetch"))
+        self.assertEqual((done["state"], done["error"]), ("failed", "machine 3 of 3: model.safetensors did not match its hash twice"))
+
+
+class CallTests(ClusterCase):
+    def ask(self, method: str, path: str, body: bytes = b"", header: str | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(method, path, body=body or None, headers={"X-Cluster-Auth": header} if header else {})
+        res = conn.getresponse()
+        raw = res.read()
+        conn.close()
+        return res.status, raw
+
+    HELLO = json.dumps({"rank": 1, "boot": "0" * 8, "version": "test", "gpus": [H200], "order": None, "report": None, "hold": 0}).encode()
+
+    def test_only_this_cluster_s_key_and_each_call_once(self):
+        key = bytes.fromhex(KEY)
+        good = C.sign(key, "POST", "/cluster/next", self.HELLO)
+        self.assertEqual(self.ask("POST", "/cluster/next", self.HELLO, good), (200, b'{"order": null}'))
+        self.assertEqual(self.ask("POST", "/cluster/next", self.HELLO, good)[0], 401)  # seen before
+        for what, header, path, body in (
+            ("none", None, "/cluster/next", self.HELLO),
+            ("another cluster's", C.sign(bytes(32), "POST", "/cluster/next", self.HELLO), "/cluster/next", self.HELLO),
+            ("another body's", C.sign(key, "POST", "/cluster/next", b"{}"), "/cluster/next", self.HELLO),
+            ("another path's", C.sign(key, "POST", "/cluster/file", self.HELLO), "/cluster/next", self.HELLO),
+            ("an old one", C.sign(key, "POST", "/cluster/next", self.HELLO, at=time.time() - 400), "/cluster/next", self.HELLO),
+            ("one of tomorrow", C.sign(key, "POST", "/cluster/next", self.HELLO, at=time.time() + 400), "/cluster/next", self.HELLO),
+            ("no such text", "x:y:z", "/cluster/next", self.HELLO),
+        ):
+            status, raw = self.ask("POST", path, body, header)
+            self.assertEqual((status, json.loads(raw)["code"]), (401, "not_this_cluster"), what)
+
+    def test_the_cluster_s_key_opens_nothing_of_the_owner_s(self):
+        for path in ("/status", "/files", "/jobs"):
+            self.assertEqual(self.ask("GET", path, b"", C.sign(bytes.fromhex(KEY), "GET", path))[0], 401)
+
+    def test_a_file_is_named_by_its_place_in_the_newest_order_alone(self):
+        c = self.door.cluster
+        rows = self.door.files.path("rows.jsonl")
+        first = c.order("files", "j_0000000000", [rows])
+
+        def get(order, n):
+            path = f"/cluster/file?order={order}&n={n}"
+            return self.ask("GET", path, b"", C.sign(bytes.fromhex(KEY), "GET", path))
+
+        self.assertEqual(get(first, 0), (200, self.rows))
+        self.assertEqual([get(first, n)[0] for n in (1, -1, "../../etc/passwd")], [409, 409, 409])
+        c.clear("j_0000000000")
+        self.assertEqual(get(first, 0)[0], 409)
+        outside = self.root / "outside.txt"
+        outside.write_text("not the machine's")
+        (self.door.files.root / "link").symlink_to(outside)
+        for bad in (outside, self.door.files.root / "link", self.door.files.root):
+            with self.assertRaises(C.ClusterError):
+                c.order("files", "j_0000000000", [bad])
+
+    def test_a_machine_writes_inside_its_own_folder_alone(self):
+        m = self.join(1)
+        for bad in ("../x", "/etc/x", "a/../../x", "."):
+            with self.assertRaises(C.ClusterError):
+                m._inside(bad)
+        root = "/data"
+        self.assertEqual(m._own({"a": "/data/jobs/x", "b": ["/database/x", "/data", 3], "c": {"d": None}}, root),
+                         {"a": f"{m.root}/jobs/x", "b": ["/database/x", str(m.root), 3], "c": {"d": None}})
+
+    def test_a_call_that_names_no_such_machine(self):
+        for bad in ({"rank": 0}, {"rank": 3}, {"rank": True}, {"rank": "1"}, {"boot": "zz"}, {"gpus": None}):
+            body = json.dumps({**json.loads(self.HELLO), **bad}).encode()
+            self.assertEqual(self.ask("POST", "/cluster/next", body, C.sign(bytes.fromhex(KEY), "POST", "/cluster/next", body))[0], 409, str(bad))
+        self.assertEqual(self.door.cluster.members, {})
+
+    def test_health_says_how_many_are_here(self):
+        status, raw = self.ask("GET", "/health")
+        self.assertEqual(json.loads(raw)["cluster"], {"machines": 3, "here": 1})
+        self.whole()
+        self.assertEqual(json.loads(self.ask("GET", "/health")[1])["cluster"], {"machines": 3, "here": 3})
+        self.assertEqual([(e["machine"], e["here"], len(e["gpus"])) for e in self.door.status()["cluster"]["each"]], [(1, True, 1), (2, True, 1), (3, True, 1)])
+
+
+try:
+    import cryptography  # noqa: F401
+    HAVE = True
+except ImportError:
+    HAVE = False
+
+
+@unittest.skipUnless(HAVE, "the image's certificate library is not here")
+class PinnedTests(ClusterCase):
+    """The first machine's https key, checked before anything is sent."""
+
+    def test_the_key_it_was_told_and_no_other(self):
+        from door.tlsdoor import make_door_key
+
+        key, other = make_door_key(), make_door_key()
+        server = serve(self.door, 0, "127.0.0.1", tls=key, tls_folder=str(self.root))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            body = json.loads(CallTests.HELLO)
+            self.assertEqual(C.Head(bytes.fromhex(KEY), "127.0.0.1", port, key.pin).next(body, 0), {"order": None})
+            self.door.cluster.members.clear()
+            with self.assertRaises(C.ClusterError) as err:
+                C.Head(bytes.fromhex(KEY), "127.0.0.1", port, other.pin).next(body, 0)
+            self.assertIn("its https key is not this cluster's", str(err.exception))
+            self.assertEqual(self.door.cluster.members, {})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
