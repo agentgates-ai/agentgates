@@ -112,6 +112,56 @@ class PlaceTests(unittest.TestCase):
                                    "--master-port", "29500", "--max-restarts", "0", launch.RUNNER, "/data/jobs/j/job.json"])
 
 
+class WordsTests(unittest.TestCase):
+    """Why a job ended, in words its owner reads."""
+
+    # What PyTorch's launcher printed on a GPU machine whose process was
+    # killed (Train your AI session 32's run on two machines), shortened.
+    REPORT = """W1226 23:39:53 run.py:1100] Sending process 801 closing signal SIGTERM
+torch.distributed.elastic.multiprocessing.errors.ChildFailedError:
+=====================================================
+/opt/train/trainer/run.py FAILED
+-----------------------------------------------------
+Failures:
+[1]:
+  rank      : 6 (local_rank: 2)
+  exitcode  : -15 (pid: 803)
+  traceback : Signal 15 (SIGTERM) received by PID 803
+-----------------------------------------------------
+Root Cause (first observed failure):
+[0]:
+  rank      : 7 (local_rank: 3)
+  exitcode  : -9 (pid: 804)  (SIGKILL)
+  error_file: <N/A>
+  traceback : Signal 9 (SIGKILL) received by PID 804
+=====================================================
+"""
+
+    def words(self, log: str, **stopped) -> str | None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "log.txt").write_text(log)
+            for rank, words in stopped.items():
+                (Path(d) / f"stopped-{rank[1:]}.txt").write_text(words)
+            return C.last_words(Path(d))
+
+    def test_the_trainer_s_own_first(self):
+        self.assertEqual(self.words(self.REPORT, r7="", r6="no prompt fits"), "no prompt fits")
+
+    def test_a_process_the_system_killed(self):
+        self.assertEqual(self.words(self.REPORT), "the system ended one of its processes (signal 9, SIGKILL): most often the machine's memory ran out")
+
+    def test_the_last_line_that_says_something(self):
+        self.assertEqual(self.words("one\nValueError: no such file\n\n=======\n---\n"), "ValueError: no such file")
+        self.assertIsNone(self.words("\n====\n"))
+
+    def test_the_machine_that_failed_not_the_ones_that_lost_it(self):
+        lost = "RuntimeError: failed to get async error: invalid argument (run with NCCL_DEBUG=WARN for details)"
+        self.assertEqual(C.reason("machine 2 of 2: out of memory", lost), "machine 2 of 2: out of memory")
+        self.assertEqual(C.reason(f"machine 2 of 2: {lost}", "no prompt fits"), f"no prompt fits (machine 2 of 2: {lost})")
+        self.assertEqual(C.reason("machine 2 of 2: a", "b"), "machine 2 of 2: a (this machine: b)")
+        self.assertEqual(C.reason("machine 2 of 2: a", None), "machine 2 of 2: a")
+
+
 class ClusterCase(unittest.TestCase):
     MACHINES = 3
 

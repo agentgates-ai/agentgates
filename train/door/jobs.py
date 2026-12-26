@@ -879,7 +879,7 @@ class Jobs:
                     self._seal(job_id, job["sealTo"], False)
                 self._end(job_id, "done", 0, None)
             else:
-                self._end(job_id, "failed", code, self._stop_words(folder) or self._last_line(folder) or f"the training process ended with code {code}")
+                self._end(job_id, "failed", code, (C.last_words(folder) or f"the training process ended with code {code}")[:300])
         except ModelError as err:
             if str(err) == "stopped" or stop.is_set():
                 self._end(job_id, "stopped", None, None)
@@ -912,8 +912,7 @@ class Jobs:
                 self._log(job_id, f"this machine's processes ended well, and what they wrote is kept; {err}")
                 return
             if others.trouble(order):
-                own = C.stop_words(folder)
-                raise C.ClusterError(str(err) + (f" (this machine: {own})" if own else "")) from err
+                raise C.ClusterError(C.reason(str(err), C.stop_words(folder))) from err
 
     def _keep_at_16(self, job_id: str, source: str, stop: threading.Event) -> int:
         """A model's weights written again at 16 bits into the job's folder
@@ -1068,11 +1067,6 @@ class Jobs:
         progress = read_json(self.root / job_id / "progress.json") or {}
         self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})
         self._log(job_id, f"job {state}" + (f": {error}" if error else ""))
-
-    @staticmethod
-    def _stop_words(folder: Path) -> str | None:
-        words = C.stop_words(folder)
-        return words[:300] if words else None
 
     def _last_line(self, folder: Path) -> str | None:
         path = folder / "log.txt"

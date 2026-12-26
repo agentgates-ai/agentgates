@@ -681,9 +681,8 @@ class Member:
         if halt.is_set():
             raise ClusterError("stopped")
         if proc.returncode != 0:
-            tail = _tail(log)
-            self._say(order["id"], log=tail)
-            raise ClusterError(stop_words(folder) or (tail.strip().splitlines() or [f"its processes ended with code {proc.returncode}"])[-1])
+            self._say(order["id"], log=_tail(log))
+            raise ClusterError(last_words(folder) or f"its processes ended with code {proc.returncode}")
 
 
 def end(proc: subprocess.Popen, halt: threading.Event) -> None:
@@ -704,7 +703,7 @@ def end(proc: subprocess.Popen, halt: threading.Event) -> None:
 def _tail(path: Path) -> str:
     try:
         with path.open("rb") as f:
-            f.seek(max(0, path.stat().st_size - TAIL_MAX))
+            f.seek(max(0, path.stat().st_size - 2 * TAIL_MAX))
             return f.read().decode("utf-8", "replace")
     except OSError:
         return ""
@@ -722,6 +721,38 @@ def stop_words(folder: Path) -> str | None:
         if words:
             return words
     return None
+
+
+KILLED = re.compile(r"Signal (\d+) \((\w+)\) received by PID")
+# What a process says when another one of the same job is gone: the end of a
+# job that failed elsewhere, never its reason.
+FOLLOWS = re.compile(r"NCCL|async error|[Cc]onnection (?:was )?(?:reset|closed|refused)|recvValue|Broken pipe|TCPStore|heartbeat|remote process|ChildFailedError|SignalException")
+
+
+def last_words(folder: Path) -> str | None:
+    """Why a job's processes ended, by the trainer's own words, else by the
+    launcher's report (a process the system killed says nothing itself), else
+    the log's last line that says something."""
+    words = stop_words(folder)
+    if words:
+        return words
+    tail = _tail(folder / "log.txt")
+    killed = KILLED.search(tail.rpartition("Root Cause")[2] or tail)
+    if killed:
+        return (f"the system ended one of its processes (signal {killed.group(1)}, {killed.group(2)})"
+                + (": most often the machine's memory ran out" if killed.group(1) == "9" else ""))
+    said = [line.strip() for line in tail.splitlines() if re.search(r"\w", line)]
+    return said[-1] if said else None
+
+
+def reason(theirs: str, own: str | None) -> str:
+    """The words a job that failed on several machines ends with: the machine
+    that failed first in its own; this one's beside them where its processes
+    stopped for a reason of their own, and first where the other's only say
+    that this one was gone."""
+    if not own or FOLLOWS.search(own):
+        return theirs
+    return f"{own} ({theirs})" if FOLLOWS.search(theirs) else f"{theirs} (this machine: {own})"
 
 
 def order_in(path: str) -> tuple[str, str]:
