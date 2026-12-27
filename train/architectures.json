@@ -177,7 +177,6 @@
   "ModernBertDecoderForCausalLM",
   "Molmo3ForConditionalGeneration",
   "MoshiForCausalLM",
-  "MossTranscribeDiarizeForConditionalGeneration",
   "MptForCausalLM",
   "MuseGlimmerForConditionalGeneration",
   "MuseSparkForConditionalGeneration",
@@ -226,7 +225,6 @@
   "Qwen4MoeForCausalLM",
   "Qwen4MoeForConditionalGeneration",
   "RecurrentGemmaForCausalLM",
-  "ReformerModelWithLMHead",
   "RemBertForCausalLM",
   "RoCBertForCausalLM",
   "RoFormerForCausalLM",
@@ -253,8 +251,7 @@
   "YoutuForCausalLM",
   "Zamba2ForCausalLM",
   "ZambaForCausalLM",
-  "ZayaForCausalLM",
-  "xLSTMForCausalLM"
+  "ZayaForCausalLM"
  ],
  "kinds": [
   "EvollaModel",
@@ -1123,6 +1120,7 @@
   "JetMoeForCausalLM": "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory",
   "Kosmos2ForConditionalGeneration": "each of its examples needs an image, and this machine trains on text alone",
   "Molmo2ForConditionalGeneration": "it asks at every step which words stand for an image, which this trainer does not say",
+  "MossTranscribeDiarizeForConditionalGeneration": "it writes down who said what in a recording, and its repository's settings are in a form this image's transformers refuses",
   "MusicgenForCausalLM": "it writes music, and this machine trains on text",
   "MusicgenMelodyForCausalLM": "it writes music, and this machine trains on text",
   "OpenAIGPTLMHeadModel": "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory",
@@ -1132,12 +1130,14 @@
   "PerceptionLMForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
   "Pix2StructForConditionalGeneration": "each of its examples needs an image, and this machine trains on text alone",
   "Qwen3OmniMoeThinkerForConditionalGeneration": "its sound and image parts number their layers as its text part does, and the adapter library takes the ones for the other",
+  "ReformerModelWithLMHead": "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory",
   "T5Gemma2ForConditionalGeneration": "it reads with one model and writes with another, which this trainer does not train",
   "UdopForConditionalGeneration": "each of its examples needs an image, and this machine trains on text alone",
   "VisionEncoderDecoderModel": "each of its examples needs an image, and this machine trains on text alone",
   "XLMWithLMHeadModel": "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory",
   "XLNetLMHeadModel": "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory",
-  "XmodForCausalLM": "it asks for the language of every text, which this trainer does not say"
+  "XmodForCausalLM": "it asks for the language of every text, which this trainer does not say",
+  "xLSTMForCausalLM": "its repository's settings are in a form this image's transformers refuses"
  },
  "spreads": [
   "AXK1ForCausalLM",
@@ -1290,7 +1290,6 @@
   "ModernBertDecoderForCausalLM",
   "Molmo3ForConditionalGeneration",
   "MoshiForCausalLM",
-  "MossTranscribeDiarizeForConditionalGeneration",
   "MptForCausalLM",
   "MuseGlimmerForConditionalGeneration",
   "MuseSparkForConditionalGeneration",
@@ -1351,8 +1350,7 @@
   "YoutuForCausalLM",
   "Zamba2ForCausalLM",
   "ZambaForCausalLM",
-  "ZayaForCausalLM",
-  "xLSTMForCausalLM"
+  "ZayaForCausalLM"
  ],
  "notSpread": {
   "Qwen4ExpForCausalLM": "its n-gram table, about 95 GB joined from 512 pieces inside a layer, would be read whole on every GPU before its share is cut",

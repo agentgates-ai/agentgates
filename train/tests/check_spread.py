@@ -139,7 +139,7 @@ INKLING = {
         "use_gate_bias": True, "gate_activation": "sigmoid", "norm_after_topk": True, "use_global_scale": True},
     "audio_config": {"decoder_dmodel": 256, "n_mel_bins": 8, "mel_vocab_size": 16, "bias": False, "dmel_min_value": -7.0, "dmel_max_value": 2.0,
                      "use_audio_norm": True, "audio_mode": "dmel"},
-    "vision_config": {"vision_encoder_type": "hmlp", "decoder_dmodel": 256, "patch_size": 40, "temporal_patch_size": 2, "n_channels": 3, "n_layers": 4,
+    "vision_config": {"vision_encoder_type": "hmlp", "decoder_dmodel": 256, "patch_size": 8, "temporal_patch_size": 2, "n_channels": 3, "n_layers": 4,
                       "use_vision_norm": True},
     "mtp_config": {"num_nextn_predict_layers": 1, "chain_hidden_post_norm": False, "local_layer_ids": [0]},
 }

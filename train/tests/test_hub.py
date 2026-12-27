@@ -122,6 +122,12 @@ class HubTests(unittest.TestCase):
             # Kept at 4 bits in a form the trainer does not open (no bitsandbytes, AWQ or GPTQ in the image).
             (None, {**CONFIG, "quantization_config": {"quant_method": "bitsandbytes"}}, "quantized_model", "does not open"),
             (None, {**CONFIG, "quantization_config": {"quant_method": "awq"}}, "quantized_model", "does not open"),
+            # Packed, and no method named: MLX's, NVIDIA's, and by the Hub's count of number types.
+            (None, {**CONFIG, "quantization": {"group_size": 64, "bits": 4}}, "quantized_model", "packed for Apple computers (MLX)"),
+            (api_info(siblings=api_info()["siblings"] + [{"rfilename": "hf_quant_config.json", "size": 2, "blobId": blob(b"{}")}]), None, "quantized_model", "NVIDIA's own engine"),
+            (api_info(safetensors={"total": 1000, "parameters": {"F32": 1, "BF16": 157, "F8_E4M3": 842}}), None, "quantized_model", "packed as F8_E4M3 numbers"),
+            (api_info(safetensors={"total": 1000, "parameters": {"U32": 980, "BF16": 20}}), None, "quantized_model", "packed as U32 numbers"),
+            (api_info(safetensors={"total": 1000, "parameters": {"U8": 826, "BF16": 174}}), None, "quantized_model", "packed as U8 numbers"),
             # A weight file under a name the machine does not fetch.
             (api_info(siblings=api_info()["siblings"] + [{"rfilename": "bad name.safetensors", "size": 4, "lfs": {"sha256": "0" * 64, "size": 4}}]), None, "bad_file_name", "does not fetch"),
         ]
@@ -133,6 +139,9 @@ class HubTests(unittest.TestCase):
         with self.assertRaises(hub.HubError) as ctx:
             hub.read_entry(REPO, REV, get=lambda url, binary=False: None)
         self.assertEqual(ctx.exception.code, "unknown_base")
+        # Old attention masks kept as bytes, and an 8-bit form its config names, are no packing.
+        for types, config in (({"F16": 737, "U8": 263}, None), ({"BF16": 98, "BOOL": 2, "I64": 1}, None), ({"BF16": 6, "F8_E4M3": 994}, {**CONFIG, "quantization_config": {"quant_method": "fp8"}})):
+            self.assertTrue(hub.read_entry(REPO, REV, get=hub_get(api_info(safetensors={"total": 1000, "parameters": types}), config))["trains"], types)
         # Word lists transformers builds a tokenizer from by itself.
         for files in (("vocab.json", "merges.txt"), ("vocab.txt",)):
             self.assertTrue(hub.read_entry(REPO, REV, get=hub_get(without_tokenizer(*files)))["trains"])

@@ -143,6 +143,12 @@ SQUARE_COUNTS = 64
 # dequantizes them): any other quantized checkpoint needs a library the image
 # does not hold.
 OPENED_QUANT = ("fp8", "mxfp4")
+# Weights packed in a form their config.json gives no method for: MLX's (its
+# own "quantization"), NVIDIA's (hf_quant_config.json beside it), or whatever
+# keeps them in one of these number types, by the Hub's count of the
+# repository's values. Accepted until Train your AI session 32: 243 of the
+# 1,625 open models people use most were MLX's, and none could load.
+PACKED_TYPES = ("U32", "U16", "I32", "I16", "I8", "F8_E4M3", "F8_E5M2", "F8_E8M0", "F6_E2M3", "F6_E3M2", "F4")
 # A file this large or larger comes in several pieces at once.
 WIDE_FILE = 1 << 30
 # A GPU's memory in GB by the name the machine's shape gives it, for a
@@ -245,6 +251,22 @@ def tokenizer_read(names) -> bool:
     does not hold: until Train your AI session 32 such a model was accepted
     and its job failed once the weights were down (Qwen4 35B-A3B)."""
     return "tokenizer.json" in names or {"vocab.json", "merges.txt"} <= set(names) or "vocab.txt" in names
+
+
+def packed(config: dict, names, types: dict | None) -> str | None:
+    """How a repository's weights are packed where its config.json names no
+    method, in words, or None: plain numbers, as far as it says. (Old models
+    keep their attention's masks as bytes beside plain weights: bytes count
+    where they are most of the values.)"""
+    if isinstance(config.get("quantization"), dict):
+        return "for Apple computers (MLX)"
+    if "hf_quant_config.json" in names:
+        return "for NVIDIA's own engine (hf_quant_config.json)"
+    types = {k: v for k, v in (types or {}).items() if isinstance(v, int) and v > 0}
+    total = sum(types.values())
+    if sum(types.get(k, 0) for k in PACKED_TYPES) > 0.01 * total or types.get("U8", 0) > 0.5 * total:
+        return "as " + max(types, key=lambda k: types[k] if k in PACKED_TYPES or k == "U8" else 0) + " numbers"
+    return None
 
 
 def text_config(config: dict) -> dict:
@@ -413,6 +435,9 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
     quant = (config.get("quantization_config") or {}).get("quant_method") if isinstance(config.get("quantization_config"), dict) else None
     if quant and str(quant).lower() not in OPENED_QUANT:
         raise HubError(f"{repo} keeps its weights as {quant}, a form this image's trainer does not open: the model at full or 8-bit precision trains", 400, "quantized_model")
+    how = None if quant else packed(config, names, (info.get("safetensors") or {}).get("parameters"))
+    if how:
+        raise HubError(f"{repo} keeps its weights packed {how}, a form this image's trainer does not open: the model it was made from trains", 400, "quantized_model")
     t = text_config(config)
     params = (info.get("safetensors") or {}).get("total")
     return {
