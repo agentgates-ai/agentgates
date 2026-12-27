@@ -26,6 +26,7 @@ more, and the layer being worked on in full.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import urllib.error
@@ -119,6 +120,10 @@ BITS = (4, 16)
 # Qwen3.8 27B on one 24 GB card) trained rows of 100 tokens at a peak of 19.2
 # GB and ran out of memory on one of 4,000.
 FOUR_BIT_MIN_TOKENS = 1024
+# Beside a spread model's weights and rows: CUDA's own memory, the adapter,
+# its gradients and its optimizer; on a small GPU, which holds a small share
+# of a smaller model, a tenth of it.
+SPREAD_RUNTIME = 4e9
 # Checkpoints kept at fewer bits that the trainer opens at full width (TRL
 # dequantizes them): any other quantized checkpoint needs a library the image
 # does not hold.
@@ -265,7 +270,7 @@ def moe_layers_of(config: dict) -> int | None:
         return None
     kinds = t.get("mlp_layer_types")
     if isinstance(kinds, list) and len(kinds) == layers:
-        return sum(1 for k in kinds if str(k).lower() in ("sparse", "moe"))
+        return sum(1 for k in kinds if str(k).lower() in ("sparse", "moe", "hash_moe"))
     freq = t.get("moe_layer_freq")
     if isinstance(freq, list) and len(freq) == layers:
         return sum(1 for f in freq if f)
@@ -283,6 +288,16 @@ def moe_layers_of(config: dict) -> int | None:
         if model_type in DENSE_FIRST_BY_TYPE:
             return max(0, layers - DENSE_FIRST_BY_TYPE[model_type])
     return None
+
+
+def attention_of(config: dict) -> dict:
+    """What a row's memory hangs on beside the model's width and depth
+    (row_costs): its attention heads, the heads of a sparse attention's
+    indexer, and how many streams run between its layers (hyper-connections:
+    DeepSeek V4 and GLM-5.3 Flash carry four, where others carry one)."""
+    t = text_config(config)
+    whole = lambda key: t.get(key) if isinstance(t.get(key), int) and not isinstance(t.get(key), bool) and t.get(key) > 0 else None
+    return {"heads": whole("num_attention_heads"), "index_heads": whole("index_n_heads"), "streams": whole("hc_mult") or 1}
 
 
 def is_moe(config: dict) -> bool:
@@ -366,6 +381,7 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
         "layers": t.get("num_hidden_layers") if isinstance(t.get("num_hidden_layers"), int) else None,
         "vocab": t.get("vocab_size") if isinstance(t.get("vocab_size"), int) else None,
         "hidden": t.get("hidden_size") if isinstance(t.get("hidden_size"), int) else None,
+        **attention_of(config),
         "quantized": quant, "moe": is_moe(config), "experts": experts_of(config),
         "expert_width": expert_width_of(config) if is_moe(config) else None,
         "moe_layers": moe_layers_of(config) if is_moe(config) else None, "listed": False, **support,
@@ -380,6 +396,14 @@ def experts_whole(entry: dict, gpus: int) -> bool:
     experts = entry.get("experts")
     return (isinstance(experts, int) and gpus > 1 and experts % gpus == 0
             and (entry.get("model_type") in architectures().get("expertsWhole", ()) or experts_left(entry)))
+
+
+# Model types whose adapter trained at 16 bits no serving process of this
+# image answers with: vLLM's own class for DeepSeek V4 names its layers as
+# its maker does (wq_a, wkv), not as the adapter does (the second model's
+# review of Train your AI session 32, finding 3). Trained with its experts at
+# 4 bits, transformers serves it.
+SERVED_AT_4_BITS_ALONE = ("deepseek_v4",)
 
 
 def experts_left(entry: dict) -> bool:
@@ -529,21 +553,52 @@ def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     need = four_bit_spread_need(entry, n)
     if need is None:
         return None
-    tokens = int((min(gpus_gb) * 1e9 - need) // token_bytes(entry))
+    tokens = row_tokens(entry, min(gpus_gb) * 1e9 - need)
     if tokens < FOUR_BIT_MIN_TOKENS:
         return None
     return {"parallel": "shard", "gpus": n, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
 
 
 def token_bytes(entry: dict) -> int:
-    """A row's GPU memory per token while an adapter trains at 4 bits, an
-    estimate: its word scores over the whole vocabulary (in 16 and 32 bits,
-    and their gradients, 12 bytes a word) and each layer's kept input, twice
-    over. More than a row takes: 0.9 MB a token measured on Qwen3 14B where
-    this counts 2.6 (Train your AI session 21), since TRL works its scores
-    out in tiles (full_token_bytes)."""
+    """A row's GPU memory per token while an adapter trains, an estimate: its
+    word scores over the whole vocabulary (in 16 and 32 bits, and their
+    gradients, 12 bytes a word) and each layer's kept input, twice over, or
+    the streams a model carries between its layers and a quarter more. More
+    than a row takes: 0.9 MB a token measured on Qwen3 14B where this counts
+    2.6 (Train your AI session 21), since TRL works its scores out in tiles
+    (full_token_bytes)."""
     vocab, layers, hidden = _shape(entry)
-    return 12 * vocab + 4 * hidden * layers
+    streams = entry.get("streams") if isinstance(entry.get("streams"), int) else 1
+    return 12 * vocab + int(max(4, 2.5 * streams) * hidden * layers)
+
+
+def square_bytes(entry: dict) -> int:
+    """What a row takes by the square of its length, bytes, on top of
+    token_bytes: nothing with PyTorch's attention. A model transformers runs
+    with its plain attention alone holds a score a pair of words a head,
+    partly at 32 bits (15 bytes); a sparse attention's indexer scores every
+    pair too (12 bytes a head of its own). One layer at a time: the others'
+    are worked out again on the way back. Counted in the libraries' source
+    by the second model's review of Train your AI session 32: a row of 4,096
+    tokens takes DeepSeek V4 Pro 34 GB so, and nothing had counted it."""
+    whole = lambda key: entry.get(key) if isinstance(entry.get(key), int) and entry.get(key) > 0 else 0
+    if entry.get("model_type") in architectures().get("eagerOnly", ()):
+        return 15 * whole("heads")
+    return 12 * whole("index_heads")
+
+
+def row_need(entry: dict, tokens: int) -> float:
+    """The GPU memory a row of `tokens` takes while an adapter trains."""
+    return token_bytes(entry) * tokens + square_bytes(entry) * tokens * tokens
+
+
+def row_tokens(entry: dict, room: float) -> int:
+    """The longest row `room` bytes hold. Several shorter rows of as many
+    tokens in all take no more: the square falls faster than the count."""
+    if room <= 0:
+        return 0
+    b, a = token_bytes(entry), square_bytes(entry)
+    return int(room // b) if not a else int((math.sqrt(b * b + 4 * a * room) - b) / (2 * a))
 
 
 def full_token_bytes(entry: dict, kept: bool = False) -> int:
@@ -594,7 +649,7 @@ def four_bit_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     if not gpus_gb or four_bit_problem(entry):
         return None
     need = four_bit_need(entry)
-    tokens = int((gpus_gb[0] * 1e9 - need) // token_bytes(entry))
+    tokens = row_tokens(entry, gpus_gb[0] * 1e9 - need)
     if tokens < FOUR_BIT_MIN_TOKENS:
         return None
     return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
@@ -695,6 +750,13 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
         # Pro's is 1.7 GB of a layer's 52).
         layer = max(0, w - 2 * (experts_values(entry) or 0)) / layers
     per = w / n * LORA_ROOM + held * layer
-    if per <= each:
-        return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1)}
-    return None
+    if per > each:
+        return None
+    # The longest row each GPU holds beside its share of the weights, the
+    # layers being worked on, one layer's own experts copied while they work
+    # (FSDP2's), and the runtime with the adapter.
+    copied = 2 * (experts_layer_values(entry) or 0) / n if whole else 0
+    tokens = row_tokens(entry, each - w / n - held * layer - copied - min(SPREAD_RUNTIME, each / 10))
+    if tokens < FOUR_BIT_MIN_TOKENS:
+        return None
+    return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1), "tokens": tokens // 256 * 256}

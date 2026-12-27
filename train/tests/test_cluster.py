@@ -154,6 +154,11 @@ Root Cause (first observed failure):
     def test_a_process_the_system_killed(self):
         self.assertEqual(self.words(self.REPORT), "the system ended one of its processes (signal 9, SIGKILL): most often the machine's memory ran out")
 
+    def test_a_process_with_a_reason_before_one_that_lost_it(self):
+        lost = "RuntimeError: NCCL communicator was aborted on rank 0"
+        self.assertEqual(self.words("", r0=lost, r3="CUDA out of memory"), "CUDA out of memory")
+        self.assertEqual(self.words("", r0=lost, r3="Connection reset by peer"), lost)
+
     def test_the_last_line_that_says_something(self):
         self.assertEqual(self.words("one\nValueError: no such file\n\n=======\n---\n"), "ValueError: no such file")
         self.assertIsNone(self.words("\n====\n"))

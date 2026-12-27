@@ -452,7 +452,8 @@ class Jobs:
         if len(who) > 1:
             self._room_there(who, base, entry, [*names, *evals, *([code["file"]] if goal == "code" and code.get("file") else [])], start_from)
         if parallel and parallel.get("tokens"):
-            self._rows_fit(base, goal, settings, int(parallel["tokens"]), "at 4 bits" if parallel.get("bits") == 4 else "with every weight trained", [self.files.path(n) for n in names])
+            how = "at 4 bits" if parallel.get("bits") == 4 else "spread across the GPUs" if parallel["parallel"] == "shard" else "with every weight trained"
+            self._rows_fit(base, goal, settings, int(parallel["tokens"]), how, [self.files.path(n) for n in names])
         if parallel and parallel.get("bits") == 4 and entry is not None and entry.get("moe") and settings.get("gradient_checkpointing") is False:
             # Each layer's experts are read back to 16 bits as it computes;
             # without its activations worked out again on the way back, every
@@ -469,7 +470,17 @@ class Jobs:
             "from": start_from,
             "parallel": parallel,
             **({"who": who, "machines": len(who)} if self.cluster is not None else {}),
+            **({"note": note} if (note := self._served_note(base, entry, parallel) if goal != "code" else None) else {}),
         }
+
+    @staticmethod
+    def _served_note(base: str, entry: dict | None, parallel: dict | None) -> str | None:
+        """What the owner is told before they pay or start: a model whose
+        trained adapter this machine cannot answer with."""
+        if entry is None or entry.get("model_type") not in hub.SERVED_AT_4_BITS_ALONE or not parallel or parallel.get("bits") == 4:
+            return None
+        return (f"an adapter trained on {base} at 16 bits is not served on this machine: the serving engine names this model's layers otherwise. It is yours to "
+                'download and serve elsewhere; trained with its experts at 4 bits ("bits": 4) it is served here')
 
     def _parallel_for(self, base: str, entry: dict, settings: dict, goal: str | None = None, who: list[int] | None = None) -> dict:
         """How the model trains on this machine's GPUs (door/hub.py
@@ -519,10 +530,10 @@ class Jobs:
                            f'("gradient_checkpointing": false), it leaves no room for a row of {hub.FULL_KEPT_TOKENS} tokens. Leave "gradient_checkpointing" out, or true', code="bad_setting")
         need = hub.train_bytes(entry) * hub.LORA_ROOM / 1e9
         # At 4 bits: the weights, their room, and a row of FOUR_BIT_MIN_TOKENS.
-        need4 = (hub.four_bit_need(entry) + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
+        need4 = (hub.four_bit_need(entry) + hub.row_need(entry, hub.FOUR_BIT_MIN_TOKENS)) / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
         spread4 = hub.four_bit_spread_need(entry, n) if n > 1 and hub.experts_whole(entry, n) and hub.experts_at_4_bits(entry, True) else None
-        spread_words = (f", or about {(spread4 + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9:.0f} GB on each of this machine's {n} GPUs "
+        spread_words = (f", or about {(spread4 + hub.row_need(entry, hub.FOUR_BIT_MIN_TOKENS)) / 1e9:.0f} GB on each of this machine's {n} GPUs "
                         "with its experts alone read at 4 bits") if spread4 is not None else ""
         if bits == 4:
             raise JobError(f"at 4 bits {base} needs about {need4:.0f} GB on one GPU to train an adapter on rows of {hub.FOUR_BIT_MIN_TOKENS} tokens{spread_words}, more than this machine holds ({have}): "
@@ -895,12 +906,13 @@ class Jobs:
                           + (f" (its license file begins: {entry['license']['first_line']})" if not entry.get("listed", True) and entry["license"].get("first_line") else ""))
                 plan = job.get("parallel") or {}
                 if plan.get("parallel") == "shard":
-                    self._log(job_id, f"it is spread across the {'machine' if others is None else 'cluster'}'s {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)")
+                    self._log(job_id, f"it is spread across the {'machine' if others is None else 'cluster'}'s {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)"
+                              + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") and plan.get("bits") != 4 else ""))
                 if plan.get("bits") == 4:
                     where = (f"its experts alone are read at 4 bits, every other weight at 16, to train an adapter spread across its {plan['gpus']} GPUs, about {plan.get('perGpuGb')} GB on each (an estimate)"
                              if plan.get("parallel") == "shard" else f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
                     self._log(job_id, where + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
-                elif plan.get("tokens"):
+                elif plan.get("tokens") and plan.get("parallel") != "shard":
                     where = "each GPU, a copy on each" if plan.get("gpus") != 1 else "the GPU" if len(self.gpus) == 1 else f"the first of its {len(self.gpus)} GPUs (a copy on each would not fit)"
                     self._log(job_id, f"every weight is trained, about {plan.get('perGpuGb')} GB on {where} (an estimate), with room for about {plan['tokens']} tokens a step")
                 last = {"t": 0.0}

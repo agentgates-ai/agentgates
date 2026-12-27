@@ -311,6 +311,10 @@ class Models:
             # width: read from the model's own config.json beside it.
             config = read_json(self.dir_of(model_id) / "config.json", None)
             kept = {**kept, "expert_width": hub.expert_width_of(config) if isinstance(config, dict) else None}
+        if "streams" not in kept:
+            # Before train 0.21.0, which reads what a row's memory hangs on.
+            config = read_json(self.dir_of(model_id) / "config.json", None)
+            kept = {**kept, **(hub.attention_of(config) if isinstance(config, dict) else {})}
         return kept
 
     def resolve(self, model_id: str) -> dict:

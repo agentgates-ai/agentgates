@@ -31,6 +31,9 @@ Read from the two libraries' own source files, parsed and never run:
   PEFT would train: on one GPU the trainer's adapter trains them; spread
   across GPUs it leaves them alone (trainer/adapter.py leave_experts_alone),
   so each GPU keeps its own whole, and the engine serves the adapter;
+- eagerOnly: the model types transformers runs with its plain attention alone
+  (no `_supports_sdpa`): it holds a score a pair of words, so a row's memory
+  grows with the square of its length (door/hub.py row_costs);
 - fourBitSpread: those of expertsLeft whose experts have the layout read at 4
   bits, once spread so.
 
@@ -298,6 +301,37 @@ FOUR_BIT_LAYOUT = {"is_transposed": False, "is_concatenated": True, "has_bias": 
 FOUR_BIT_PARAMS = {"gate_up_proj", "up_proj", "down_proj"}
 
 
+def types_of(folder: Path) -> set[str]:
+    """The model types the config classes of a model's folder name."""
+    out: set[str] = set()
+    for path in sorted(folder.glob("configuration_*.py")):
+        for c in (n for n in ast.parse(path.read_text("utf-8")).body if isinstance(n, ast.ClassDef)):
+            for node in c.body:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if any(isinstance(t, ast.Name) and t.id == "model_type" for t in targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        out.add(node.value.value)
+    return out
+
+
+def eager_only(tf: Path, trains: set[str]) -> set[str]:
+    """The types of the models trained here whose folder's own base class
+    does not say it runs with PyTorch's attention."""
+    out: set[str] = set()
+    for folder in sorted(p for p in (tf / "models").iterdir() if p.is_dir()):
+        runs, ours = False, False
+        for path in sorted(folder.glob("modeling_*.py")):
+            for c in (n for n in ast.parse(path.read_text("utf-8")).body if isinstance(n, ast.ClassDef)):
+                ours = ours or c.name in trains
+                for node in c.body:
+                    if (c.name.endswith("PreTrainedModel") and isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is True
+                            and any(isinstance(t, ast.Name) and t.id == "_supports_sdpa" for t in node.targets)):
+                        runs = True
+        if ours and not runs:
+            out |= types_of(folder)
+    return out
+
+
 def four_bit_layout(tf: Path) -> set[str]:
     """The model types whose experts have the layout the image reads at 4
     bits: every experts class of the model's modeling file has the layout
@@ -381,6 +415,7 @@ def main() -> None:
         "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},
         "expertsWhole": sorted(alone & planned),
         "expertsLeft": sorted(planned - alone),
+        "eagerOnly": sorted(eager_only(tf, trains)),
         "fourBitExperts": sorted(peft_leaves_alone(tf, pf, four)),
         "fourBitSpread": sorted((planned - alone) & four),
         "notFourBit": {k: NOT_FOUR_BIT[k] for k in sorted(NOT_FOUR_BIT)},

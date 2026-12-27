@@ -58,7 +58,16 @@ def experts_untouched(folder) -> bool:
     from pathlib import Path
 
     cfg = json.loads(Path(folder, "adapter_config.json").read_text("utf-8"))
-    return not any("gate.weight" not in str(p) for p in cfg.get("target_parameters") or [])
+    if any("gate.weight" not in str(p) for p in cfg.get("target_parameters") or []):
+        return False
+    # An adapter its owner's own code made may name its experts one by one,
+    # in its weights alone.
+    for f in sorted(Path(folder).glob("adapter_model*.safetensors")):
+        with f.open("rb") as h:
+            head = json.loads(h.read(int.from_bytes(h.read(8), "little")))
+        if any(".experts." in k and ".lora_" in k for k in head):
+            return False
+    return True
 
 
 def type_of(model_path) -> str | None:

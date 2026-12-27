@@ -1093,21 +1093,23 @@ def _tail(path: Path) -> str:
 def stop_words(folder: Path) -> str | None:
     """What the trainer said when it stopped, the first process's first
     (trainer/run.py keeps them, one file a process): on several GPUs the
-    log's last line is the launcher's report, a row of "=", not them."""
+    log's last line is the launcher's report, a row of "=", not them. One
+    that only says another process was gone gives way to one with a reason."""
+    said = []
     for f in sorted(folder.glob("stopped-*.txt"), key=lambda p: (len(p.name), p.name)):
         try:
             words = " ".join(f.read_text("utf-8", "replace").split())
         except OSError:
             continue
         if words:
-            return words
-    return None
+            said.append(words)
+    return next((w for w in said if not FOLLOWS.search(w)), said[0] if said else None)
 
 
 KILLED = re.compile(r"Signal (\d+) \((\w+)\) received by PID")
 # What a process says when another one of the same job is gone: the end of a
 # job that failed elsewhere, never its reason.
-FOLLOWS = re.compile(r"NCCL|async error|[Cc]onnection (?:was )?(?:reset|closed|refused)|recvValue|Broken pipe|TCPStore|heartbeat|remote process|ChildFailedError|SignalException")
+FOLLOWS = re.compile(r"NCCL|async error|tensor with negative dimension|[Cc]onnection (?:was )?(?:reset|closed|refused)|recvValue|Broken pipe|TCPStore|heartbeat|remote process|ChildFailedError|SignalException")
 
 
 def last_words(folder: Path) -> str | None:

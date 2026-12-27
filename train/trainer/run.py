@@ -1013,8 +1013,10 @@ def main(job_path: str) -> None:
     # token_bytes): a longer row is left out at 4 bits, or cut as its
     # max_length cuts it, said, never run out of memory on (proof 2b, session
     # 21; every weight, which was planned with no room for rows, session 31).
-    budget = int(job.get("tokens") or 0) if bits == 4 or method == "full" else 0
-    how = "at 4 bits" if bits == 4 else "with every weight trained"
+    # (Spread at 16 bits too: some models' attention takes memory by the
+    # square of a row's length; the second model's review of session 32.)
+    budget = int(job.get("tokens") or 0) if bits == 4 or method == "full" or shard else 0
+    how = "at 4 bits" if bits == 4 else "spread across the GPUs" if shard else "with every weight trained"
     if budget:
         # The GPU's room beside the weights is one row's at 4 bits (the
         # second model's review of session 21). A pair of answers is two
@@ -1156,7 +1158,7 @@ def main(job_path: str) -> None:
         # accelerate's thirty minutes (transformers' own for this loading).
         **({"gradient_checkpointing_kwargs": {"use_reentrant": False}, "ddp_timeout": 7200} if shard else {}),
         # (The Trainer's own evaluation reads eight rows at once.)
-        **({"per_device_eval_batch_size": 1} if budget and goal != "reward" and (bits == 4 or 8 * int(s["max_length"]) * (2 if goal == "prefer" else 1) > budget) else {}),
+        **({"per_device_eval_batch_size": 1} if budget and goal != "reward" and (bits == 4 or shard or 8 * int(s["max_length"]) * (2 if goal == "prefer" else 1) > budget) else {}),
         seed=int(s.get("seed", 42)),
         disable_tqdm=True,
         # No kernels from Hugging Face: offline they fail to download and the
@@ -1181,6 +1183,21 @@ def main(job_path: str) -> None:
         # contexts take this default: AutocastKwargs.cache_enabled is None.)
         torch.set_autocast_cache_enabled(False)
     callbacks = [Progress(job).callback()]
+    keep_first = None
+    if eval_ds is not None:
+        from transformers import TrainerCallback
+
+        class _KeepFirst(TrainerCallback):
+            """What a pass trained is written before it is evaluated: an
+            evaluation that fails loses none of it (finding 2)."""
+
+            trainer = None
+
+            def on_epoch_end(self, args, state, control, **kwargs):
+                self.trainer.save_model(job["output"])
+
+        keep_first = _KeepFirst()
+        callbacks.append(keep_first)
     loading = spread.OwnMemoryPeak().__enter__()
     base_path = read_from
     on = (start_from or {}).get("on")
@@ -1258,6 +1275,8 @@ def main(job_path: str) -> None:
     elif any(getattr(c, "target_parameters", None) for c in (getattr(trainer.model, "peft_config", None) or {}).values()):
         say("its experts adapted, each layer's as one weight; the router left alone")
     loading.__exit__()
+    if keep_first is not None:
+        keep_first.trainer = trainer
     memory_line("with the model loaded", loading.peak_kb)
     if int(job.get("machines") or 1) > 1 and int(os.environ.get("RANK", "0") or 0) == 0:
         used = network_used(str(Path(job["progress"]).parent))
