@@ -41,7 +41,8 @@ sys.path.insert(0, str(HERE.parent / "trainer"))
 
 from door import hub  # noqa: E402
 
-LISTS = [(tag, sort) for tag in ("text-generation", "image-text-to-text") for sort in ("downloads", "likes")]
+TAGS = ("text-generation", "image-text-to-text", "any-to-any", "audio-text-to-text", "video-text-to-text")
+LISTS = [(tag, sort) for tag in TAGS for sort in ("downloads", "likes")]
 OPENED_ANYWAY = ("needs_maker_code", "no_tokenizer")  # refused, and opened to see whether rightly
 TEXT_MAX = 64 << 20
 SECONDS = 900
@@ -110,6 +111,21 @@ def fetch(repo: str, revision: str, folder: Path) -> None:
         to.write_bytes(get(f"{hub.HUB}/{repo}/resolve/{revision}/{urllib.request.quote(name)}"))
 
 
+def one_step(folder: str) -> None:
+    """One training step on a row of 64 tokens, no number in it. The trainer
+    runs under autocast, which a few models ask for (xLSTM)."""
+    import rowroom
+    import torch
+
+    try:
+        rowroom.rows(folder, [64])
+    except RuntimeError as err:
+        if "scalar type" not in str(err) and "same dtype" not in str(err):
+            raise
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            rowroom.rows(folder, [64])
+
+
 def open_one(folder: str, out) -> None:
     """In a process of its own: what the trainer does before it reads a
     weight. Sends "" or the step that failed and its error."""
@@ -119,7 +135,6 @@ def open_one(folder: str, out) -> None:
         os.dup2(1, 2)
         import transformers
 
-        import rowroom
         import run
 
         step = "config"
@@ -129,7 +144,7 @@ def open_one(folder: str, out) -> None:
         if len(tok("BTC rose 2% today.", add_special_tokens=False)["input_ids"]) < 3:
             raise ValueError("it reads a sentence as fewer than three tokens")
         step = "training"
-        rowroom.rows(folder, [64])
+        one_step(folder)
         out.send("")
     except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
         out.send(f"{step}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
@@ -146,8 +161,6 @@ def class_step(name: str, folder: str, out) -> None:
         import torch
         import transformers
 
-        import rowroom
-
         cls = getattr(transformers, name)
         config = cls.config_class()
         with torch.device("meta"):
@@ -155,7 +168,7 @@ def class_step(name: str, folder: str, out) -> None:
         built = True
         config.architectures = [name]
         config.save_pretrained(folder)
-        rowroom.rows(folder, [64])
+        one_step(folder)
         out.send("")
     except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
         out.send(f"{'training' if built else 'unbuilt'}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")

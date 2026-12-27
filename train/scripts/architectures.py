@@ -205,7 +205,25 @@ NOT_SPREAD = {
 # Classes transformers builds only with a library this image does not hold:
 # not trained, and said so (the same review).
 TIMM = "its image part needs the timm library, which the training image does not hold"
+# Listed until Train your AI session 32, when every class and the 1,356 open
+# models people use most were each trained one step (tests/check_models_open.py):
+# these stop at it, whatever the model.
+IMAGES = "each of its examples needs an image, and this machine trains on text alone"
+NO_CHECKPOINTS = "it cannot work its layers out again on the way back (gradient checkpointing), which this trainer does to save memory"
+MUSIC = "it writes music, and this machine trains on text"
+DRAFTS = "it drafts words for a larger Gemma 4 and is not trained alone"
 NEEDS_LIBRARY = {
+    **{name: IMAGES for name in ("BlipForConditionalGeneration", "Blip2ForConditionalGeneration", "GitForCausalLM", "IdeficsForVisionText2Text",
+                                 "InstructBlipForConditionalGeneration", "InstructBlipVideoForConditionalGeneration", "Kosmos2ForConditionalGeneration",
+                                 "Pix2StructForConditionalGeneration", "UdopForConditionalGeneration", "VisionEncoderDecoderModel")},
+    **{name: NO_CHECKPOINTS for name in ("CTRLLMHeadModel", "CpmAntForCausalLM", "GPTNeoXJapaneseForCausalLM", "JetMoeForCausalLM", "OpenAIGPTLMHeadModel",
+                                         "XLMWithLMHeadModel", "XLNetLMHeadModel")},
+    **{name: MUSIC for name in ("MusicgenForCausalLM", "MusicgenMelodyForCausalLM")},
+    **{name: DRAFTS for name in ("Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM")},
+    "BltForCausalLM": "it changes its first layer's numbers in place, which stops an adapter's first step",
+    "Molmo2ForConditionalGeneration": "it asks at every step which words stand for an image, which this trainer does not say",
+    "T5Gemma2ForConditionalGeneration": "it reads with one model and writes with another, which this trainer does not train",
+    "XmodForCausalLM": "it asks for the language of every text, which this trainer does not say",
     "Gemma3nForConditionalGeneration": TIMM,
     "FastVlmForConditionalGeneration": TIMM,
     "PerceptionLMForConditionalGeneration": TIMM,
