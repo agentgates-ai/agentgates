@@ -68,8 +68,8 @@ class MomentTests(unittest.TestCase):
         m = self.one()
         entry, out = self.sol[10 * 24][1], self.sol[11 * 24 - 1][4]
         went, paid = (out / entry - 1) * 100, 24 * 0.0000125 * 100
-        self.assertAlmostEqual(m["percent"]["long"], went - 0.10 - paid, 3)
-        self.assertAlmostEqual(m["percent"]["short"], -went - 0.10 + paid, 3)
+        self.assertAlmostEqual(m["percent"]["long"], went - 0.14 - paid, 3)
+        self.assertAlmostEqual(m["percent"]["short"], -went - 0.14 + paid, 3)
         self.assertEqual(m["percent"]["flat"], 0.0)
         self.assertGreater(m["outcomes"]["long"] * m["percent"]["long"], 0)
 
@@ -116,16 +116,40 @@ class MomentTests(unittest.TestCase):
         for text, want in (("ANSWER: long", "long"), ("I think so.\nAnswer: **Short**.", "short"), ("ANSWER: long, no: ANSWER: flat", "flat"), ("long", None), ("ANSWER: maybe", None), ("", None), (None, None), ("ANSWER:", None)):
             self.assertEqual(M.choice_in(text), want, text)
 
-    def test_a_score_counts_a_day_once(self):
-        ms = [{"at": T0 + d * D + h * H, "market": str(k), "percent": {"long": p, "short": -p, "flat": 0.0}} for d, p in ((0, 1.0), (1, -0.5)) for h in range(2) for k in range(50)]
-        s = M.score(ms, ["long"] * 200)
-        self.assertEqual((s["moments"], s["days"], s["percent"], s["won"]), (200, 2, 0.25, 0.5))
-        self.assertAlmostEqual(s["error"], 0.75, 4)  # two days, never two hundred
-        self.assertEqual(M.score(ms, [None] * 200)["choices"]["none"], 200)
-        self.assertEqual(M.score(ms, ["flat"] * 200)["percent"], 0.0)
-        c = M.compare(ms, ["long"] * 200, ["flat"] * 200)
-        self.assertEqual((c["days"], c["percent"]), (2, 0.25))
-        self.assertEqual(M.compare(ms, ["long"] * 200, ["long"] * 200)["error"], 0.0)
+    def test_a_score_counts_a_stretch_of_time_once(self):
+        ms = [{"at": T0 + d * D + h * H, "market": str(k), "percent": {"long": p, "short": -p, "flat": 0.0}} for d, p in ((0, 1.0), (3, -0.5)) for h in range(2) for k in range(50)]
+        s = M.score(ms, ["long"] * 200, D)
+        self.assertEqual((s["moments"], s["blocks"], s["percent"], s["won"]), (200, 2, 0.25, 0.5))
+        self.assertAlmostEqual(s["high"] - s["percent"], 12.706 * 0.75, 2)  # two stretches, never two hundred
+        self.assertEqual(M.score(ms, [None] * 200, D)["choices"]["none"], 200)
+        self.assertEqual(M.score(ms, ["flat"] * 200, D)["percent"], 0.0)
+        c = M.compare(ms, ["long"] * 200, ["flat"] * 200, D)
+        self.assertEqual((c["blocks"], c["percent"]), (2, 0.25))
+        self.assertEqual(M.compare(ms, ["long"] * 200, ["long"] * 200, D)["high"], 0.0)
+        with self.assertRaises(M.MomentError):
+            M.compare(ms[:100], ["long"] * 100, ["flat"] * 100, D)  # one stretch
+
+    def test_with_no_edge_a_result_is_called_as_seldom_as_it_says(self):
+        """Choices picked at random on prices that wander: the 95% range
+        leaves zero out about one time in twenty, at a day's horizon and at a
+        week's, with moments that overlap."""
+        for horizon, every in ((D, 8 * H), (7 * D, D)):
+            called = runs = 0
+            for seed in range(120):
+                rng = random.Random(seed)
+                series = {str(k): M.Series(str(k), walk(seed * 10 + k, 6 * 130, step=4 * H)) for k in range(3)}
+                got = M.make(series, T0 + 8 * D, T0 + 128 * D, every=every, horizon=horizon, cost=0.0)
+                side = [rng.choice(("long", "short")) for _ in range(20)]
+                picks = [side[(m["at"] - T0) // (7 * D)] for m in got]  # a choice kept for days, as a trader's is
+                s = M.score(got, picks, horizon)
+                runs += 1
+                called += s["low"] > 0 or s["high"] < 0
+            self.assertLessEqual(called / runs, 0.11, (horizon // D, called, runs))
+
+    def test_student_s_t(self):
+        self.assertEqual((M.t95(1), M.t95(2), M.t95(30)), (12.706, 4.303, 2.042))
+        self.assertAlmostEqual(M.t95(60), 2.000, 3)
+        self.assertAlmostEqual(M.t95(10**6), 1.96, 3)
 
 
 if __name__ == "__main__":

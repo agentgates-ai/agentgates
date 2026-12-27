@@ -39,9 +39,9 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 CHOICES = ("long", "short", "flat")
 LEADER = "BTC"
-# What a round trip costs, percent of the position: the venue's fee for
-# taking a price, in and out, and a little for the price itself.
-COST_PERCENT = 0.10
+# What a round trip costs, percent of the position: the fee for taking a
+# price, 0.055 in and 0.055 out, and 0.03 for the price itself moving away.
+COST_PERCENT = 0.14
 # A pair is made of a moment whose best choice made at least this much, in
 # the market's usual moves: under it neither side was right.
 CLEAR = 0.5
@@ -234,41 +234,73 @@ def choice_in(text: str) -> str | None:
     return words[0].lower() if words and words[0].lower() in CHOICES else None
 
 
-def score(moments: list[dict], choices: list[str | None]) -> dict:
+# Student's t, two sides, 95%, by the degrees of freedom from 1 on.
+T95 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+       2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+
+
+def t95(freedom: int) -> float:
+    """How many standard errors hold 95% of the cases, few cases needing
+    more: the table, then its own expansion past thirty."""
+    if freedom <= len(T95):
+        return T95[freedom - 1]
+    z = 1.959964
+    return z + (z**3 + z) / (4 * freedom) + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * freedom**2)
+
+
+def _blocks(moments: list[dict], made: list[float], horizon: int) -> list[float]:
+    """The mean of each stretch of time, one number each. Every market falls
+    on a bad day, and an outcome held for days runs into the next moments':
+    neither may count many times over. Stretches of three horizons, a day at
+    least, keep them apart (measured on rows with no edge at all by the
+    second model's review of Train your AI session 32: single days called 13%
+    of them a result, and 50% at a week's horizon, where 5% are expected;
+    these, 4 to 7%)."""
+    length = max(DAY, 3 * horizon)
+    out: dict[int, list[float]] = {}
+    for m, x in zip(moments, made):
+        out.setdefault(m["at"] // length, []).append(x)
+    return [sum(v) / len(v) for _, v in sorted(out.items())]
+
+
+def _mean(blocks: list[float]) -> tuple[float, float | None]:
+    """The blocks' mean, and how far from it the truth may be, 95% sure;
+    None for one block alone."""
+    mean = sum(blocks) / len(blocks)
+    if len(blocks) < 2:
+        return mean, None
+    error = math.sqrt(sum((b - mean) ** 2 for b in blocks) / (len(blocks) - 1) / len(blocks))
+    return mean, t95(len(blocks) - 1) * error
+
+
+def score(moments: list[dict], choices: list[str | None], horizon: int) -> dict:
     """What the choices made: percent of the money at work a decision, after
-    costs, and how sure that is. Moments of one day move together (every
-    market falls on a bad day), so a day counts once: `error` is the standard
-    error over the days' means. An answer that names no choice made nothing,
-    and is counted."""
+    costs, with the range it may be in, 95% sure. An answer that names no
+    choice made nothing, and is counted."""
     if len(moments) != len(choices):
         raise MomentError("one choice a moment")
     if not moments:
         raise MomentError("nothing to score")
-    by_day: dict[int, list[float]] = {}
     count = {k: 0 for k in (*CHOICES, "none")}
-    won = 0
+    made, won = [], 0
     for m, c in zip(moments, choices):
-        made = m["percent"].get(c or "flat", 0.0)
-        by_day.setdefault(m["at"] // DAY, []).append(made)
+        made.append(m["percent"].get(c or "flat", 0.0))
         count[c or "none"] += 1
-        won += c in ("long", "short") and made > 0
-    days = [sum(v) / len(v) for v in by_day.values()]
-    mean = sum(days) / len(days)
-    error = math.sqrt(sum((d - mean) ** 2 for d in days) / (len(days) - 1) / len(days)) if len(days) > 1 else None
+        won += c in ("long", "short") and made[-1] > 0
+    blocks = _blocks(moments, made, horizon)
+    mean, give = _mean(blocks)
     traded = count["long"] + count["short"]
-    return {"moments": len(moments), "days": len(days), "percent": round(mean, 4), "error": round(error, 4) if error is not None else None,
-            "won": round(won / traded, 4) if traded else None, "choices": count}
+    return {"moments": len(moments), "blocks": len(blocks), "percent": round(mean, 4), "low": round(mean - give, 4) if give is not None else None,
+            "high": round(mean + give, 4) if give is not None else None, "won": round(won / traded, 4) if traded else None, "choices": count}
 
 
-def compare(moments: list[dict], a: list[str | None], b: list[str | None]) -> dict:
-    """How much more `a` made than `b` a decision, day against the same day:
-    what the market did to both that day falls away."""
-    by_day: dict[int, list[float]] = {}
-    for m, x, y in zip(moments, a, b):
-        by_day.setdefault(m["at"] // DAY, []).append(m["percent"].get(x or "flat", 0.0) - m["percent"].get(y or "flat", 0.0))
-    days = [sum(v) / len(v) for v in by_day.values()]
-    if len(days) < 2:
-        raise MomentError("two days or more are compared")
-    mean = sum(days) / len(days)
-    error = math.sqrt(sum((d - mean) ** 2 for d in days) / (len(days) - 1) / len(days))
-    return {"days": len(days), "percent": round(mean, 4), "error": round(error, 4), "low": round(mean - 1.96 * error, 4), "high": round(mean + 1.96 * error, 4)}
+def compare(moments: list[dict], a: list[str | None], b: list[str | None], horizon: int) -> dict:
+    """How much more `a` made than `b` a decision, on the same moments: what
+    the market did to both falls away. The range is 95% sure."""
+    if not len(moments) == len(a) == len(b):
+        raise MomentError("one choice a moment from each")
+    blocks = _blocks(moments, [m["percent"].get(x or "flat", 0.0) - m["percent"].get(y or "flat", 0.0) for m, x, y in zip(moments, a, b)], horizon)
+    if len(blocks) < 2:
+        raise MomentError("two stretches of time or more are compared")
+    mean, give = _mean(blocks)
+    return {"blocks": len(blocks), "percent": round(mean, 4), "low": round(mean - give, 4), "high": round(mean + give, 4)}
