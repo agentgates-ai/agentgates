@@ -13,6 +13,11 @@ have trained.
 
     python3 tests/check_models_open.py <part> <of parts>
     python3 tests/check_models_open.py <org>/<name> ...
+    python3 tests/check_models_open.py classes <part> <of parts>
+
+The last: every class architectures.json says trains, by its own default
+config, one training step on a row of text: one that asks for an image, or
+for more than a row holds, trains nothing here.
 
 Not part of the image's build: what people use changes by the day.
 """
@@ -130,6 +135,78 @@ def open_one(folder: str, out) -> None:
         out.send(f"{step}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
 
 
+def class_step(name: str, folder: str, out) -> None:
+    """In a process of its own: the class's default config, and one training
+    step on it. Sends "", or "unbuilt: ..." where the defaults alone build no
+    model, or why the step fails."""
+    built = False
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        os.dup2(1, 2)
+        import torch
+        import transformers
+
+        import rowroom
+
+        cls = getattr(transformers, name)
+        config = cls.config_class()
+        with torch.device("meta"):
+            cls._from_config(config)
+        built = True
+        config.architectures = [name]
+        config.save_pretrained(folder)
+        rowroom.rows(folder, [64])
+        out.send("")
+    except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
+        out.send(f"{'training' if built else 'unbuilt'}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
+
+
+def apart(target, *args) -> str:
+    """What `target` sends, run in a process of its own."""
+    fork = multiprocessing.get_context("fork")
+    here, there = fork.Pipe(duplex=False)
+    for turn in range(20):
+        p = fork.Process(target=target, args=(*args, there), daemon=True)
+        try:
+            p.start()
+            break
+        except RuntimeError:  # a library guards the moment of a fork; the next one passes
+            if turn == 19:
+                raise
+            time.sleep(0.5)
+    there.close()
+    why = "it did not end in time"
+    try:
+        if here.poll(SECONDS):
+            why = here.recv()
+    except EOFError:
+        p.join(5)
+        why = f"its process ended with code {p.exitcode}"
+    p.kill()
+    p.join()
+    return why
+
+
+def judge_class(name: str) -> tuple[str, str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        return name, apart(class_step, name, tmp)
+
+
+def classes(part: int, of: int) -> int:
+    names = hub.architectures()["trains"][part::of]
+    failed, unjudged, unbuilt, trained = [], [], [], 0
+    with cf.ThreadPoolExecutor(4) as pool:
+        for name, why in pool.map(judge_class, names):
+            if not why:
+                trained += 1
+                continue
+            kind = unbuilt if why.startswith("unbuilt") else unjudged if any(n in why for n in NOT_JUDGED) else failed
+            kind.append(name)
+            print(f"{'NOT BUILT FROM ITS DEFAULTS' if kind is unbuilt else 'its step not judged' if kind is unjudged else 'LISTED AND IT DOES NOT TRAIN'}: {name}: {why}", flush=True)
+    print(json.dumps({"classes": len(names), "train": trained, "do not train": failed, "not judged": unjudged, "not built": unbuilt}))
+    return 1 if failed else 0
+
+
 def judge(item: tuple[str, str]) -> tuple[str, str, str]:
     """(repository, the door's refusal or "", why it does not open or "")."""
     repo, revision = item
@@ -139,33 +216,19 @@ def judge(item: tuple[str, str]) -> tuple[str, str, str]:
             return repo, said, ""
         with tempfile.TemporaryDirectory() as tmp:
             fetch(repo, revision, Path(tmp))
-            fork = multiprocessing.get_context("fork")
-            here, there = fork.Pipe(duplex=False)
-            for turn in range(20):
-                p = fork.Process(target=open_one, args=(tmp, there), daemon=True)
-                try:
-                    p.start()
-                    break
-                except RuntimeError:  # a library guards the moment of a fork; the next one passes
-                    if turn == 19:
-                        raise
-                    time.sleep(0.5)
-            there.close()
-            why = "it did not open in time"
-            try:
-                if here.poll(SECONDS):
-                    why = here.recv()
-            except EOFError:
-                p.join(5)
-                why = f"its process ended with code {p.exitcode}"
-            p.kill()
-            p.join()
-            return repo, said, why
+            return repo, said, apart(open_one, tmp)
     except Exception as err:  # noqa: BLE001 - the Hub did not answer: not a finding
         return repo, "unread", f"{type(err).__name__}: {str(err)[:120]}"
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "classes":
+        import peft  # noqa: F401 - the libraries once, before the processes that use them
+        import torch
+        import transformers  # noqa: F401
+
+        torch.set_num_threads(1)
+        return classes(int(sys.argv[2]), int(sys.argv[3]))
     if len(sys.argv) == 3 and all(a.isdigit() for a in sys.argv[1:]):
         items = popular()
         print(f"{len(items)} models in use whose class trains here", flush=True)
