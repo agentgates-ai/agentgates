@@ -415,6 +415,10 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
             f"{repo} is a {architecture or 'model of no named architecture'}, which this image's transformers does not load "
             "without code from the model's own repository, and a machine runs no such code: it cannot be trained here yet",
             400, "needs_maker_code")
+    if not names & {"model.safetensors", "model.safetensors.index.json"} and not config.get("transformers_weights"):
+        # (Mistral Large 4 names its own file in its config.)
+        raise HubError(f"{repo} keeps its weights under names this image's transformers does not look for (model.safetensors, or model.safetensors.index.json, "
+                       "at its root): it cannot be trained here yet", 400, "no_safetensors")
     if config.get("model_type") not in architectures()["kinds"]:
         # Its class is known and its kind is its maker's own (Kimi K2: DeepSeek
         # V3's class, "kimi_k2"): the trainer opens a model by its kind.

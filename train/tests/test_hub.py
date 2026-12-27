@@ -46,6 +46,7 @@ def api_info(**over) -> dict:
             {"rfilename": "LICENSE", "size": len(LICENSE), "blobId": blob(LICENSE)},
             {"rfilename": "tokenizer.json", "size": 2, "blobId": blob(b"{}")},
             {"rfilename": "model-00001-of-00001.safetensors", "size": len(WEIGHTS), "lfs": {"sha256": hashlib.sha256(WEIGHTS).hexdigest(), "size": len(WEIGHTS)}},
+            {"rfilename": "model.safetensors.index.json", "size": 2, "blobId": blob(b"{}")},
             {"rfilename": "original/consolidated.00.pth", "size": 9, "lfs": {"sha256": "0" * 64, "size": 9}},
             {"rfilename": "modeling_tiny.py", "size": 3, "blobId": blob(b"x=1")},
             {"rfilename": "../escape.json", "size": 2, "blobId": blob(b"{}")},
@@ -90,7 +91,7 @@ class HubTests(unittest.TestCase):
     def test_its_entry_names_every_file_by_its_hash_and_its_license_as_read(self):
         e = hub.read_entry(REPO, REV, get=hub_get())
         names = [f["name"] for f in e["files"]]
-        self.assertEqual(names, ["LICENSE", "config.json", "model-00001-of-00001.safetensors", "tokenizer.json"])
+        self.assertEqual(names, ["LICENSE", "config.json", "model-00001-of-00001.safetensors", "model.safetensors.index.json", "tokenizer.json"])
         weights = next(f for f in e["files"] if f["name"].endswith(".safetensors"))
         self.assertEqual(weights["sha256"], hashlib.sha256(WEIGHTS).hexdigest())
         self.assertEqual(e["license"], {"spdx": "apache-2.0", "file": "LICENSE", "first_line": "Apache License"})
@@ -117,6 +118,8 @@ class HubTests(unittest.TestCase):
             (without_tokenizer("tokenizer_config.json", "tokenizer.model"), None, "no_tokenizer", "in tokenizer.model alone"),
             (without_tokenizer("tokenizer_config.json", "vocab.json"), None, "no_tokenizer", "no tokenizer at its root"),
             (without_tokenizer("tokenizer-compat/tokenizer.json"), None, "no_tokenizer", "no tokenizer at its root"),
+            # Weights under names transformers does not look for.
+            (api_info(siblings=[s for s in api_info()["siblings"] if s["rfilename"] != "model.safetensors.index.json"]), None, "no_safetensors", "does not look for"),
             # A library the image does not hold (Gemma 3n's image part needs timm; session 22).
             (None, {"architectures": ["Gemma3nForConditionalGeneration"], "model_type": "gemma3n"}, "needs_library", "timm library"),
             # Kept at 4 bits in a form the trainer does not open (no bitsandbytes, AWQ or GPTQ in the image).
@@ -139,6 +142,9 @@ class HubTests(unittest.TestCase):
         with self.assertRaises(hub.HubError) as ctx:
             hub.read_entry(REPO, REV, get=lambda url, binary=False: None)
         self.assertEqual(ctx.exception.code, "unknown_base")
+        # One whose config names its own weights file (Mistral Large 4).
+        self.assertTrue(hub.read_entry(REPO, REV, get=hub_get(api_info(siblings=[s for s in api_info()["siblings"] if s["rfilename"] != "model.safetensors.index.json"]),
+                                                             {**CONFIG, "transformers_weights": "consolidated.safetensors.index.json"}))["trains"])
         # Old attention masks kept as bytes, and an 8-bit form its config names, are no packing.
         for types, config in (({"F16": 737, "U8": 263}, None), ({"BF16": 98, "BOOL": 2, "I64": 1}, None), ({"BF16": 6, "F8_E4M3": 994}, {**CONFIG, "quantization_config": {"quant_method": "fp8"}})):
             self.assertTrue(hub.read_entry(REPO, REV, get=hub_get(api_info(safetensors={"total": 1000, "parameters": types}), config))["trains"], types)

@@ -169,6 +169,9 @@ jobs:
           - tests/check_row_memory.py method
           - tests/check_row_memory.py zai-org/GLM-5.3-Flash zai-org/GLM-5.3 deepseek-ai/DeepSeek-V4-Pro openai/gpt-oss-20b Qwen/Qwen3-32B
           # No class the door sells is one the trainer's adapter is refused on.
+          # A model that takes images trains with every goal, and answers, with
+          # no processor of them, and with one that needs its maker's code.
+          - tests/check_no_processor.py
           - tests/check_adapters_attach.py 0 2
           - tests/check_adapters_attach.py 1 2
     steps:
