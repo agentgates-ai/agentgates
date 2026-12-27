@@ -32,7 +32,7 @@ jobs:
       - run: |
           base=$(grep -oE 'pytorch/pytorch:[0-9.]+' .github/workflows/train-image.yml | head -1 | cut -d: -f2)
           python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$base" torchvision
-          python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub|tokenizers|scipy)==' train/requirements.lock | cut -d' ' -f1)
+          python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub|tokenizers|scipy|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
       - env:
           RUN: ${{ matrix.run }}
         run: cd train && eval "python3 $RUN"

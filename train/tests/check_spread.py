@@ -23,6 +23,11 @@ Small models with random weights, made here:
   of words), stored as DeepSeek V4 Pro's files are: its attention and shared
   experts at 8 bits in blocks, its routed experts at 4 bits (MXFP4: two values
   a byte, a scale of one power of two every 32 values).
+- inkling: Inkling's (952 billion parameters: relative positions, short
+  convolutions, two kinds of attention, a dense first layer, layers that
+  predict further words), its config and its files laid out as Thinking
+  Machines' are: every expert of a layer in one tensor, their gates' and ups'
+  rows taking turns.
 
 Each loads the trainer's way (TRL's create_model_from_path), whole in one
 process, then spread across two (torchrun on CPU): with the corrections,
@@ -120,6 +125,23 @@ V4 = {
     "mlp_layer_types": ["hash_moe", "moe", "moe", "moe", "moe"], "compress_rates": {CSA: 4, HCA: 8}, "sliding_window": 8, "partial_rotary_factor": 0.25,
     "index_n_heads": 2, "index_head_dim": 64, "index_topk": 8, "max_position_embeddings": 4096, "routed_scaling_factor": 2.5, "swiglu_limit": 10.0,
     "num_nextn_predict_layers": 0, "rms_norm_eps": 1e-06, "tie_word_embeddings": False, "vocab_size": 512,
+}
+# Inkling's config.json, its own names, made small.
+INKLING = {
+    "architectures": ["InklingForConditionalGeneration"], "model_type": "inkling_mm_model", "eos_token_id": 1,
+    "text_config": {
+        "model_max_length": 4096, "torch_dtype": "bfloat16", "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 512, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": 64, "d_rel": 8, "rel_extent": 16, "q_bias": False, "o_bias": False, "log_scaling_n_floor": 128000,
+        "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-06, "use_embed_norm": True, "local_layer_ids": [0, 1, 2], "dense_mlp_idx": 1, "use_sconv": True,
+        "sconv_kernel_size": 4, "unpadded_vocab_size": 504, "logits_mup_width_multiplier": 24.0, "final_logit_softcapping": None, "swa_head_dim": 64,
+        "swa_num_attention_heads": 4, "swa_num_key_value_heads": 2, "sliding_window_size": 8, "n_routed_experts": 4, "num_experts_per_tok": 2,
+        "n_shared_experts": 2, "shared_expert_sink": True, "dense_intermediate_size": 384, "intermediate_size": 128, "route_scale": 8.0,
+        "use_gate_bias": True, "gate_activation": "sigmoid", "norm_after_topk": True, "use_global_scale": True},
+    "audio_config": {"decoder_dmodel": 256, "n_mel_bins": 8, "mel_vocab_size": 16, "bias": False, "dmel_min_value": -7.0, "dmel_max_value": 2.0,
+                     "use_audio_norm": True, "audio_mode": "dmel"},
+    "vision_config": {"vision_encoder_type": "hmlp", "decoder_dmodel": 256, "patch_size": 40, "temporal_patch_size": 2, "n_channels": 3, "n_layers": 4,
+                      "use_vision_norm": True},
+    "mtp_config": {"num_nextn_predict_layers": 1, "chain_hidden_post_norm": False, "local_layer_ids": [0]},
 }
 # What DeepSeek V4 Pro's files keep at 8 bits in blocks, by their own names
 # (its safetensors headers, 2026-12-26); its routed experts are at 4 bits.
@@ -275,6 +297,10 @@ def make(kind: str, folder: Path) -> dict:
         from transformers import GlmMoeDsaConfig, GlmMoeDsaForCausalLM
 
         model = GlmMoeDsaForCausalLM(GlmMoeDsaConfig(**GLM53))
+    elif kind == "inkling":
+        from transformers import InklingConfig, InklingForConditionalGeneration
+
+        model = InklingForConditionalGeneration(InklingConfig.from_dict(json.loads(json.dumps(INKLING))))
     elif kind == "glm5":
         from transformers import Glm5NextConfig, Glm5NextForConditionalGeneration
 
@@ -303,6 +329,12 @@ def make(kind: str, folder: Path) -> dict:
         if not any(".q_conv1d." in n for n in joined):
             raise SystemExit(f"the small GLM-5 Next was not saved with its q, k and v convolutions apart: {joined[:3]}")
         made["eightBit"] = len(quantize(folder))
+    if kind == "inkling":
+        # Read back by the config its repository ships, not the one saved.
+        (folder / "config.json").write_text(json.dumps(INKLING))
+        made["experts"] = sorted({n.rpartition(".")[2] for n in names if ".mlp.experts." in n})
+        if made["experts"] != ["w13_weight", "w2_weight"]:
+            raise SystemExit(f"the small Inkling was not saved as its files are: {[n for n in names if 'mlp' in n][:8]}")
     if kind.startswith("glm53"):
         made["eightBit"] = len(quantize(folder))
         if not any(".experts.0." in n for n in names):
@@ -542,7 +574,7 @@ def check(kind: str, work: Path) -> dict:
     return result
 
 
-ON_FOUR = ("glm5", "glm53-left", "v4")
+ON_FOUR = ("glm5", "glm53-left", "v4", "inkling")
 
 
 def main() -> int:
@@ -556,7 +588,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         # (glm4 first of its type: once its experts are left alone in this
         # process, they are for every later model of the type.)
-        for kind in sys.argv[1:] or ("glm5", "glm4", "glm4-left", "glm53-left", "v4"):
+        for kind in sys.argv[1:] or ("glm5", "glm4", "glm4-left", "glm53-left", "v4", "inkling"):
             r = check(kind, Path(tmp))
             print(json.dumps(r), flush=True)
             results.append(r)

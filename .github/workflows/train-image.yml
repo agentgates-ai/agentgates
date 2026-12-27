@@ -126,7 +126,7 @@ jobs:
       # Hugging Face libraries and bitsandbytes at the versions
       # requirements.lock holds.
       - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
-      - run: python3 -m pip install --quiet $(grep -E '^(transformers|peft|accelerate|safetensors|huggingface-hub|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|peft|accelerate|safetensors|huggingface-hub|scipy|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
       # A tiny Qwen3.5 mixture loaded the trainer's way at 4 bits: its
       # experts' bytes are those the engine's loader gives vLLM, read back
       # the same, and the trainer's adapter trains beside them.
@@ -145,7 +145,7 @@ jobs:
       # Hugging Face libraries and bitsandbytes at the versions
       # requirements.lock holds.
       - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
-      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub|scipy|bitsandbytes)==' train/requirements.lock | cut -d' ' -f1)
       # Each process makes its own whole experts 4 bits one expert at a time
       # as it loads: the same bytes as one process makes, on two processes
       # and on four, the rest at 16 bits under FSDP2, and an adapter trains

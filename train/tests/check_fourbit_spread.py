@@ -14,6 +14,8 @@ Small mixtures with random weights, made here:
 - glm53-left and v4: GLM-5.3's and DeepSeek V4 Pro's (tests/check_spread.py's,
   stored as their files are: 8-bit blocks; V4's experts at 4 bits already, in
   another format, opened to 16 first);
+- inkling: Inkling's (tests/check_spread.py's), all of a layer's experts in
+  one tensor on disk, their gates' and ups' rows taking turns;
 - qwen35: Qwen3.5's mixture (Qwen3.6 35B-A3B's family), saved twice: its
   experts one tensor a projection, as its repository ships them, and one
   expert at a time, as transformers writes them.
@@ -84,7 +86,7 @@ def make(kind: str, folder: Path) -> dict:
     blocks), qwen35 one tensor a projection or one expert at a time."""
     import torch
 
-    if kind in ("glm5", "glm53-left", "v4"):
+    if kind in ("glm5", "glm53-left", "v4", "inkling"):
         return cs.make(kind, folder)
     if kind == "glm5-partial":
         # A weight kept at 8 bits whose rows are not whole blocks (q_a_proj
@@ -473,7 +475,7 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
     whole, said = reference(folder)
     result["reference"] = said
     ok = said["exactReadBack"] and said["experts"] > 0
-    result["served"] = serve_load(folder, work, whole, kind != "qwen35-fused")
+    result["served"] = serve_load(folder, work, whole, kind not in ("qwen35-fused", "inkling"))
     result["placement"] = placement(folder)
     result["warmup"] = warmup_count(folder)
     ok = ok and result["served"]["ok"] and result["placement"]["ok"] and result["warmup"]["ok"]
@@ -519,7 +521,7 @@ def main() -> int:
     fourbit.install(fourbit.FORMAT_BLOCK)
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        kinds = {"glm5": [PROCESSES, 4], "glm5-partial": [PROCESSES], "qwen35-fused": [PROCESSES], "qwen35-one": [PROCESSES], "glm53-left": [PROCESSES, 4], "v4": [PROCESSES, 4]}
+        kinds = {"glm5": [PROCESSES, 4], "glm5-partial": [PROCESSES], "qwen35-fused": [PROCESSES], "qwen35-one": [PROCESSES], "glm53-left": [PROCESSES, 4], "v4": [PROCESSES, 4], "inkling": [PROCESSES, 4]}
         for kind in sys.argv[1:] or kinds:
             r = check(kind, Path(tmp), kinds[kind])
             print(json.dumps(r), flush=True)

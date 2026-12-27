@@ -302,6 +302,9 @@ def moe_layers_of(config: dict) -> int | None:
     if isinstance(first, int) and not isinstance(first, bool) and first >= 0:
         step = freq if isinstance(freq, int) and not isinstance(freq, bool) and freq > 0 else 1
         return sum(1 for i in range(layers) if i >= first and i % step == 0)
+    dense = t.get("dense_mlp_idx")  # Inkling's name for the same count
+    if isinstance(dense, int) and not isinstance(dense, bool) and dense >= 0:
+        return max(0, layers - dense)
     if "mlp_only_layers" in t or "decoder_sparse_step" in t:
         only = set(t.get("mlp_only_layers") or [])
         step = t.get("decoder_sparse_step") or 1

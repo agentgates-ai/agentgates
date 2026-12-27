@@ -142,6 +142,8 @@ class HubTests(unittest.TestCase):
         for arch in ("Qwen3ForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3MoeForCausalLM", "LlamaForCausalLM", "Glm4MoeForCausalLM"):
             self.assertIn(arch, a["trains"], arch)
             self.assertTrue(a["serves"][arch]["adapters"], arch)
+        # Inkling's two dense layers of 66, under its own name for them.
+        self.assertEqual(hub.moe_layers_of({"model_type": "inkling_mm_model", "text_config": {"num_hidden_layers": 66, "dense_mlp_idx": 2}}), 64)
         for kind in ("qwen3", "qwen3_5_moe", "deepseek_v3", "deepseek_v4", "glm5_next", "glm_moe_dsa", "gpt_oss", "llama"):
             self.assertIn(kind, a["kinds"])
         # The research's two (2026-12-17): DeepSeek V4.1 serves with adapters
