@@ -238,6 +238,15 @@ def support_of(architecture: str | None, archs: dict | None = None) -> dict:
     }
 
 
+def tokenizer_read(names) -> bool:
+    """Whether the trainer opens a model's tokenizer from the files at its
+    root: a tokenizer.json, or the word lists transformers builds one from by
+    itself. A tiktoken or SentencePiece file alone takes a library this image
+    does not hold: until Train your AI session 32 such a model was accepted
+    and its job failed once the weights were down (Qwen4 35B-A3B)."""
+    return "tokenizer.json" in names or {"vocab.json", "merges.txt"} <= set(names) or "vocab.txt" in names
+
+
 def text_config(config: dict) -> dict:
     return config.get("text_config") if isinstance(config.get("text_config"), dict) else config
 
@@ -381,8 +390,18 @@ def read_entry(repo: str, revision: str, get=_get) -> dict:
             f"{repo} is a {architecture or 'model of no named architecture'}, which this image's transformers does not load "
             "without code from the model's own repository, and a machine runs no such code: it cannot be trained here yet",
             400, "needs_maker_code")
-    if "tokenizer.json" not in names and "tokenizer_config.json" not in names:
-        raise HubError(f"{repo} has no tokenizer at its root", 400, "no_tokenizer")
+    if config.get("model_type") not in architectures()["kinds"]:
+        # Its class is known and its kind is its maker's own (Kimi K2: DeepSeek
+        # V3's class, "kimi_k2"): the trainer opens a model by its kind.
+        raise HubError(
+            f"{repo} says it is of the kind {str(config.get('model_type'))[:60]!r}, which this image's transformers does not open "
+            "without code from the model's own repository, and a machine runs no such code: it cannot be trained here yet",
+            400, "needs_maker_code")
+    if not tokenizer_read(names):
+        other = sorted(n for n in names if n in ("tiktoken.model", "tokenizer.model", "tekken.json") or n.endswith(".tiktoken"))
+        raise HubError(
+            f"{repo} keeps its tokenizer in {other[0]} alone, a form this image's trainer does not read: a model with a tokenizer.json at its root trains" if other
+            else f"{repo} has no tokenizer at its root", 400, "no_tokenizer")
     card = str((info.get("cardData") or {}).get("license") or "").strip()
     first = ""
     if licenses:

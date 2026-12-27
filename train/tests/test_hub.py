@@ -59,6 +59,12 @@ def api_info(**over) -> dict:
     return info
 
 
+def without_tokenizer(*instead: str) -> dict:
+    """The repository with these files in its tokenizer.json's place."""
+    kept = [s for s in api_info()["siblings"] if s["rfilename"] != "tokenizer.json"]
+    return api_info(siblings=kept + [{"rfilename": name, "size": 2, "blobId": blob(b"{}")} for name in instead])
+
+
 def hub_get(info: dict | None = None, config: dict | None = None):
     def get(url: str, binary: bool = False):
         if "/api/models/" in url:
@@ -103,6 +109,14 @@ class HubTests(unittest.TestCase):
             (api_info(sha="d" * 40), None, "hub_mismatch", "revision"),
             (api_info(siblings=[s for s in api_info()["siblings"] if not s["rfilename"].endswith(".safetensors")]), None, "no_safetensors", "safetensors"),
             (None, {"architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k3"}, "needs_maker_code", "code from the model's own repository"),
+            # A class transformers knows and a kind of its maker's own (Kimi K2): the trainer opens a model by its kind.
+            (None, {"architectures": ["DeepseekV3ForCausalLM"], "model_type": "kimi_k2"}, "needs_maker_code", "of the kind 'kimi_k2'"),
+            (None, {"architectures": ["LongcatFlashForCausalLM"]}, "needs_maker_code", "of the kind 'None'"),
+            # A tokenizer in a file the trainer has no reader for (Qwen4 35B-A3B), and none at all.
+            (without_tokenizer("tokenizer_config.json", "tiktoken.model"), None, "no_tokenizer", "in tiktoken.model alone"),
+            (without_tokenizer("tokenizer_config.json", "tokenizer.model"), None, "no_tokenizer", "in tokenizer.model alone"),
+            (without_tokenizer("tokenizer_config.json", "vocab.json"), None, "no_tokenizer", "no tokenizer at its root"),
+            (without_tokenizer("tokenizer-compat/tokenizer.json"), None, "no_tokenizer", "no tokenizer at its root"),
             # A library the image does not hold (Gemma 3n's image part needs timm; session 22).
             (None, {"architectures": ["Gemma3nForConditionalGeneration"], "model_type": "gemma3n"}, "needs_library", "timm library"),
             # Kept at 4 bits in a form the trainer does not open (no bitsandbytes, AWQ or GPTQ in the image).
@@ -119,12 +133,17 @@ class HubTests(unittest.TestCase):
         with self.assertRaises(hub.HubError) as ctx:
             hub.read_entry(REPO, REV, get=lambda url, binary=False: None)
         self.assertEqual(ctx.exception.code, "unknown_base")
+        # Word lists transformers builds a tokenizer from by itself.
+        for files in (("vocab.json", "merges.txt"), ("vocab.txt",)):
+            self.assertTrue(hub.read_entry(REPO, REV, get=hub_get(without_tokenizer(*files)))["trains"])
 
     def test_the_image_lists_what_its_libraries_train_and_serve(self):
         a = hub.architectures()
         for arch in ("Qwen3ForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3MoeForCausalLM", "LlamaForCausalLM", "Glm4MoeForCausalLM"):
             self.assertIn(arch, a["trains"], arch)
             self.assertTrue(a["serves"][arch]["adapters"], arch)
+        for kind in ("qwen3", "qwen3_5_moe", "deepseek_v3", "deepseek_v4", "glm5_next", "glm_moe_dsa", "gpt_oss", "llama"):
+            self.assertIn(kind, a["kinds"])
         # The research's two (2026-12-17): DeepSeek V4.1 serves with adapters
         # and trains with no open tool; Kimi K3.1 neither.
         self.assertNotIn("DeepseekV41ForCausalLM", a["trains"])

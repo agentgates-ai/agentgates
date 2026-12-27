@@ -11,6 +11,10 @@ Read from the two libraries' own source files, parsed and never run:
   (MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES), the class a model's
   config.json names in "architectures" and the trainer loads with no code
   from the model's repository;
+- kinds: every "model_type" a config.json can name that transformers opens
+  with no code from the repository (its CONFIG_MAPPING_NAMES): a model can
+  name a class of `trains` and a kind of its maker's own (Kimi K2: DeepSeek
+  V3's class, "kimi_k2"), and the trainer opens its config by the kind;
 - serves: the architectures vLLM serves (its registry's text and multimodal
   models), and whether its class takes an adapter (SupportsLoRA among its
   bases, followed through the classes it builds on);
@@ -64,6 +68,23 @@ def literal_mapping(path: Path, name: str) -> dict:
             return dict(ast.literal_eval(value)) if not isinstance(value, ast.Dict) else {
                 ast.literal_eval(k): ast.literal_eval(v) for k, v in zip(value.keys, value.values)}
     raise SystemExit(f"{path}: no {name}")
+
+
+def config_kinds(auto: Path) -> set[str]:
+    """Every model_type transformers' AutoConfig opens: its generated
+    mapping, and what configuration_auto.py adds to it by hand (an update,
+    and a mapping joined from two)."""
+    out = set(literal_mapping(auto / "auto_mappings.py", "CONFIG_MAPPING_NAMES"))
+    for node in ast.parse((auto / "configuration_auto.py").read_text("utf-8")).body:
+        call = node.value if isinstance(node, (ast.Expr, ast.Assign)) and isinstance(node.value, ast.Call) else None
+        if call is None:
+            continue
+        updates = isinstance(call.func, ast.Attribute) and call.func.attr == "update" and isinstance(call.func.value, ast.Name) and call.func.value.id == "CONFIG_MAPPING_NAMES"
+        joins = isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "CONFIG_MAPPING_NAMES" for t in node.targets)
+        if updates or joins:
+            for value in [*call.args, *(k.value for k in call.keywords)]:
+                out |= set(string_dict(value))
+    return out
 
 
 def class_names(value) -> list[str]:
@@ -416,6 +437,7 @@ def main() -> None:
         "transformers": version(tf, "__init__.py"),
         "vllm": "0.35.0",
         "trains": sorted(trains - NEEDS_LIBRARY.keys()),
+        "kinds": sorted(config_kinds(auto.parent)),
         "needsLibrary": {k: NEEDS_LIBRARY[k] for k in sorted(NEEDS_LIBRARY)},
         "spreads": sorted((trains & spreading(tf)) - NOT_SPREAD.keys() - NEEDS_LIBRARY.keys()),
         "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},

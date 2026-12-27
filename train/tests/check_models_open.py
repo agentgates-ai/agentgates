@@ -1,0 +1,204 @@
+"""With the trainer's libraries, no GPU and no weights: the open models people
+use most, each opened the way the trainer opens one, from its repository's own
+text files: its config, its tokenizer and chat template, its class at its real
+size on no device, and the trainer's adapter on it. A model the door accepts
+and that does not open is a machine paid for and a job that fails once the
+weights are down: Qwen4 35B-A3B was one, its tokenizer in a file the trainer
+does not read (Train your AI session 32).
+
+The door is asked what it says of each (door/hub.py read_entry). One it
+refuses for its kind or its tokenizer is opened too, and named if it would
+have trained.
+
+    python3 tests/check_models_open.py <part> <of parts>
+    python3 tests/check_models_open.py <org>/<name> ...
+
+Not part of the image's build: what people use changes by the day.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+import multiprocessing
+import os
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parent / "trainer"))
+
+from door import hub  # noqa: E402
+
+LISTS = [(tag, sort) for tag in ("text-generation", "image-text-to-text") for sort in ("downloads", "likes")]
+OPENED_ANYWAY = ("needs_maker_code", "no_tokenizer")  # refused, and opened to see whether rightly
+TEXT_MAX = 64 << 20
+SECONDS = 300
+
+
+def get(url: str) -> bytes:
+    """Bytes at a URL, asked again when the Hub says to wait."""
+    for turn in range(7):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hub.UA), timeout=90) as r:
+                return r.read()
+        except urllib.error.HTTPError as err:
+            if err.code not in (408, 429, 500, 502, 503, 504) or turn == 6:
+                raise
+            time.sleep(min(60, 5 * 2**turn))
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if turn == 6:
+                raise
+            time.sleep(5 * (turn + 1))
+    raise OSError(url)
+
+
+def popular() -> list[tuple[str, str]]:
+    """(repository, revision) of the most downloaded and most liked models
+    whose class the door says trains, those anyone can fetch."""
+    archs, seen = hub.architectures(), {}
+    for tag, sort in LISTS:
+        fields = "".join(f"&expand[]={f}" for f in ("config", "siblings", "gated", "private", "sha"))
+        for m in json.loads(get(f"{hub.HUB}/api/models?pipeline_tag={tag}&sort={sort}&direction=-1&limit=1000{fields}")):
+            named = ((m.get("config") or {}).get("architectures") or [None])[0]
+            if named in archs["trains"] and not m.get("gated") and not m.get("private") and any(s["rfilename"].endswith(".safetensors") for s in m.get("siblings") or []):
+                seen[m["id"]] = m["sha"]
+    return sorted(seen.items())
+
+
+def door_says(repo: str, revision: str) -> str:
+    """"" when the door accepts the model, else its refusal's code."""
+    def read(url: str, binary: bool = False, timeout: float = 60.0):
+        try:
+            data = get(url)
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                return None
+            raise
+        return data if binary else json.loads(data)
+
+    try:
+        hub.read_entry(repo, revision, read)
+        return ""
+    except hub.HubError as err:
+        return err.code
+
+
+def fetch(repo: str, revision: str, folder: Path) -> None:
+    """The text files a machine fetches of this model, without its weights."""
+    info = json.loads(get(f"{hub.HUB}/api/models/{repo}/revision/{revision}?blobs=true"))
+    for s in info.get("siblings") or []:
+        name, size = s["rfilename"], s.get("size") or 0
+        if not hub.kept(name) or not hub.safe_name(name) or name.endswith((".safetensors", ".safetensors.index.json", ".md")) or size > TEXT_MAX:
+            continue
+        to = folder / name
+        to.parent.mkdir(parents=True, exist_ok=True)
+        to.write_bytes(get(f"{hub.HUB}/{repo}/resolve/{revision}/{urllib.request.quote(name)}"))
+
+
+def open_one(folder: str, out) -> None:
+    """In a process of its own: what the trainer does before it reads a
+    weight. Sends "" or the step that failed and its error."""
+    step = "libraries"
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        os.dup2(1, 2)
+        import torch
+        import transformers
+        from peft import get_peft_model
+
+        import adapter
+        import run
+
+        step = "config"
+        config = transformers.AutoConfig.from_pretrained(folder, trust_remote_code=False)
+        step = "tokenizer"
+        tok, _ = run.chat_writer(folder)
+        if len(tok("BTC rose 2% today.", add_special_tokens=False)["input_ids"]) < 3:
+            raise ValueError("it reads a sentence as fewer than three tokens")
+        step = "class"
+        cls = getattr(transformers, (config.architectures or [""])[0], None)
+        if cls is None:
+            raise ValueError(f"no class {config.architectures}")
+        if getattr(config, "quantization_config", None) is not None:
+            del config.quantization_config
+        with torch.device("meta"):
+            model = cls._from_config(config, dtype=torch.bfloat16)
+            step = "adapter"
+            adapter.leave_experts_alone(config.model_type)
+            model = get_peft_model(model, adapter.lora_config(16, 32, 0.0, config.model_type))
+        out.send("")
+    except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
+        out.send(f"{step}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
+
+
+def judge(item: tuple[str, str]) -> tuple[str, str, str]:
+    """(repository, the door's refusal or "", why it does not open or "")."""
+    repo, revision = item
+    try:
+        said = door_says(repo, revision)
+        if said and said not in OPENED_ANYWAY:
+            return repo, said, ""
+        with tempfile.TemporaryDirectory() as tmp:
+            fetch(repo, revision, Path(tmp))
+            fork = multiprocessing.get_context("fork")
+            here, there = fork.Pipe(duplex=False)
+            p = fork.Process(target=open_one, args=(tmp, there), daemon=True)
+            p.start()
+            there.close()
+            why = "it did not open in time"
+            try:
+                if here.poll(SECONDS):
+                    why = here.recv()
+            except EOFError:
+                p.join(5)
+                why = f"its process ended with code {p.exitcode}"
+            p.kill()
+            p.join()
+            return repo, said, why
+    except Exception as err:  # noqa: BLE001 - the Hub did not answer: not a finding
+        return repo, "unread", f"{type(err).__name__}: {str(err)[:120]}"
+
+
+def main() -> int:
+    if len(sys.argv) == 3 and all(a.isdigit() for a in sys.argv[1:]):
+        items = popular()
+        print(f"{len(items)} models in use whose class trains here", flush=True)
+        items = items[int(sys.argv[1])::int(sys.argv[2])]
+    else:
+        items = [(r, json.loads(get(f"{hub.HUB}/api/models/{r}"))["sha"]) for r in sys.argv[1:]]
+    # The libraries once, before the processes that use them are made.
+    import peft  # noqa: F401
+    import torch
+    import transformers  # noqa: F401
+
+    import run  # noqa: F401
+
+    torch.set_num_threads(1)
+    sold_and_fail, refused_and_open, unread, opened, refused = [], [], [], 0, {}
+    with cf.ThreadPoolExecutor(5) as pool:
+        for repo, said, why in pool.map(judge, items):
+            if said == "unread":
+                unread.append((repo, why))
+            elif said:
+                refused[said] = refused.get(said, 0) + 1
+                if said in OPENED_ANYWAY:
+                    print(f"refused ({said}), {'and it does not open: ' + why if why else 'YET IT OPENS'}: {repo}", flush=True)
+                    if not why:
+                        refused_and_open.append(repo)
+            elif why:
+                print(f"ACCEPTED AND IT DOES NOT OPEN: {repo}: {why}", flush=True)
+                sold_and_fail.append(repo)
+            else:
+                opened += 1
+    print(json.dumps({"opened": opened, "accepted and do not open": len(sold_and_fail), "refused": refused, "refused yet open": len(refused_and_open), "unread": unread[:20]}))
+    return 1 if sold_and_fail or refused_and_open else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

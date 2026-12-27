@@ -67,10 +67,19 @@ def trainer(a: dict) -> int:
             continue
         if live != (model_type in four):
             four_differ[model_type] = {"trainer": live, "file": model_type in four}
-    ok = not missing and not differ and not experts_differ and not four_differ and transformers.__version__ == a["transformers"]
+    # The kinds the door lets through are those AutoConfig opens.
+    from transformers import CONFIG_MAPPING
+
+    kinds_differ = sorted(set(CONFIG_MAPPING.keys()) ^ set(a["kinds"]))
+    # What the door refuses for its tokenizer needs a library this image lacks.
+    from transformers.utils import is_sentencepiece_available, is_tiktoken_available
+
+    readers = [name for name, held in (("tiktoken", is_tiktoken_available()), ("sentencepiece", is_sentencepiece_available())) if held]
+    ok = (not missing and not differ and not experts_differ and not four_differ and not kinds_differ and not readers
+          and transformers.__version__ == a["transformers"])
     print(json.dumps({"ok": ok, "transformers": transformers.__version__, "file": a["transformers"], "trains": len(a["trains"]), "spreads": len(spreads),
                       "expertsWhole": len(whole), "fourBitExperts": len(four), "missing": missing[:20], "spreadDiffer": differ, "expertsDiffer": experts_differ,
-                      "fourBitDiffer": four_differ}))
+                      "fourBitDiffer": four_differ, "kindsDiffer": kinds_differ[:20], "tokenizerReadersHeld": readers}))
     return 0 if ok else 1
 
 
