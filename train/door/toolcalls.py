@@ -2849,13 +2849,21 @@ def carried_template(folder) -> tuple[str, str] | None:
         return None
 
 
-def ships_processor(folder) -> bool:
-    """Whether the model's repository keeps a processor (of images, sound or
-    video). A fine-tune of the text of a model that reads images often keeps
-    none, and transformers' error for that is no fault of the model: it has
-    no chat template, and that is all (a Gemma 4 fine-tune people use much,
-    Train your AI session 32)."""
-    return any(Path(folder, name).is_file() for name in ("processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"))
+def processor_template(folder) -> str | None:
+    """The chat template a repository keeps beside its processor of images,
+    read by itself: transformers gives it only with a processor it loads
+    whole, and a model is trained and answers here on its text alone. A
+    fine-tune of a model that reads images often keeps no processor, or one
+    that needs its maker's code: neither may stop a paid job (Train your AI
+    session 32). None where it keeps no template. Never raises."""
+    for name in ("chat_template.json", "processor_config.json"):
+        try:
+            got = json.loads(Path(folder, name).read_text("utf-8")).get("chat_template")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(got, str) and got.strip():
+            return got
+    return None
 
 
 def own_or_carried(tokenizer, folder) -> str | None:

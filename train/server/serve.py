@@ -284,12 +284,8 @@ class Served:
 
             try:
                 self.tokenizer.chat_template = getattr(AutoProcessor.from_pretrained(source, trust_remote_code=False), "chat_template", None)
-            except Exception:
-                # A processor that does not load: its own error, as before,
-                # unless the door carries a template for this model's type,
-                # or the model keeps no processor at all.
-                if T.carried_template(weights) is None and T.ships_processor(source):
-                    raise
+            except Exception:  # noqa: BLE001 - no processor, or one that does not load
+                self.tokenizer.chat_template = T.processor_template(source)
         # A model whose repository ships no chat template and whose type the
         # door carries one for (DeepSeek V3.2, V4) is written by the door's.
         self.ours = T.own_or_carried(self.tokenizer, weights)

@@ -46,6 +46,7 @@ LISTS = [(tag, sort) for tag in TAGS for sort in ("downloads", "likes")]
 OPENED_ANYWAY = ("needs_maker_code", "no_tokenizer")  # refused, and opened to see whether rightly
 TEXT_MAX = 64 << 20
 SECONDS = 900
+TEXT_ALONE = "it trains, on its text alone: its processor of images does not load"
 # Said by tensors that hold no numbers alone (a model that reads a number in
 # the middle of its step): no finding, and named apart.
 NOT_JUDGED = ("DataDependentOutputException", "DynamicOutputShapeException", "UnsupportedOperatorException", "UnsupportedFakeTensorException", "GuardOnDataDependentSymNode")
@@ -143,9 +144,13 @@ def open_one(folder: str, out) -> None:
         tok, _ = run.chat_writer(folder)
         if len(tok("BTC rose 2% today.", add_special_tokens=False)["input_ids"]) < 3:
             raise ValueError("it reads a sentence as fewer than three tokens")
+        # What TRL loads by itself for a model that takes images: its
+        # processor, or the tokenizer it is handed instead.
+        step = "processor"
+        handed = run.text_tokenizer(folder)
         step = "training"
         one_step(folder)
-        out.send("")
+        out.send(TEXT_ALONE if handed is not None else "")
     except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
         out.send(f"{step}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
 
@@ -262,11 +267,15 @@ def main() -> int:
             if said == "unread":
                 unread.append((repo, why))
             elif said:
+                why = "" if why == TEXT_ALONE else why
                 refused[said] = refused.get(said, 0) + 1
                 if said in OPENED_ANYWAY:
                     print(f"refused ({said}), {'and it does not train: ' + why if why else 'YET IT TRAINS'}: {repo}", flush=True)
                     if not why:
                         refused_and_open.append(repo)
+            elif why == TEXT_ALONE:
+                print(f"{why}: {repo}", flush=True)
+                opened += 1
             elif any(name in why for name in NOT_JUDGED):
                 print(f"accepted, its step not judged: {repo}: {why}", flush=True)
                 unjudged.append(repo)

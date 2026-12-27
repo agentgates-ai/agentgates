@@ -1205,15 +1205,26 @@ print("after" if __import__("os").path.exists(sys.argv[2]) else "over", seen)
             raise OSError(f"Can't load feature extractor for '{path}'")
 
         tok = unittest.mock.Mock(chat_template=None)
-        stand_in = unittest.mock.Mock(AutoTokenizer=unittest.mock.Mock(from_pretrained=lambda path, trust_remote_code: tok),
+        stand_in = unittest.mock.Mock(AutoTokenizer=unittest.mock.Mock(from_pretrained=lambda path, trust_remote_code, **sides: tok),
                                       AutoProcessor=unittest.mock.Mock(from_pretrained=missing))
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(sys.modules, {"transformers": stand_in}):
             Path(folder, "config.json").write_text('{"model_type": "gemma4_unified"}')
             self.assertEqual(self.trainer.chat_writer(folder), (tok, None))
-            # One that is there and does not load is said, as before.
-            Path(folder, "preprocessor_config.json").write_text("{}")
-            with self.assertRaisesRegex(OSError, "feature extractor"):
-                self.trainer.chat_writer(folder)
+            # TRL asks a processor of every model whose class takes images: it
+            # is handed the tokenizer; for a class of text it loads its own.
+            stand_in.AutoConfig.from_pretrained = lambda path, trust_remote_code: unittest.mock.Mock(architectures=["Sees"], vision_config={})
+            stand_in.Sees = type("Sees", (), {"input_modalities": ("image", "text")})
+            self.assertIs(self.trainer.text_tokenizer(folder), tok)
+            self.assertEqual(self.trainer.reward_writer(folder), (False, None, None))
+            stand_in.Sees = type("Reads", (), {"input_modalities": "text"})
+            self.assertIsNone(self.trainer.text_tokenizer(folder))
+            # A template kept beside a processor that does not load is read by itself.
+            stand_in.Sees = type("Sees", (), {"input_modalities": ("image", "text")})
+            Path(folder, "chat_template.json").write_text('{"chat_template": "{{ messages }}"}')
+            self.assertEqual(self.trainer.reward_writer(folder), (True, tok, None))
+            self.assertEqual(tok.chat_template, "{{ messages }}")
+            tok.chat_template = None
+            self.assertEqual((self.trainer.text_tokenizer(folder), tok.chat_template), (tok, "{{ messages }}"))
 
     def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
         steps = self.trainer.planned_steps

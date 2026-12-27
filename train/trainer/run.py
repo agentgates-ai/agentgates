@@ -193,12 +193,8 @@ def chat_writer(path: str):
 
         try:
             tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
-        except Exception:
-            # A processor that does not load: its own error, as before,
-            # unless the door carries a template for this model's type, or
-            # the model keeps no processor at all.
-            if T.carried_template(path) is None and T.ships_processor(path):
-                raise
+        except Exception:  # noqa: BLE001 - no processor, or one that does not load
+            tok.chat_template = T.processor_template(path)
     ours = T.own_or_carried(tok, path)
     if not tok.chat_template:
         return tok, None
@@ -595,17 +591,45 @@ def reward_writer(path: str) -> tuple[bool, object, str | None]:
     from transformers import AutoConfig, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(path, trust_remote_code=False)
-    if not tok.chat_template:
-        ours = T.carried_template(path)
-        return (True, tok, ours[0]) if ours else (False, None, None)
     if getattr(AutoConfig.from_pretrained(path, trust_remote_code=False), "vision_config", None) is not None:
         from transformers import AutoProcessor
 
         try:
-            return bool(getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)), None, None
-        except Exception:  # noqa: BLE001 - no processor to ask: text stays text
-            return False, None, None
+            theirs = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
+            if tok.chat_template:
+                return bool(theirs), None, None
+        except Exception:  # noqa: BLE001 - no processor, or one that does not load
+            # GRPO is handed the tokenizer (text_tokenizer), with the template
+            # the repository keeps.
+            tok.chat_template = tok.chat_template or T.processor_template(path)
+            if tok.chat_template:
+                return True, tok, None
+    if not tok.chat_template:
+        ours = T.carried_template(path)
+        return (True, tok, ours[0]) if ours else (False, None, None)
     return True, None, None
+
+
+def text_tokenizer(path: str, **sides):
+    """The tokenizer the trainer is handed for a model that takes images and
+    whose processor of them is missing, or does not load; None for every
+    other, whose processing class TRL loads by itself. TRL asks a processor of
+    every such model and stops without one; its rows here are text alone."""
+    import transformers
+
+    config = transformers.AutoConfig.from_pretrained(path, trust_remote_code=False)
+    cls = getattr(transformers, (getattr(config, "architectures", None) or [""])[0], None)
+    if "image" not in (getattr(cls, "input_modalities", None) or ()):
+        return None
+    try:
+        transformers.AutoProcessor.from_pretrained(path, trust_remote_code=False)
+        return None
+    except Exception as err:  # noqa: BLE001 - said, and the job goes on with its text
+        say(f"the model's processor of images does not load ({type(err).__name__}): it trains on its text, with its tokenizer")
+        tok = transformers.AutoTokenizer.from_pretrained(path, trust_remote_code=False, **sides)
+        # (Kept with the trained model, which is served with it.)
+        tok.chat_template = tok.chat_template or T.processor_template(path)
+        return tok
 
 
 def reward_as_chat(path: str) -> bool:
@@ -1241,6 +1265,14 @@ def main(job_path: str) -> None:
         callbacks.append(keep_first)
     loading = spread.OwnMemoryPeak().__enter__()
     base_path = read_from
+    # (The reward goal writes answers after prompts of several lengths: they
+    # are filled up on the left, as TRL loads its own.)
+    handed = text_tokenizer(base_path, **({"padding_side": "left", "truncation_side": "left"} if goal == "reward" else {}))
+    given = {"processing_class": handed} if handed is not None else {}
+    if handed is not None and processes > 1 and not shard:
+        # As TRL sets for a model that takes images: its image part gets no
+        # gradient from rows of text.
+        common["ddp_find_unused_parameters"] = True
     on = (start_from or {}).get("on")
     if on:
         say(f"{'on' if go_on_adapter else 'an adapter on top of'} the weights of {on['model']}, kept at 16 bits with the trained model, which is served on them")
@@ -1250,13 +1282,13 @@ def main(job_path: str) -> None:
         from trl import SFTConfig, SFTTrainer
 
         args = SFTConfig(max_length=int(s["max_length"]), **common)
-        trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+        trainer = SFTTrainer(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks, **given,
                              **({"quantization_config": quantization} if quantization is not None else {}))
     elif goal == "prefer":
         from trl import DPOConfig
 
         args = DPOConfig(max_length=int(s["max_length"]), beta=float(s["beta"]), **common)
-        trainer = served_dpo_trainer()(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
+        trainer = served_dpo_trainer()(model=base_path, args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks, **given,
                              **({"quantization_config": quantization} if quantization is not None else {}))
     else:
         from trl import GRPOConfig
@@ -1283,7 +1315,7 @@ def main(job_path: str) -> None:
             **common,
         )
         trainer = GRPOTrainer(model=base_path, reward_funcs=[outcome_reward], args=args, train_dataset=train_ds, eval_dataset=eval_ds, peft_config=peft_config, callbacks=callbacks,
-                              **({"processing_class": reward_tok} if reward_tok is not None else {}),
+                              **({"processing_class": reward_tok} if reward_tok is not None else given),
                               **({"quantization_config": quantization} if quantization is not None else {}))
 
     if go_on_adapter:
