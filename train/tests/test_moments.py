@@ -51,7 +51,7 @@ class MomentTests(unittest.TestCase):
         self.assertIn("BTC moved:", m["prompt"])
         self.assertIn("Funding: +0.030% a day, longs pay shorts", m["prompt"])
         self.assertIn("Choose for the next 1 day: long, short or flat.", m["prompt"])
-        self.assertTrue(m["prompt"].endswith("End with ANSWER: and your choice."))
+        self.assertTrue(m["prompt"].endswith("\n" + M.ASKED))
 
     def test_nothing_later_reaches_a_prompt(self):
         """Every price and rate from the moment on made another: the prompt

@@ -68,6 +68,40 @@ def name_the_network(env: dict, folder: Path) -> None:
         env.update({"NCCL_DEBUG": "INFO", "NCCL_DEBUG_SUBSYS": "INIT,NET", "NCCL_DEBUG_FILE": str(folder / "nccl-%p.txt")})
 
 
+# What InfiniBand's transfers may need locked in place at once, at the least.
+LOCKED_MIN = 1 << 30
+
+
+def locked_memory(env: dict, cards: list[str] | None = None, limits=None) -> str | None:
+    """InfiniBand cards move a job's numbers through memory locked in place,
+    and a container is often allowed 8 MB of it: NCCL then fails at its first
+    transfer, where plain TCP would have trained (the second model's second
+    review of Train your AI session 32). The limit is raised as far as the
+    container allows; where that is not enough NCCL is told to leave the
+    cards alone, and why is returned. `cards` and `limits` (a module with
+    getrlimit and setrlimit) are a test's own."""
+    if cards is None:
+        folder = Path("/sys/class/infiniband")
+        cards = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+    if not cards or env.get("NCCL_IB_DISABLE"):
+        return None
+    if limits is None:
+        import resource as limits
+    kind, none = limits.RLIMIT_MEMLOCK, limits.RLIM_INFINITY
+    soft, hard = limits.getrlimit(kind)
+    if soft != hard:
+        try:
+            limits.setrlimit(kind, (hard, hard))
+            soft = hard
+        except (OSError, ValueError):
+            pass
+    if soft == none or soft >= LOCKED_MIN:
+        return None
+    env["NCCL_IB_DISABLE"] = "1"
+    return (f"this machine has InfiniBand cards ({', '.join(cards[:4])}) and its container may lock {soft / 1e6:.0f} MB of memory, too little for them: "
+            "the GPUs of different machines talk over TCP, many times slower. Its seller starts the container with no limit on locked memory (memlock)")
+
+
 def across(place, each: int, job_json: str) -> list[str]:
     """One machine's command for a job that runs on every machine of its
     cluster: `each` processes here, one a GPU, joined with the others at the

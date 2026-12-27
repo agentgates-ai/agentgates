@@ -324,7 +324,7 @@ class HubTests(unittest.TestCase):
         self.assertFalse(hub.experts_whole({**glm53, "experts": 100}, 8))
         self.assertFalse(hub.experts_whole({**glm53, "experts": None}, 8))
         # GLM-5.3 Flash on 8 H200s: its experts whole, about 129 GB a GPU.
-        self.assertEqual(hub.plan_for(glm53, [141] * 8), {"parallel": "shard", "gpus": 8, "perGpuGb": 129.0, "tokens": 4352})
+        self.assertEqual({k: v for k, v in hub.plan_for(glm53, [141] * 8).items() if k != "tokens"}, {"parallel": "shard", "gpus": 8, "perGpuGb": 129.0})
         self.assertIsNone(hub.plan_for({**glm53, "experts": 100}, [141] * 8))
         # GLM-4.5 Air, its experts gathered: not on four or eight 80 GB GPUs
         # (proof 1a's first run ran out of memory on four; eight hold a
@@ -382,10 +382,15 @@ class HubTests(unittest.TestCase):
         carries four streams between its layers; a job of 4,096-token rows
         was sold on machines that could not hold one."""
         config = {"model_type": "deepseek_v4", "num_attention_heads": 128, "index_n_heads": 64, "hc_mult": 4}
-        self.assertEqual(hub.attention_of(config), {"heads": 128, "index_heads": 64, "streams": 4})
-        self.assertEqual(hub.attention_of({"text_config": {"num_attention_heads": 32}}), {"heads": 32, "index_heads": None, "streams": 1})
-        self.assertEqual((hub.square_bytes(self.V4_PRO), hub.square_bytes(self.GLM53)), (15 * 128, 12 * 32))
-        self.assertEqual(hub.square_bytes({"model_type": "qwen3_moe", "heads": 64}), 0)
+        self.assertEqual(hub.attention_of(config), {"heads": 128, "index_heads": 64, "streams": 4, "ff": None, "chosen": None})
+        self.assertEqual(hub.attention_of({"text_config": {"num_attention_heads": 32, "intermediate_size": 512, "num_experts_per_tok": 8}}),
+                         {"heads": 32, "index_heads": None, "streams": 1, "ff": 512, "chosen": 8})
+        # Counted on the models themselves (trainer/rowroom.py), a tenth more:
+        # fifteen bytes a pair a head and twelve a head of an indexer, which
+        # the reviewer had read in their code.
+        for entry, pair in ((self.V4_PRO, 15 * 128 + 2), (self.GLM53, 12 * 32)):
+            self.assertAlmostEqual(hub.square_bytes(entry), 1.1 * pair)
+        self.assertLess(hub.square_bytes({"model_type": "qwen3_moe", "hidden": 2048, "layers": 48, "experts": 128, "heads": 32}), 1)
         # About the reviewer's own count for a row of 4,096 tokens: 48 GB.
         self.assertGreater(hub.row_need(self.V4_PRO, 4096), 48e9)
         for e in (self.V4_PRO, self.GLM53, {"params": 27_781_427_952, "vocab": 248320, "hidden": 5120, "layers": 64}):
@@ -401,6 +406,40 @@ class HubTests(unittest.TestCase):
             self.assertTrue(1024 <= tokens <= most, (e["model_type"], n, gb, tokens, most))
         # Its layers whose experts are picked by a table hold experts too.
         self.assertEqual(hub.moe_layers_of({"model_type": "deepseek_v4", "num_hidden_layers": 4, "mlp_layer_types": ["hash_moe", "hash_moe", "moe", "moe"]}), 4)
+
+    def test_what_a_row_costs_is_counted_not_guessed(self):
+        """GLM-5.3 Flash ran out of memory on four 96 GB cards on a row the
+        plan had promised (Train your AI session 32): a formula of its width
+        said 14 GB for 4,096 tokens, the model takes 64, and 15 with its
+        linear layers worked out a part at a time (trainer/kda.py)."""
+        archs = hub.architectures()
+        flash = {"model_type": "glm5_next", "hidden": 4096, "layers": 45, "experts": 288, "vocab": 154_880}
+        self.assertEqual(hub.row_key(flash), "glm5_next/4096x45x288")
+        self.assertEqual(hub.row_cost(flash)[0], archs["rowCost"]["glm5_next/4096x45x288"][0] * 1.1)
+        self.assertTrue(15e9 < 4096 * hub.row_cost(flash)[0] < 18e9)
+        # Llama 4's two sizes, alike but for their experts, each its own.
+        scout, maverick = ({"model_type": "llama4", "hidden": 5120, "layers": 48, "experts": n} for n in (16, 128))
+        self.assertGreater(hub.row_cost(maverick)[0], 5 * hub.row_cost(scout)[0])
+        # A size nobody counted: its kind's own distance from its widths; a
+        # kind nobody counted: the furthest of all. Neither is on one GPU
+        # planned otherwise than before.
+        near = {"model_type": "llama", "hidden": 6144, "layers": 48, "ff": 16384, "params": 40 * 10 ** 9, "vocab": 128_256}
+        self.assertNotIn(hub.row_key(near), archs["rowCost"])
+        token, _ = hub.row_guess(near)
+        self.assertAlmostEqual(hub.row_cost(near)[0], token * archs["rowKinds"]["llama"] * 1.1)
+        strange = {**near, "model_type": "nobody"}
+        self.assertAlmostEqual(hub.row_cost(strange)[0], token * max(archs["rowKinds"].values()) * 1.1)
+        self.assertEqual(hub.token_bytes(strange), 12 * 128_256 + 4 * 6144 * 48)
+        # Every size counted is given at least what its kind's guess gives none of.
+        self.assertGreater(len(archs["rowCost"]), 50)
+        self.assertEqual(archs["rowKinds"]["*"], max(archs["rowKinds"].values()))
+
+    def test_a_model_one_gpu_holds_has_a_longest_row_where_its_square_counts(self):
+        oss = {"params": 20_914_757_184, "layers": 24, "vocab": 201_088, "moe": True, "model_type": "gpt_oss", "experts": 32, "expert_width": 2880, "hidden": 2880,
+               "architecture": "GptOssForCausalLM", "quantized": "mxfp4", "heads": 64, "chosen": 4}
+        self.assertEqual(hub.plan_for(oss, [80]), {"parallel": "one", "gpus": 1, "perGpuGb": 52.3, "tokens": 7936})
+        self.assertEqual(hub.plan_for(oss, [80, 80])["parallel"], "replica")
+        self.assertNotIn("tokens", hub.plan_for({"params": 14_768_307_200, "layers": 40, "hidden": 5120, "vocab": 151_936, "model_type": "qwen3", "architecture": "Qwen3ForCausalLM", "heads": 40}, [80]))
 
     def test_which_machine_answers_with_what_it_trained(self):
         """GLM-5.3 Flash trained on four 96 GB cards and ran out of memory
@@ -459,12 +498,12 @@ class HubTests(unittest.TestCase):
         # Two 24 GB cards: one does not hold it at 4 bits, two do with its
         # experts alone at 4 bits.
         self.assertIsNone(hub.four_bit_plan(qwen36, [24]))
-        self.assertEqual(hub.plan_for(qwen36, [24, 24]), {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 1792})
+        self.assertEqual(hub.plan_for(qwen36, [24, 24]), {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 4352})
         self.assertEqual(hub.plan_for(qwen36, [24, 24], bits=4)["parallel"], "shard")
         self.assertIsNone(hub.plan_for(qwen36, [24, 24], bits=16))
         # Two of 48 GB hold it at 16 bits, its experts never gathered; asked
         # for 4 bits, one GPU that holds it is planned first.
-        self.assertEqual(hub.plan_for(qwen36, [48, 48]), {"parallel": "shard", "gpus": 2, "perGpuGb": 45.3, "tokens": 2048})
+        self.assertEqual(hub.plan_for(qwen36, [48, 48]), {"parallel": "shard", "gpus": 2, "perGpuGb": 45.3, "tokens": 4864})
         self.assertEqual(hub.plan_for(qwen36, [48, 48], bits=4)["parallel"], "one")
         # Its experts' layers unknown, or more than its parameters: no plan.
         self.assertIsNone(hub.plan_for({**qwen36, "moe_layers": None}, [24, 24]))

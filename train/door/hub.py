@@ -124,6 +124,21 @@ FOUR_BIT_MIN_TOKENS = 1024
 # its gradients and its optimizer; on a small GPU, which holds a small share
 # of a smaller model, a tenth of it.
 SPREAD_RUNTIME = 4e9
+# What a row costs by a model's widths (row_guess): bytes a token for each
+# number of a dense layer's inner width, of the model's width, and of its
+# width for each expert a word goes to; bytes a pair of words, once for the
+# mask, and for each head of a sparse attention's indexer.
+DENSE_WORK, WIDTH_WORK, EXPERT_WORK = 32, 52, 40
+PAIR_ONCE, INDEX_PAIR = 4, 12
+EVERY_EXPERT = ("llama4", "llama4_text")
+# For each head of a plain attention, and once more.
+# By the kind, on small models of it, where nothing but the pairs is large.
+PLAIN_PAIR = {"gpt_oss": (8, 4), "deepseek_v4": (15, 4), "mpt": (12, 1), "gpt_neo": (12, 2), "flint": (12, 5), "bloom": (14, 2), "megatron-bert": (10, 0), "roformer": (10, 0), "rembert": (6, 0), "big_bird": (8, 0)}
+PLAIN_PAIR_MOST = (14, 4)
+ROW_MARGIN = 1.1
+# From this many bytes a pair of words on, a row's length fills a GPU that
+# holds the whole model with room to spare: its plan says the longest.
+SQUARE_COUNTS = 64
 # Checkpoints kept at fewer bits that the trainer opens at full width (TRL
 # dequantizes them): any other quantized checkpoint needs a library the image
 # does not hold.
@@ -290,14 +305,20 @@ def moe_layers_of(config: dict) -> int | None:
     return None
 
 
+# How many experts a word goes to, by the names configs give it.
+CHOSEN_KEYS = ("num_experts_per_tok", "num_experts_per_token", "moe_topk", "moe_top_k", "moe_k", "top_k_experts")
+
+
 def attention_of(config: dict) -> dict:
     """What a row's memory hangs on beside the model's width and depth
-    (row_costs): its attention heads, the heads of a sparse attention's
-    indexer, and how many streams run between its layers (hyper-connections:
-    DeepSeek V4 and GLM-5.3 Flash carry four, where others carry one)."""
+    (row_cost): its attention heads, the heads of a sparse attention's
+    indexer, how many streams run between its layers (hyper-connections:
+    DeepSeek V4 and GLM-5.3 Flash carry four, where others carry one), a
+    dense layer's inner width, and how many experts a word goes to."""
     t = text_config(config)
     whole = lambda key: t.get(key) if isinstance(t.get(key), int) and not isinstance(t.get(key), bool) and t.get(key) > 0 else None
-    return {"heads": whole("num_attention_heads"), "index_heads": whole("index_n_heads"), "streams": whole("hc_mult") or 1}
+    chosen = next((whole(k) for k in CHOSEN_KEYS if whole(k)), None)
+    return {"heads": whole("num_attention_heads"), "index_heads": whole("index_n_heads"), "streams": whole("hc_mult") or 1, "ff": whole("intermediate_size"), "chosen": chosen}
 
 
 def is_moe(config: dict) -> bool:
@@ -602,51 +623,92 @@ def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     need = four_bit_spread_need(entry, n)
     if need is None:
         return None
-    tokens = row_tokens(entry, min(gpus_gb) * 1e9 - need)
+    tokens = row_tokens(entry, min(gpus_gb) * 1e9 - need, spread=True)
     if tokens < FOUR_BIT_MIN_TOKENS:
         return None
     return {"parallel": "shard", "gpus": n, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
 
 
-def token_bytes(entry: dict) -> int:
-    """A row's GPU memory per token while an adapter trains, an estimate: its
-    word scores over the whole vocabulary (in 16 and 32 bits, and their
-    gradients, 12 bytes a word) and each layer's kept input, twice over, or
-    the streams a model carries between its layers and a quarter more. More
-    than a row takes: 0.9 MB a token measured on Qwen3 14B where this counts
-    2.6 (Train your AI session 21), since TRL works its scores out in tiles
-    (full_token_bytes)."""
+def row_key(entry: dict) -> str:
+    """A model's kind and size, as architectures.json's "rowCost" names it:
+    every model trained further from one keeps them."""
+    experts = f"x{entry['experts']}" if isinstance(entry.get("experts"), int) and entry["experts"] > 1 else ""
+    return f"{entry.get('model_type')}/{entry.get('hidden')}x{entry.get('layers')}{experts}"
+
+
+def row_guess(entry: dict) -> tuple[float, float]:
+    """The bytes a token and the bytes a pair of words a row takes, by the
+    model's widths alone: every layer's input kept, and one layer worked on at
+    a time (the largest of a dense layer's work and a mixture's)."""
+    whole = lambda key: entry.get(key) if isinstance(entry.get(key), int) and not isinstance(entry.get(key), bool) and entry.get(key) > 0 else 0
+    _, layers, hidden = _shape(entry)
+    streams = whole("streams") or 1
+    beside = WIDTH_WORK * hidden * streams
+    # (Llama 4's code runs every expert on every token.)
+    chosen = whole("experts") if entry.get("model_type") in EVERY_EXPERT else whole("chosen") or 8
+    work = max(DENSE_WORK * (whole("ff") or 4 * hidden), EXPERT_WORK * hidden * chosen if entry.get("moe") else 0) + beside
+    a_head, once = PLAIN_PAIR.get(entry.get("model_type"), PLAIN_PAIR_MOST) if entry.get("model_type") in architectures().get("eagerOnly", ()) else (0, PAIR_ONCE)
+    return 2 * hidden * streams * layers + work, a_head * (whole("heads") or 64) + once + INDEX_PAIR * whole("index_heads")
+
+
+def row_cost(entry: dict) -> tuple[float, float]:
+    """The bytes a token and the bytes a pair of words of a row take on a GPU
+    beside the weights while an adapter trains, its scores over the
+    vocabulary apart, with a tenth more. Counted on the model itself
+    (architectures.json "rowCost": trainer/rowroom.py on it at its real size,
+    scripts/row_table.py). For a size nobody counted, row_guess's, as far over
+    or under as its kind's counted sizes stood from it ("rowKinds"), and for a
+    kind nobody counted the furthest over of all.
+
+    (A formula of the width alone stood here until Train your AI session 32:
+    a row of 4,096 tokens took GLM-5.3 Flash 64 GB where it said 14, and
+    Qwen3.6 35B-A3B twice what it said.)"""
+    archs = architectures()
+    known = (archs.get("rowCost") or {}).get(row_key(entry))
+    if known:
+        return known[0] * ROW_MARGIN, known[1] * ROW_MARGIN
+    token, pair = row_guess(entry)
+    kinds = archs.get("rowKinds") or {}
+    return token * kinds.get(entry.get("model_type") or "", kinds.get("*", 2.0)) * ROW_MARGIN, pair * ROW_MARGIN
+
+
+def token_bytes(entry: dict, spread: bool = False) -> int:
+    """A row's GPU memory per token while an adapter trains: row_cost's, and
+    two bytes a word of the vocabulary for its scores (full_token_bytes says
+    why no more). On one GPU at 4 bits never under what those plans were
+    proven with: twelve bytes a word, and each layer's input twice over
+    (more than a row takes: 0.9 MB a token measured on Qwen3 14B where that
+    counts 2.6, Train your AI session 21)."""
     vocab, layers, hidden = _shape(entry)
-    streams = entry.get("streams") if isinstance(entry.get("streams"), int) else 1
-    return 12 * vocab + int(max(4, 2.5 * streams) * hidden * layers)
+    counted = 2 * vocab + int(row_cost(entry)[0])
+    if spread:
+        return counted
+    proven = 12 * vocab + 4 * hidden * layers
+    # (A kind nobody counted is planned on one GPU as it was.)
+    return max(counted, proven) if entry.get("model_type") in (architectures().get("rowKinds") or {}) else proven
 
 
-def square_bytes(entry: dict) -> int:
-    """What a row takes by the square of its length, bytes, on top of
-    token_bytes: nothing with PyTorch's attention. A model transformers runs
-    with its plain attention alone holds a score a pair of words a head,
-    partly at 32 bits (15 bytes); a sparse attention's indexer scores every
-    pair too (12 bytes a head of its own). One layer at a time: the others'
-    are worked out again on the way back. Counted in the libraries' source
-    by the second model's review of Train your AI session 32: a row of 4,096
-    tokens takes DeepSeek V4 Pro 34 GB so, and nothing had counted it."""
-    whole = lambda key: entry.get(key) if isinstance(entry.get(key), int) and entry.get(key) > 0 else 0
-    if entry.get("model_type") in architectures().get("eagerOnly", ()):
-        return 15 * whole("heads")
-    return 12 * whole("index_heads")
+def square_bytes(entry: dict) -> float:
+    """What a row takes by the square of its length, bytes a pair of words, on
+    top of token_bytes: next to nothing with PyTorch's own attention. A model
+    transformers runs with its plain attention alone (architectures.json
+    `eagerOnly`) holds a score a pair of words a head; a sparse attention's
+    indexer scores every pair too. One layer at a time: the others' are
+    worked out again on the way back."""
+    return row_cost(entry)[1]
 
 
-def row_need(entry: dict, tokens: int) -> float:
+def row_need(entry: dict, tokens: int, spread: bool = False) -> float:
     """The GPU memory a row of `tokens` takes while an adapter trains."""
-    return token_bytes(entry) * tokens + square_bytes(entry) * tokens * tokens
+    return token_bytes(entry, spread) * tokens + square_bytes(entry) * tokens * tokens
 
 
-def row_tokens(entry: dict, room: float) -> int:
+def row_tokens(entry: dict, room: float, spread: bool = False) -> int:
     """The longest row `room` bytes hold. Several shorter rows of as many
     tokens in all take no more: the square falls faster than the count."""
     if room <= 0:
         return 0
-    b, a = token_bytes(entry), square_bytes(entry)
+    b, a = token_bytes(entry, spread), square_bytes(entry)
     return int(room // b) if not a else int((math.sqrt(b * b + 4 * a * room) - b) / (2 * a))
 
 
@@ -784,7 +846,14 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
     each = min(gpus_gb) * 1e9
     w = train_bytes(entry)
     if w * LORA_ROOM <= each:
-        return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * LORA_ROOM / 1e9, 1)}
+        held = {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(w * LORA_ROOM / 1e9, 1)}
+        if square_bytes(entry) < SQUARE_COUNTS:
+            return held
+        # A row's length is what fills this GPU: gpt-oss 20B on one of 80 GB
+        # holds about 7,000 tokens, and chats with tools are longer.
+        tokens = row_tokens(entry, each - w - min(SPREAD_RUNTIME, each / 10), spread=True)
+        if tokens >= FOUR_BIT_MIN_TOKENS:
+            return {**held, "tokens": tokens // 256 * 256}
     # Spread across GPUs: adapters alone (every weight spread was never run),
     # on an architecture whose layers are named for it.
     if n < 2 or not entry_spreads(entry):
@@ -805,7 +874,7 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
     # layers being worked on, one layer's own experts copied while they work
     # (FSDP2's), and the runtime with the adapter.
     copied = 2 * (experts_layer_values(entry) or 0) / n if whole else 0
-    tokens = row_tokens(entry, each - w / n - held * layer - copied - min(SPREAD_RUNTIME, each / 10))
+    tokens = row_tokens(entry, each - w / n - held * layer - copied - min(SPREAD_RUNTIME, each / 10), spread=True)
     if tokens < FOUR_BIT_MIN_TOKENS:
         return None
     return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1), "tokens": tokens // 256 * 256}

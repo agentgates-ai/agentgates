@@ -214,10 +214,7 @@
   "OpenAIGPTLMHeadModel",
   "Ovis2ForConditionalGeneration",
   "Ovis2_5ForConditionalGeneration",
-  "PI05ForConditionalGeneration",
-  "PI0ForConditionalGeneration",
   "PLBartForCausalLM",
-  "PPFormulaNetForConditionalGeneration",
   "PaddleOCRVLForConditionalGeneration",
   "PaliGemmaForConditionalGeneration",
   "PegasusForCausalLM",
@@ -237,7 +234,6 @@
   "Qwen3ForCausalLM",
   "Qwen3MoeForCausalLM",
   "Qwen3NextForCausalLM",
-  "Qwen3OmniMoeThinkerForConditionalGeneration",
   "Qwen3VLForConditionalGeneration",
   "Qwen3VLMoeForConditionalGeneration",
   "Qwen3_5ForCausalLM",
@@ -290,7 +286,11 @@
  "needsLibrary": {
   "FastVlmForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
   "Gemma3nForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
-  "PerceptionLMForConditionalGeneration": "its image part needs the timm library, which the training image does not hold"
+  "PI05ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
+  "PI0ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
+  "PPFormulaNetForConditionalGeneration": "it reads formulas out of images alone, and the adapter library finds no words' layer in it",
+  "PerceptionLMForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
+  "Qwen3OmniMoeThinkerForConditionalGeneration": "its sound and image parts number their layers as its text part does, and the adapter library takes the ones for the other"
  },
  "spreads": [
   "AXK1ForCausalLM",
@@ -471,7 +471,6 @@
   "OlmoeForCausalLM",
   "Ovis2ForConditionalGeneration",
   "Ovis2_5ForConditionalGeneration",
-  "PI05ForConditionalGeneration",
   "PLBartForCausalLM",
   "PaddleOCRVLForConditionalGeneration",
   "PaliGemmaForConditionalGeneration",
@@ -490,7 +489,6 @@
   "Qwen3ForCausalLM",
   "Qwen3MoeForCausalLM",
   "Qwen3NextForCausalLM",
-  "Qwen3OmniMoeThinkerForConditionalGeneration",
   "Qwen3VLForConditionalGeneration",
   "Qwen3VLMoeForConditionalGeneration",
   "Qwen3_5ForCausalLM",
@@ -1699,5 +1697,267 @@
   "ZayaForCausalLM": {
    "adapters": false
   }
+ },
+ "rowCost": {
+  "afmoe/3072x60x256": [
+   889000,
+   0.0
+  ],
+  "deepseek_v3/7168x61x256": [
+   2084000,
+   0.0
+  ],
+  "deepseek_v32/7168x61x256": [
+   1326000,
+   768.0
+  ],
+  "deepseek_v4/4096x43x256": [
+   1971000,
+   962.0
+  ],
+  "deepseek_v4/7168x61x384": [
+   4552000,
+   1922.0
+  ],
+  "ernie4_5_moe/8192x54": [
+   1848000,
+   0.0
+  ],
+  "exaone_moe/6144x48x128": [
+   1575000,
+   0.0
+  ],
+  "falcon_h1/5120x72": [
+   1732000,
+   1.0
+  ],
+  "gemma2/4608x46": [
+   1001000,
+   451.9
+  ],
+  "gemma3/5376x62": [
+   1273000,
+   2.0
+  ],
+  "gemma4/2816x30x128": [
+   834000,
+   0.0
+  ],
+  "gemma4/5376x60": [
+   1567000,
+   1.3
+  ],
+  "glm4_moe/4096x46x128": [
+   1079000,
+   0.0
+  ],
+  "glm4_moe/5120x92x160": [
+   1832000,
+   0.0
+  ],
+  "glm4_moe_lite/2048x47x64": [
+   452000,
+   0.0
+  ],
+  "glm5_next/4096x45x288": [
+   3743000,
+   0.0
+  ],
+  "glm_moe_dsa/6144x78x256": [
+   2245000,
+   384.0
+  ],
+  "gpt_oss/2880x24x32": [
+   248000,
+   388.0
+  ],
+  "gpt_oss/2880x36x128": [
+   317000,
+   388.0
+  ],
+  "granitemoehybrid/4096x40x72": [
+   1932000,
+   0.0
+  ],
+  "hunyuan_v1_moe/4096x32x64": [
+   1054000,
+   0.0
+  ],
+  "kimi_linear/2304x27x256": [
+   1125000,
+   0.0
+  ],
+  "lfm2_moe/2048x40x64": [
+   340000,
+   1.0
+  ],
+  "llama/16384x126": [
+   5695000,
+   1.0
+  ],
+  "llama/4096x32": [
+   669000,
+   1.0
+  ],
+  "llama/7168x60": [
+   1507000,
+   1.0
+  ],
+  "llama/8192x80": [
+   2123000,
+   1.0
+  ],
+  "llama4/5120x48x128": [
+   14564000,
+   2.0
+  ],
+  "llama4/5120x48x16": [
+   2442000,
+   2.0
+  ],
+  "llava/5120x48": [
+   940000,
+   1.0
+  ],
+  "mimo_v2_flash/4096x48x256": [
+   831000,
+   388.0
+  ],
+  "minimax_m2/3072x62x256": [
+   923000,
+   0.0
+  ],
+  "mistral/12288x88": [
+   3180000,
+   1.0
+  ],
+  "mistral3/4096x36x128": [
+   655000,
+   1.0
+  ],
+  "mistral3/5120x40": [
+   1116000,
+   1.0
+  ],
+  "nemotron_h/2688x52x128": [
+   902000,
+   1.0
+  ],
+  "phi3/5120x40": [
+   964000,
+   1.0
+  ],
+  "qwen2/3584x28": [
+   647000,
+   1.0
+  ],
+  "qwen2/5120x48": [
+   943000,
+   1.0
+  ],
+  "qwen2/5120x64": [
+   1300000,
+   1.0
+  ],
+  "qwen2/8192x80": [
+   2136000,
+   1.0
+  ],
+  "qwen3/2560x36": [
+   486000,
+   1.0
+  ],
+  "qwen3/4096x36": [
+   694000,
+   1.0
+  ],
+  "qwen3/5120x40": [
+   936000,
+   1.0
+  ],
+  "qwen3/5120x64": [
+   1339000,
+   1.0
+  ],
+  "qwen3_5/5120x64": [
+   1657000,
+   0.9
+  ],
+  "qwen3_5_moe/2048x40x256": [
+   776000,
+   0.0
+  ],
+  "qwen3_5_moe/3072x48x256": [
+   1389000,
+   0.0
+  ],
+  "qwen3_5_moe/4096x60x512": [
+   1772000,
+   0.0
+  ],
+  "qwen3_moe/2048x48x128": [
+   473000,
+   0.6
+  ],
+  "qwen3_moe/4096x94x128": [
+   1319000,
+   0.0
+  ],
+  "qwen3_next/2048x48x512": [
+   833000,
+   0.0
+  ],
+  "qwen4_exp/2560x48x512": [
+   2215000,
+   0.0
+  ],
+  "qwen4_moe/2048x40x256": [
+   1539000,
+   0.0
+  ],
+  "solar_open/4096x48x128": [
+   1049000,
+   0.0
+  ]
+ },
+ "rowKinds": {
+  "afmoe": 0.88,
+  "deepseek_v3": 0.7,
+  "deepseek_v32": 0.7,
+  "deepseek_v4": 0.7,
+  "ernie4_5_moe": 0.83,
+  "exaone_moe": 0.7,
+  "falcon_h1": 1.03,
+  "gemma2": 0.7,
+  "gemma3": 0.78,
+  "gemma4": 0.98,
+  "glm4_moe": 0.7,
+  "glm4_moe_lite": 0.73,
+  "glm5_next": 1.03,
+  "glm_moe_dsa": 0.7,
+  "gpt_oss": 0.7,
+  "granitemoehybrid": 0.89,
+  "hunyuan_v1_moe": 0.7,
+  "kimi_linear": 1.15,
+  "lfm2_moe": 0.7,
+  "llama": 0.86,
+  "llama4": 0.7,
+  "llava": 0.78,
+  "mimo_v2_flash": 0.7,
+  "minimax_m2": 0.7,
+  "mistral": 0.86,
+  "mistral3": 0.7,
+  "nemotron_h": 0.85,
+  "phi3": 0.78,
+  "qwen2": 0.8,
+  "qwen3": 0.78,
+  "qwen3_5": 1.13,
+  "qwen3_5_moe": 0.97,
+  "qwen3_moe": 0.7,
+  "qwen3_next": 0.75,
+  "qwen4_exp": 1.58,
+  "qwen4_moe": 1.67,
+  "solar_open": 0.7,
+  "*": 1.67
  }
 }

@@ -27,7 +27,7 @@ from door import cluster as C  # noqa: E402
 from door import jobs as J  # noqa: E402
 from door import launch  # noqa: E402
 from door.jobs import JobError  # noqa: E402
-from door.models import Models  # noqa: E402
+from door.models import Models, net_bytes  # noqa: E402
 from door.server import Door, serve  # noqa: E402
 from test_door import OWNER, Downloader, fake_catalog  # noqa: E402
 
@@ -114,6 +114,51 @@ class PlaceTests(unittest.TestCase):
         cmd = launch.across(place, 8, "/data/jobs/j/job.json")
         self.assertEqual(cmd[1:], ["-m", "torch.distributed.run", "--nnodes", "4", "--nproc-per-node", "8", "--node-rank", "2", "--master-addr", "10.0.0.1",
                                    "--master-port", "29500", "--max-restarts", "0", launch.RUNNER, "/data/jobs/j/job.json"])
+
+
+class NetworkTests(unittest.TestCase):
+    """What a container allows and what its host bills, read once more by the
+    second model in its second review."""
+
+    class Limits:
+        RLIMIT_MEMLOCK, RLIM_INFINITY = 8, -1
+
+        def __init__(self, soft, hard):
+            self.now, self.set = (soft, hard), []
+
+        def getrlimit(self, kind):
+            return self.now
+
+        def setrlimit(self, kind, to):
+            self.now = to
+            self.set.append(to)
+
+    def test_infiniband_only_where_its_memory_can_be_locked(self):
+        ask = lambda limits, cards=("mlx5_0", "mlx5_1"), env=None: (launch.locked_memory(env := {} if env is None else env, list(cards), limits), env)  # noqa: E731
+        words, env = ask(self.Limits(8 << 20, 8 << 20))
+        self.assertIn("may lock 8 MB of memory", words)
+        self.assertEqual(env, {"NCCL_IB_DISABLE": "1"})
+        # Raised where the container allows it, and nothing said.
+        free = self.Limits(8 << 20, -1)
+        self.assertEqual(ask(free), (None, {}))
+        self.assertEqual(free.now, (-1, -1))
+        self.assertEqual(ask(self.Limits(-1, -1)), (None, {}))
+        # No cards, or its seller chose already.
+        self.assertEqual(ask(self.Limits(0, 0), cards=()), (None, {}))
+        self.assertEqual(ask(self.Limits(0, 0), env={"NCCL_IB_DISABLE": "0"}), (None, {"NCCL_IB_DISABLE": "0"}))
+
+    def test_what_the_machines_send_each_other_is_not_billed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev, route = Path(tmp, "dev"), Path(tmp, "route")
+            line = "{:>6}: {} 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0\n"
+            dev.write_text("a\nb\n" + line.format("lo", 5, 5) + line.format("eth0", 100, 20) + line.format("eth1", 7000, 9000))
+            route.write_text("Iface Destination Gateway\neth1 000010AC 00000000\neth0 00000000 010011AC\n")
+            self.assertEqual((net_bytes(dev), net_bytes(dev, but="eth1")), (16120, 120))
+            self.assertEqual(C.out_interface(route), "eth0")
+        place = C.Place(2, 0, "10.0.0.1", 29500, bytes.fromhex(KEY))
+        for reaches, out, want in (("eth1", "eth0", "eth1"), ("eth0", "eth0", None), (None, "eth0", None)):
+            with unittest.mock.patch.object(C, "interface_to", lambda head: reaches), unittest.mock.patch.object(C, "out_interface", lambda: out):
+                self.assertEqual(C.private_interface(place), want)
 
 
 class WordsTests(unittest.TestCase):
@@ -550,6 +595,170 @@ class JobTests(ClusterCase):
             until(lambda: self.bare(m))
         with self.assertRaises(JobError):
             self.door.jobs.gather(job_id)
+
+    def test_two_machines_that_send_one_name_at_once_keep_both(self):
+        """The second model's second review, finding 2: both saw the name
+        free, the later one wrote over the other, and its original was then
+        deleted. The first machine wrote no file of that name."""
+        self.whole()
+        run = 'if [ "$NODE_RANK" != 0 ]; then head -c 3000000 /dev/zero | tr "\\0" "$NODE_RANK" > "$OUTPUT_DIR/optimizer.pt"; fi'
+        place, met = C.Cluster._place_for, threading.Barrier(2)
+
+        def together(cluster, *asked):
+            got = place(cluster, *asked)
+            try:
+                met.wait(5)  # both have chosen before either writes
+            except threading.BrokenBarrierError:
+                pass
+            return got
+
+        with unittest.mock.patch.object(C.Cluster, "_place_for", together):
+            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+            done = self.ended(job_id)
+        self.assertEqual((done["state"], done.get("warning")), ("done", None), self.log(job_id))
+        files = {o["name"]: self.door.jobs.output_file(job_id, o["name"]).read_bytes()[:1] for o in self.door.jobs.outputs(job_id)}
+        self.assertEqual(len(files), 2, files)
+        self.assertEqual(sorted(files.values()), [b"1", b"2"])
+        kept = next(n for n in files if n != "optimizer.pt")
+        self.assertEqual(kept, f"machine-{int(files[kept]) + 1}/optimizer.pt")
+
+    def test_the_others_are_waited_for_while_they_write(self):
+        """Finding 3: a second machine that took longer than two minutes to
+        save its part was cut short, and the job read "done"."""
+        self.whole()
+        slow = 'if [ "$NODE_RANK" = 1 ]; then for i in 1 2 3 4 5 6 7 8; do echo "$i" > "$OUTPUT_DIR/piece-$i.pt"; sleep 0.5; done; fi'
+        with unittest.mock.patch.object(C, "STALL_S", 1.5), unittest.mock.patch.object(C, "SIGN_S", 0.1):
+            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": slow}})["id"]
+            until(lambda: "waiting for what still runs" in self.door.jobs.get(job_id).get("phase", ""))
+            done = self.ended(job_id)
+            self.assertEqual((done["state"], done.get("warning")), ("done", None), self.log(job_id))
+            self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], [f"piece-{i}.pt" for i in range(1, 9)])
+            # One that writes nothing more is not waited for without end, and
+            # what it wrote comes back.
+            quiet = 'if [ "$NODE_RANK" = 1 ]; then echo x > "$OUTPUT_DIR/piece.pt"; sleep 60; fi'
+            done = self.ended(self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": quiet}})["id"])
+        self.assertEqual(done["state"], "done")
+        self.assertIn("machine 2 of 3 was still running and wrote nothing for", done["warning"])
+        self.assertEqual([o["name"] for o in self.door.jobs.outputs(done["id"])], ["piece.pt"])
+
+    def test_a_stop_ends_the_wait_for_the_others(self):
+        self.whole()
+        run = 'if [ "$NODE_RANK" = 1 ]; then echo x > "$OUTPUT_DIR/piece.pt"; sleep 60; fi'
+        job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+        until(lambda: "waiting for what still runs" in self.door.jobs.get(job_id).get("phase", ""))
+        self.door.jobs.stop(job_id)
+        self.assertEqual(self.ended(job_id)["state"], "stopped")
+        self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], ["piece.pt"])
+
+    def test_a_machine_that_started_again_is_left_out_and_named(self):
+        """Finding 5: the job said "not copied" at every ask, though the
+        other machines' files had come."""
+        self.whole()
+        usage = C.shutil.disk_usage
+        full = lambda p: usage(p)._replace(free=1 << 20) if str(p) == str(self.root / "first") else usage(p)
+        run = 'echo "part $NODE_RANK" > "$OUTPUT_DIR/shard-$NODE_RANK.pt"'
+        with unittest.mock.patch.object(C.shutil, "disk_usage", full):
+            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+            self.assertTrue(self.ended(job_id)["notCopied"])
+        gone = self.members.pop()
+        gone.over.set()
+        gone.loop.join(15)
+        self.join(2)
+        until(lambda: self.door.cluster.started_again(2))
+        self.door.jobs.gather(job_id)
+        until(lambda: not self.door.jobs.get(job_id).get("notCopied"))
+        self.assertEqual(self.door.jobs.get(job_id)["warning"], "machine 3 started again, and what it wrote went with its copy of the job")
+        self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], ["shard-0.pt", "shard-1.pt"])
+
+    def test_an_error_before_the_copying_back_loses_nothing(self):
+        self.whole()
+        run = 'echo "part $NODE_RANK" > "$OUTPUT_DIR/shard-$NODE_RANK.pt"; echo x > "$CLUSTER_TEST_OUT/wrote-$NODE_RANK"; while [ ! -e "$CLUSTER_TEST_OUT/wrote-1" ] || [ ! -e "$CLUSTER_TEST_OUT/wrote-2" ]; do sleep 0.1; done'
+        with unittest.mock.patch.object(J.Jobs, "_others_ended", side_effect=OSError("no space left")):
+            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+            done = self.ended(job_id)
+        self.assertEqual((done["state"], done["error"]), ("failed", "OSError: no space left"))
+        until(lambda: not self.door.jobs.running[job_id]["thread"].is_alive())
+        self.assertEqual(len(self.door.jobs.outputs(job_id)), 3)
+
+    def test_a_large_file_there_is_no_room_for_is_said_so(self):
+        """Finding 8: the buyer read "broke off 6 times (Broken pipe)"."""
+        self.whole()
+        usage = C.shutil.disk_usage
+        full = lambda p: usage(p)._replace(free=1 << 20) if str(p) == str(self.root / "first") else usage(p)
+        run = 'if [ "$NODE_RANK" = 1 ]; then head -c 5000000 /dev/zero > "$OUTPUT_DIR/big.pt"; fi'
+        sent = []
+        read = C.Sent.read
+        with unittest.mock.patch.object(C.shutil, "disk_usage", full), unittest.mock.patch.object(C, "ASKED_FROM", 1 << 20), \
+                unittest.mock.patch.object(C.Sent, "read", lambda f, n=-1: (sent.append(n), read(f, n))[1]):
+            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+            done = self.ended(job_id)
+        self.assertIn("this machine's disk has no room for big.pt", done["notCopied"])
+        self.assertEqual(sent, [])  # not a byte of it was sent
+        self.door.jobs.gather(job_id)
+        until(lambda: not self.door.jobs.get(job_id).get("notCopied"))
+        self.assertEqual([o["bytes"] for o in self.door.jobs.outputs(job_id)], [5000000])
+
+    def test_a_machine_told_to_stop_lets_go_of_the_file_it_sends(self):
+        """Finding 7: a job started right after a slow copying back was
+        stopped failed, the machine not heard from while it sent."""
+        halted = threading.Event()
+        import io
+        f = C.Sent(io.BytesIO(b"x" * 100), halted.is_set)
+        self.assertEqual(len(f.read(10)), 10)
+        halted.set()
+        with self.assertRaises(C.ClusterError):
+            f.read(10)
+
+    def test_a_model_half_fetched_is_held_by_half(self):
+        """Finding 4: a machine with 460 of 755 GB of a model was refused for
+        want of room for all of it, at every start."""
+        self.whole()
+        base = self.door.models.dir_of("toy-1b").name
+        c, m = self.door.cluster, self.members[0]
+        part = m.models.root / "hf--big--model--0" / "model.safetensors.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"x" * (3 << 20))
+        m.parts_at = -1e9
+        until(lambda: c.members[1]["parts"].get("hf--big--model--0", 0) >= 3 << 20)
+        self.assertNotIn(base, c.members[1]["parts"])
+        with c.cond:
+            c.members[1].update(freeGb=10.0, bases=set(), parts={"model": 9 * 10 ** 9})
+        with unittest.mock.patch.object(c, "_here", lambda r: c.members.get(r)):
+            self.assertIsNone(c.room([0, 1], "model", 15 * 10 ** 9, 0))
+            with c.cond:
+                c.members[1].update(freeGb=10.0, parts={})
+            self.assertEqual(c.room([0, 1], "model", 15 * 10 ** 9, 0), "machine 2 of 3 has 10.0 GB free on its disk, and this job brings it 15.0 GB")
+
+    def test_the_machines_it_names_instead_are_ones_that_train_it(self):
+        """Finding 6: with one machine of eight lost, it said 7: GLM-5.3's 256
+        experts do not divide by 56 GPUs."""
+        gpus = [{"name": "NVIDIA B300", "memoryGb": 268}] * 8
+        c = C.Cluster(C.Place(8, 0, "127.0.0.1", 29500, bytes.fromhex(KEY)), self.root / "eight", "test")
+        now = time.monotonic()
+        for r in range(1, 7):
+            c.members[r] = {"boot": "0" * 8, "seen": now + 60, "moved": now, "net": None, "version": "test", "gpus": gpus, "freeGb": None, "bases": set(), "parts": {}, "report": None}
+        self.door.gpus = self.door.jobs.gpus = gpus
+        self.door.jobs.cluster = c
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0].update(params=753_329_940_480, weights_bytes=755_632_050_320, layers=78, vocab=154880, moe=True, model_type="glm_moe_dsa",
+                                    experts=256, expert_width=2048, hidden=6144, moe_layers=75, architecture="GlmMoeDsaForCausalLM", quantized="fp8",
+                                    heads=64, index_heads=32, streams=1)
+        catalog["models"][0].pop("fits", None)
+        self.door.models.catalog = catalog
+        spec = {"goal": "imitate", "base": "toy-1b", "data": ["rows.jsonl"]}
+        with self.assertRaises(JobError) as err:
+            self.door.jobs.check(spec)
+        self.assertEqual(str(err.exception), "7 of this cluster's 8 machines can run it now and it asks for 8 (not here: number 8). "
+                                             'Wait for it, or start it on 4 of those with "machines": 4')
+        with self.assertRaises(JobError) as err:
+            self.door.jobs.check({**spec, "machines": 3})
+        self.assertEqual(str(err.exception), "toy-1b does not train across 24 GPUs (24 x 268 GB): its 256 experts a layer do not divide by 24, so each GPU would gather every layer's "
+                                             'as it works on it, more than it holds. It trains on 2 of these machines ("machines": 2)')
+        self.assertEqual(self.door.jobs.check({**spec, "machines": 4})["parallel"]["gpus"], 32)
+        # Any number runs the owner's own code.
+        with self.assertRaises(JobError) as err:
+            self.door.jobs.check({"goal": "code", "data": [], "code": {"run": "true"}})
+        self.assertIn('start it on those with "machines": 7', str(err.exception))
 
     def test_another_machine_that_ends_badly_after_the_first_is_in_the_job_s_state(self):
         self.whole()

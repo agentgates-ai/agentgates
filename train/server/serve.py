@@ -157,8 +157,11 @@ def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
     # value with its own block's scale, as the trainer opened it
     # (trainer/spread.py install_fp8_opening; what the second model's second
     # pass over Train your AI session 30 left).
-    from trainer import spread
+    from trainer import adapter, kda, spread
 
+    # (Linear layers worked out a part at a time, as the trainer does: a long
+    # question ran out of memory otherwise; trainer/kda.py.)
+    kda.install(adapter.type_of(weights))
     if spread.block_of(weights) is not None:
         spread.install_fp8_opening(weights)
     if spec.get("quantize") == "4bit":

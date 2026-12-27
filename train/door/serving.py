@@ -466,7 +466,7 @@ class Serving:
                 job = self.jobs.get(model)
             except JobError as err:
                 raise ServeError(str(err), err.status, err.code)
-            if job.get("state") != "done":
+            if job.get("state") != "done" and not job.get("kept"):
                 raise ServeError(f"job {model} is {job.get('state')}: a done job's model is served", 409, "not_done")
             folder = Path(job.get("output") or "")
             if job.get("outputDeleted") or not folder.is_dir():
@@ -628,6 +628,9 @@ class Serving:
                 return f"the engine (vLLM {hub.architectures().get('vllm')}) does not serve {entry.get('architecture')}"
             if target["method"] == "lora" and not support["engineAdapters"]:
                 return f"the engine serves {entry.get('architecture')}, but not with an adapter"
+            if target["method"] == "lora" and entry.get("model_type") in hub.SERVED_AT_4_BITS_ALONE and target.get("trained_bits") != 4:
+                # It would load the whole model before it turned the adapter down.
+                return f"the engine names {entry.get('architecture')}'s layers otherwise than an adapter on it does"
         if (asked or {}).get("quantize") == "4bit":
             if entry is None:
                 return "at 4 bits the engine reads a base model whose size is known, on one GPU"

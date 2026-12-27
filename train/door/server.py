@@ -116,12 +116,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
-from .cluster import Cluster
+from .cluster import Cluster, private_interface
 from .files import FileError, Files
 from .hub import HubError
 from .jobs import OWNER_CODE_WORDS, JobError, Jobs
 from . import keep as K
-from .models import DataCapError, DataMeter, ModelError, Models
+from .models import DataCapError, DataMeter, ModelError, Models, net_bytes
 from . import seal as S
 from .seal import SealError
 from .sealed import Sealed
@@ -344,7 +344,10 @@ class Door:
         if self.plain and not (place is not None and data_cap_gb is None):
             if not isinstance(data_cap_gb, int) or data_cap_gb < 1:
                 raise SystemExit("a plain machine moves at most the data its price covers: give it a cap in whole GB")
-            self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json")
+            # (Between a cluster's machines on their own network nothing is
+            # billed by the byte.)
+            between = private_interface(place) if place is not None else None
+            self.meter = DataMeter(data_cap_gb * 1_000_000_000, data_root / "door" / "data-used.json", counters=(lambda: net_bytes(but=between)) if between else None)
             self.models.meter = self.meter
             # Read every half minute too, so what a job moves on its own is
             # kept on the disk before a restart of the container could lose it.

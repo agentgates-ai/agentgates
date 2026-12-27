@@ -71,6 +71,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -88,6 +89,7 @@ HOLD_S = 10.0  # a machine with nothing to do asks again this often
 BUSY_S = 2.0  # one at work says how it goes this often
 QUIET_S = 60.0  # one not heard from this long is gone
 STALL_S = 600.0  # a fetch or a copy that moved nothing this long is stuck
+SIGN_S = 5.0  # what an owner's code writes is looked at this often
 TRIES = 6  # a file whose copy broke off is gone on with, so many times
 CALL_S = 20.0  # a caller silent this long is let go
 SPARE = 2 << 30  # left free on every disk
@@ -95,6 +97,8 @@ SKEW_S = 300
 STOP_GRACE_S = 30
 BODY_MAX = 1 << 20
 CHUNK = 8 << 20
+SENT_AT_ONCE = 1 << 20  # a file is sent in blocks of this (Python's own are 8 KB)
+ASKED_FROM = 64 << 20  # a file this large is asked room for before it is sent
 WORDS_MAX = 600
 TAIL_MAX = 2000
 ADDRESS = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}|[0-9A-Fa-f:]{2,45}")
@@ -204,6 +208,26 @@ def _addresses() -> dict[str, str]:
     return out
 
 
+def out_interface(path: Path = Path("/proc/net/route")) -> str | None:
+    """The interface this machine goes out to the internet by, or None."""
+    try:
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) > 1 and fields[1] == "00000000":
+                return fields[0]
+    except OSError:
+        pass
+    return None
+
+
+def private_interface(place: Place) -> str | None:
+    """The interface of the cluster's private network, where it is not the
+    one that goes out: what moves there is no data its host bills by the
+    byte (door/models.py DataMeter)."""
+    name = interface_to(place.head)
+    return name if name and name != out_interface() else None
+
+
 def interface_to(head: str) -> str | None:
     """The interface this machine reaches the first one through (the first
     machine itself: the one that holds that address), or None."""
@@ -278,7 +302,9 @@ class Cluster:
         self.order_now: dict | None = None
         self.paths: list[Path] = []
         self.boots: dict[int, str] = {}  # who the running job started with
-        self.once: dict[str, float] = {}
+        self.once: set[str] = set()  # the numbers of the calls of late
+        self.once_at: deque = deque()  # when each came, the oldest first
+        self.claims: dict[str, int] = {}  # a file being written here, by whose
         self.hashes: dict[tuple, str] = {}
         # Why calls were turned away, by the address they came from: the
         # owner reads it where a machine is missing.
@@ -300,10 +326,12 @@ class Cluster:
         if abs(now - int(at)) > SKEW_S:
             raise Refused(401, f"this call's time is {abs(now - int(at)):.0f} seconds off", "clock", now=now)
         with self.cond:
-            self.once = {k: t for k, t in self.once.items() if now - t < 2 * SKEW_S}
+            while self.once_at and now - self.once_at[0][0] >= 2 * SKEW_S:
+                self.once.discard(self.once_at.popleft()[1])
             if once in self.once:
                 raise Refused(401, "this call was made already", "seen")
-            self.once[once] = now
+            self.once.add(once)
+            self.once_at.append((now, once))
         return digest
 
     def _turned_away(self, address: str, why: str) -> None:
@@ -334,10 +362,12 @@ class Cluster:
             return f"{machine(rank, n)} has {m['gpus'][0]['name']} GPUs and the first one has {own[0]['name']}"
         return None
 
-    def pick(self, wanted: int | None, own: list[dict]) -> list[int]:
+    def pick(self, wanted: int | None, own: list[dict], suits=None) -> list[int]:
         """The machines a job runs on, the first always among them: every one,
         or as many as it names, of those that are here and alike.
-        ClusterError in words when there are not that many."""
+        ClusterError in words when there are not that many, with the most of
+        those here that would do: `suits(n)` says whether the job trains on n
+        machines (a mixture's experts do not divide by any number of GPUs)."""
         n = self.place.machines
         if wanted == 1:
             return [0]
@@ -353,23 +383,23 @@ class Cluster:
             why += [w for w in unlike.values() if w][:2]
             now = time.monotonic()
             why += [f"a machine at {a or 'an address not known'} was turned away: {x['why']}" for a, x in self.away.items() if now - x["at"] < 5 * QUIET_S][:2]
-        on = f'start it on {"those" if len(good) > 1 else "the first alone"} with "machines": {len(good)}'
-        return self._short(len(good), wanted or n, why, on)
-
-    def _short(self, good: int, need: int, why: list[str], on: str):
-        raise ClusterError(f"{good} of this cluster's {self.place.machines} machines can run it now and it asks for {need} ({'; '.join(why)}). "
-                           f"Wait for {'them' if need - good > 1 else 'it'}, or {on}")
+            have, need = len(good), wanted or n
+        most = next((m for m in range(have, 0, -1) if suits is None or suits(m)), None)
+        on = "" if most is None else f', or start it on {"the first alone" if most == 1 else "those" if most == have else f"{most} of those"} with "machines": {most}'
+        raise ClusterError(f"{have} of this cluster's {n} machines can run it now and it asks for {need} ({'; '.join(why)}). "
+                           f"Wait for {'them' if need - have > 1 else 'it'}{on}")
 
     def room(self, who: list[int], base: str | None, base_bytes: int, files_bytes: int) -> str | None:
         """Why the disk of a machine of `who` cannot hold what a job brings
         it, or None. `base`: the base model's folder, which a machine that
-        fetched it for an earlier job holds already."""
+        fetched it for an earlier job holds already, whole or in part (a
+        fetch goes on where it broke off)."""
         with self.cond:
             for r in who:
                 m = self._here(r) if r else None
                 if m is None or m["freeGb"] is None:
                     continue
-                need = files_bytes + (0 if base is None or base in m["bases"] else base_bytes)
+                need = files_bytes + (0 if base is None or base in m["bases"] else max(0, base_bytes - m["parts"].get(base, 0)))
                 if m["freeGb"] * 1e9 < need + SPARE:
                     return f"{machine(r, self.place.machines)} has {m['freeGb']:.1f} GB free on its disk, and this job brings it {need / 1e9:.1f} GB"
         return None
@@ -466,13 +496,22 @@ class Cluster:
                     return f"{machine(r, n)}: nothing of what it fetches has moved for {STALL_S / 60:.0f} minutes"
         return None
 
+    def started_again(self, rank: int) -> bool:
+        """Whether a machine is not the one the newest order's job started
+        with: it started again since, and holds nothing of the job."""
+        with self.cond:
+            m = self.members.get(rank)
+            return m is not None and self.boots.get(rank) not in (None, m["boot"])
+
     def tails(self, order: str) -> list[tuple[int, str]]:
         """The last lines of the log of each machine that failed this order."""
         return [(r, str(rep.get("log"))) for r, rep in sorted(self.said(order).items()) if rep.get("state") == "failed" and rep.get("log")]
 
-    def wait(self, order: str, stopped, on_progress=None, limit: float | None = None) -> None:
+    def wait(self, order: str, stopped, on_progress=None, limit: float | None = None, still: float | None = None) -> None:
         """Until every other machine has done this order; ClusterError in
-        words when one cannot, or `limit` seconds passed."""
+        words when one cannot, `limit` seconds passed, or for `still` seconds
+        one that has not done it showed nothing new: nothing written, nothing
+        moved over its network."""
         started = time.monotonic()
         with self.cond:
             others = self._others(order)
@@ -488,6 +527,11 @@ class Cluster:
                 raise ClusterError("stopped")
             if limit is not None and time.monotonic() - started > limit:
                 raise ClusterError(f"{machine(next(r for r in others if r not in done), self.place.machines)} did not finish within {limit:.0f} seconds")
+            if still is not None:
+                with self.cond:
+                    quiet = next((r for r in others if r not in done and time.monotonic() - max(started, (self.members.get(r) or {}).get("moved", 0)) > still), None)
+                if quiet is not None:
+                    raise ClusterError(f"{machine(quiet, self.place.machines)} was still running and wrote nothing for {still / 60:.0f} minutes")
             if on_progress:
                 on_progress(said)
             with self.cond:
@@ -518,13 +562,14 @@ class Cluster:
             before = self.members.get(rank) or {}
             kept = {"order": _plain(report.get("order") or "", 40), "state": report.get("state") if report.get("state") in ("working", "done", "failed") else "working",
                     "words": _plain(report.get("words") or "", WORDS_MAX), "log": str(report.get("log") or "")[-TAIL_MAX:],
-                    "got": number(report.get("got")), "of": number(report.get("of")), "made": number(report.get("made"))} if report else None
+                    "got": number(report.get("got")), "of": number(report.get("of")), "made": number(report.get("made")), "sign": number(report.get("sign"))} if report else None
             was = before.get("report") or {}
             # Whether what it fetches moves: by what it says it has, or, a
             # large file's bytes being counted once it is whole, by what its
             # network took in.
             net, mark = number(body.get("net")), before.get("net")
-            still = (kept is not None and (was.get("order"), was.get("got")) == (kept["order"], kept["got"])
+            # (While its processes run: by what they wrote, its "sign".)
+            still = (kept is not None and (was.get("order"), was.get("got"), was.get("sign")) == (kept["order"], kept["got"], kept["sign"])
                      and (net is None or mark is None or 0 <= net - mark < 8 << 20))
             self.members[rank] = {
                 "boot": boot, "seen": now, "moved": before.get("moved", now) if still else now, "net": mark if still else net, "version": _plain(body.get("version") or "", 40),
@@ -532,6 +577,7 @@ class Cluster:
                          for g in gpus if isinstance(g, dict)],
                 "freeGb": free if isinstance(free, (int, float)) and not isinstance(free, bool) else None,
                 "bases": {str(b)[:300] for b in (body.get("bases") if isinstance(body.get("bases"), list) else [])[:200]},
+                "parts": {str(k)[:300]: v for k, v in list((body.get("parts") if isinstance(body.get("parts"), dict) else {}).items())[:200] if number(v) is not None and v >= 0},
                 "report": kept,
             }
             self.away.pop(address, None)
@@ -559,27 +605,14 @@ class Cluster:
         output here: under its own name, or, where this machine or one before
         wrote one of that name, in a folder of that machine's. The name it is
         kept under."""
-        with self.cond:
-            now = self.order_now
-            if now is None or now["id"] != order or now["kind"] != "gather" or not rank.isdigit() or int(rank) not in now["who"][1:]:
-                raise ClusterError("no machine is asked for what it wrote now")
-            out = (self.root / "jobs" / now["job"] / "output").resolve()
-        dest = (out / name).resolve()
-        if out not in dest.parents:
-            raise ClusterError(f"{name[:80]} is not a name inside the job's output")
-        if dest.exists():
-            if dest.is_file() and dest.stat().st_size == size and sha256_of(dest) == digest:
-                # The same file, or one it sent before its answer was lost.
-                stream.drop()
-                return name
-            name = f"machine-{int(rank) + 1}/{name}"
-            dest = (out / name).resolve()
-        if size + SPARE > shutil.disk_usage(self.root).free:
-            raise ClusterError(f"this machine's disk has no room for {name[:80]} ({size / 1e9:.1f} GB)")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        name, dest = self._place_for(order, rank, name, size, digest, True)
+        if dest is None:
+            stream.drop()
+            return name
         part = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.part")
         h, left = hashlib.sha256(), size
         try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
             with part.open("wb") as f:
                 while left > 0:
                     chunk = stream.read(min(CHUNK, left))
@@ -593,7 +626,49 @@ class Cluster:
             os.replace(part, dest)
         finally:
             part.unlink(missing_ok=True)
+            with self.cond:
+                self.claims.pop(str(dest), None)
         return name
+
+    def _place_for(self, order: str, rank: str, name: str, size: int, digest: str, claim: bool) -> tuple[str, Path | None]:
+        """The name a machine's file is kept under, and where; with `claim`
+        the name is taken for it until it is written: of two machines that
+        send one name at once, one keeps it and the other's goes in its
+        machine's folder. No place for a file that is here already.
+        ClusterError where it cannot come."""
+        with self.cond:
+            now = self.order_now
+            if now is None or now["id"] != order or now["kind"] != "gather" or not rank.isdigit() or int(rank) not in now["who"][1:]:
+                raise ClusterError("no machine is asked for what it wrote now")
+            out = (self.root / "jobs" / now["job"] / "output").resolve()
+        who, own = int(rank), f"machine-{int(rank) + 1}/{name}"
+        for said in (name, own):
+            dest = (out / said).resolve()
+            if out not in dest.parents:
+                raise ClusterError(f"{name[:80]} is not a name inside the job's output")
+            with self.cond:
+                here = dest.exists()
+                free = not here and self.claims.get(str(dest), who) == who
+                if free and claim:
+                    self.claims[str(dest)] = who
+            if here and dest.is_file() and dest.stat().st_size == size and sha256_of(dest) == digest:
+                # The same file, or one it sent before its answer was lost.
+                return said, None
+            if free or said == own:
+                break
+        if size + SPARE > shutil.disk_usage(self.root).free:
+            if claim:
+                with self.cond:
+                    self.claims.pop(str(dest), None)
+            raise ClusterError(f"this machine's disk has no room for {name[:80]} ({size / 1e9:.1f} GB)")
+        return said, dest
+
+    def wanted(self, order: str, rank: str, name: str, size: int, digest: str) -> bool:
+        """Whether a file a machine is about to send is still to come;
+        ClusterError when it cannot: said before its bytes are sent, since a
+        caller cut off while it sends reads a broken connection and never the
+        reason."""
+        return self._place_for(order, rank, name, size, digest, False)[1] is not None
 
 
 class Body:
@@ -624,7 +699,7 @@ def sha256_of(path: Path) -> str:
 
 
 class MemberCalls(BaseHTTPRequestHandler):
-    """The first machine's port for the others: three calls, each checked
+    """The first machine's port for the others: four calls, each checked
     before anything of it is read."""
 
     cluster: Cluster = None  # set by listen()
@@ -675,6 +750,9 @@ class MemberCalls(BaseHTTPRequestHandler):
                 except ValueError:
                     raise Refused(400, "the body is not JSON", "bad_json")
                 return self.answer(200, c.next(said, address))
+            if method == "GET" and path == "/cluster/room":
+                size = query.get("bytes", "")
+                return self.answer(200, {"wanted": c.wanted(query.get("order", ""), query.get("rank", ""), query.get("name", ""), int(size) if size.isdigit() else 0, query.get("sha256", ""))})
             if method == "GET" and path == "/cluster/file":
                 file, size = c.file(query.get("order", ""), query.get("n", ""))
                 begin = int(query["from"]) if query.get("from", "").isdigit() else 0
@@ -688,7 +766,7 @@ class MemberCalls(BaseHTTPRequestHandler):
                     self.connection.settimeout(120)
                     shutil.copyfileobj(f, self.wfile, CHUNK)
                 return
-            raise Refused(404, "a cluster's calls: POST /cluster/next, GET /cluster/file, PUT /cluster/output", "not_found")
+            raise Refused(404, "a cluster's calls: POST /cluster/next, GET /cluster/file, GET /cluster/room, PUT /cluster/output", "not_found")
         except Refused as err:
             self.answer(err.status, {"error": str(err), "code": err.code, **err.more})
         except (ClusterError, OSError) as err:
@@ -735,6 +813,22 @@ def listen(cluster: Cluster, tls=None, *, host: str | None = None, port: int | N
 # ── the other machines ──────────────────────────────────────────────────────
 
 
+class Sent:
+    """A file as it is sent, let go of at once when `halted()`: a machine told
+    to stop while it sends one of many gigabytes would not be heard from."""
+
+    def __init__(self, f, halted):
+        self.f, self.halted = f, halted
+
+    def read(self, n: int = -1) -> bytes:
+        if self.halted():
+            raise ClusterError("stopped")
+        return self.f.read(n)
+
+    def seek(self, at: int) -> int:
+        return self.f.seek(at)
+
+
 class Head:
     """The first machine, as another machine of its cluster calls it."""
 
@@ -747,7 +841,7 @@ class Head:
 
     def _open(self, timeout: float):
         if self.pin is None:
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout, blocksize=SENT_AT_ONCE)
             conn.connect()
             return conn
         import ssl
@@ -762,7 +856,7 @@ class Head:
         # The key is checked below, and no authority vouches for it.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=ctx)
+        conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=ctx, blocksize=SENT_AT_ONCE)
         conn.connect()
         seen = x509.load_der_x509_certificate(conn.sock.getpeercert(binary_form=True)).public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         if not hmac.compare_digest(pin_of_spki(seen), self.pin):
@@ -852,10 +946,19 @@ class Head:
     def give(self, order: str, rank: int, name: str, path: Path, on_bytes, halted) -> None:
         """One file this machine's code wrote, to the first machine."""
         size, digest = path.stat().st_size, sha256_of(path)
+        said = f"order={order}&rank={rank}&name={quote(name, safe='/')}"
 
         def once():
+            if size >= ASKED_FROM:
+                # (300: a file of that name there is read whole to compare.)
+                conn, res = self._send(300, "GET", f"/cluster/room?{said}&bytes={size}&sha256={digest}")
+                try:
+                    if not json.loads(res.read()).get("wanted"):
+                        return
+                finally:
+                    conn.close()
             with path.open("rb") as f:
-                conn, res = self._send(300, "PUT", f"/cluster/output?order={order}&rank={rank}&name={quote(name, safe='/')}", f, size, digest)
+                conn, res = self._send(300, "PUT", f"/cluster/output?{said}", Sent(f, halted), size, digest)
                 conn.close()
 
         self._tries(name[:80], once, halted)
@@ -885,12 +988,30 @@ class Member:
         self.group: int | None = None  # the process group of the last run
         self.thread: threading.Thread | None = None
         self.over = threading.Event()  # a test ends the loop with it
+        self.parts_now: dict[str, int] = {}
+        self.parts_at = -1e9
 
     # ── the loop ────────────────────────────────────────────────────────────
 
     def bases(self) -> list[str]:
         """The base models it holds whole, by their folders' names."""
         return [p.parent.name for p in self.models.root.glob("*/.state.json") if (read_json(p) or {}).get("state") == "ready"]
+
+    def parts(self) -> dict[str, int]:
+        """The bytes on its disk of each base model it holds in part (a wide
+        file's place is taken whole before its pieces come: what counts is
+        what the disk gave it). Looked at again every ten seconds."""
+        if time.monotonic() - self.parts_at > 10:
+            whole = set(self.bases())
+            found = {}
+            for folder in self.models.root.iterdir() if self.models.root.is_dir() else ():
+                if folder.is_dir() and folder.name not in whole:
+                    try:
+                        found[folder.name] = sum(f.stat().st_blocks * 512 for f in folder.rglob("*") if f.is_file())
+                    except OSError:
+                        continue
+            self.parts_now, self.parts_at = found, time.monotonic()
+        return self.parts_now
 
     def run(self) -> None:
         self._wipe()
@@ -901,7 +1022,7 @@ class Member:
             busy = bool(report) and report["state"] == "working"
             try:
                 answer = self.head.next({"rank": self.place.rank, "boot": self.boot, "version": self.version, "gpus": self.gpus, "order": self.order, "report": report,
-                                         "freeGb": round(shutil.disk_usage(self.root).free / 1e9, 1), "bases": self.bases(), "net": net_bytes()}, BUSY_S if busy else HOLD_S)
+                                         "freeGb": round(shutil.disk_usage(self.root).free / 1e9, 1), "bases": self.bases(), "parts": self.parts(), "net": net_bytes()}, BUSY_S if busy else HOLD_S)
                 heard = time.monotonic()
                 if said != "":
                     said = ""
@@ -1002,6 +1123,18 @@ class Member:
         out = self.root / "jobs" / job / "output"
         return sorted(p for p in out.rglob("*") if p.is_file() and not p.is_symlink())
 
+    def _sign(self, job: str) -> int:
+        """A number that changes whenever the owner's code writes something
+        here: to its log, or into its output."""
+        size = newest = 0
+        for f in [self.root / "jobs" / job / "log.txt", *self._written(job)]:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            size, newest = size + st.st_size, max(newest, st.st_mtime_ns)
+        return size + newest
+
     def _give(self, order: dict, halt: threading.Event) -> None:
         out = self.root / "jobs" / order["job"] / "output"
         files = self._written(order["job"])
@@ -1043,6 +1176,9 @@ class Member:
         env = launch.env_of(job_id, job["goal"], folder, files_dir=self.root / "files", data_dir=folder / "data", api=self.api,
                             base_dir=job["base"]["path"] if job.get("base") else None, start_from=job.get("from"))
         env.update(here.env(each))
+        slow = launch.locked_memory(env)
+        if slow:
+            print(f"[cluster] {slow}", flush=True)
         if job["goal"] == "code":
             code = order["code"]
             if order.get("grant"):
@@ -1056,7 +1192,7 @@ class Member:
         with log.open("ab") as out:
             proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         self.group = proc.pid
-        end(proc, halt)
+        end(proc, halt, (lambda: self._say(order["id"], sign=self._sign(job_id))) if job["goal"] == "code" else None)
         if halt.is_set():
             raise ClusterError("stopped")
         if proc.returncode != 0:
@@ -1066,11 +1202,14 @@ class Member:
             self._say(order["id"], made=sum(p.stat().st_size for p in self._written(job_id)))
 
 
-def end(proc: subprocess.Popen, halt: threading.Event) -> None:
+def end(proc: subprocess.Popen, halt: threading.Event, sign=None) -> None:
     """Waits for a process and everything it started; once `halt` is set it is
-    asked to end, then ended."""
-    asked = None
+    asked to end, then ended. `sign()` is called every five seconds."""
+    asked, signed = None, 0.0
     while proc.poll() is None:
+        if sign is not None and time.monotonic() - signed > SIGN_S:
+            sign()
+            signed = time.monotonic()
         if halt.is_set():
             if asked is None or time.time() - asked > STOP_GRACE_S:
                 try:

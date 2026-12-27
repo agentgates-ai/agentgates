@@ -39,6 +39,11 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 CHOICES = ("long", "short", "flat")
 LEADER = "BTC"
+# The answer asked for is the one trained, and nothing before it: a pair
+# teaches which answer is better, never how to write one. Asked to "end with"
+# it, a model trained on 25,000 pairs went on reasoning as its original did,
+# and named no choice in 400 words (Train your AI session 32).
+ASKED = "Answer in one line, with nothing before it and nothing after: ANSWER: and your choice."
 # What a round trip costs, percent of the position: the fee for taking a
 # price, 0.055 in and 0.055 out, and 0.03 for the price itself moving away.
 COST_PERCENT = 0.14
@@ -159,7 +164,7 @@ def moment(s: Series, leader: Series | None, at: int, horizon: int, cost: float 
             if said:
                 lines.append(f"{leader.name} moved: {said}.")
     lines.append(f"Choose for the next {span_words(horizon)}: long, short or flat. A trade costs {cost:.2f}% in all, funding aside.")
-    lines.append("End with ANSWER: and your choice.")
+    lines.append(ASKED)
     paid = s.funding_paid(at, at + horizon)
     went = (out / entry - 1) * 100
     percent = {"long": went - cost - paid, "short": -went - cost + paid, "flat": 0.0}

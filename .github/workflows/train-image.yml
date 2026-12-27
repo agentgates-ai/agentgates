@@ -22,7 +22,9 @@
 # its template writes them, are read back by the serving process as the same
 # calls (tests/check_rows_served.py); and a mixture spread across processes
 # with its experts at 4 bits holds the bytes one process makes
-# (tests/check_fourbit_spread.py).
+# (tests/check_fourbit_spread.py); and what a row takes on a GPU beside the
+# weights, counted on the largest models at their real sizes, is never more
+# than the door plans with (tests/check_row_memory.py).
 # A GPU run is not part of the build.
 #
 # What the image installs on its base is train/requirements.lock: exact files
@@ -150,6 +152,34 @@ jobs:
       # alike.
       - run: cd train && python3 tests/check_fourbit_spread.py
 
+  memory:
+    name: What a row takes, and an adapter on every class that trains, on CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          # Linear layers worked out a part at a time: the numbers of
+          # transformers' own, forward and back, in less memory.
+          - tests/check_kda.py
+          # What a row takes, counted on tensors that hold no numbers, is what
+          # PyTorch holds; and what the door plans with is never less, on the
+          # largest models at their real sizes.
+          - tests/check_row_memory.py method
+          - tests/check_row_memory.py zai-org/GLM-5.3-Flash zai-org/GLM-5.3 deepseek-ai/DeepSeek-V4-Pro openai/gpt-oss-20b Qwen/Qwen3-32B
+          # No class the door sells is one the trainer's adapter is refused on.
+          - tests/check_adapters_attach.py 0 2
+          - tests/check_adapters_attach.py 1 2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu "torch==$(echo "$BASE" | sed -E 's/^pytorch\/pytorch:([0-9.]+)-.*/\1/')"
+      - run: python3 -m pip install --quiet $(grep -E '^(transformers|trl|peft|accelerate|datasets|safetensors|huggingface-hub)==' train/requirements.lock | cut -d' ' -f1)
+      - run: cd train && python3 ${{ matrix.run }}
+
   rows:
     name: Every row trained as it is served, on CPU
     runs-on: ubuntu-latest
@@ -204,7 +234,7 @@ jobs:
 
   image:
     name: Build, check, publish
-    needs: [door, seal, spread, rows, fourbit, fourbit-spread]
+    needs: [door, seal, spread, rows, fourbit, fourbit-spread, memory]
     if: "!(github.event_name == 'workflow_dispatch' && (inputs.relock || inputs.relock_engine))"
     runs-on: ubuntu-latest
     timeout-minutes: 120

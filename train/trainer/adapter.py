@@ -19,6 +19,13 @@ EXCLUDE = (r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encod
            r"|audio_encoder|embed_vision|embed_audio)(\..*)?$|.*\.mlp\.gate$|.*\.router(\..*)?$|.*\.self_attn\.o_a_proj$")
 
 
+# Model types with Mamba layers whose last projection PEFT refuses an adapter
+# on: NVIDIA's Nemotron 3 among them, sold and refused only once the job ran
+# (Train your AI session 32). Every other linear layer of theirs trains.
+MAMBA_TYPES = ("falcon_h1", "falcon_mamba", "mamba", "mamba2", "nemotron_h")
+EXCLUDE_MAMBA = EXCLUDE + r"|.*\.out_proj$"
+
+
 def leave_router_alone() -> None:
     """PEFT 0.22 turns "all-linear", on a model whose mixture of experts is
     written the Mixtral or Qwen2-MoE way (GLM-4.5 Air and Qwen3 30B-A3B among
@@ -94,13 +101,14 @@ def routers_trained(model) -> list[str]:
     return sorted(set(found))
 
 
-def lora_config(r: int, alpha: int, dropout: float = 0.0, **extra):
+def lora_config(r: int, alpha: int, dropout: float = 0.0, kind: str | None = None, **extra):
     """The trainer's adapter: rank `r`, `alpha`, on every linear layer of the
-    text, the router left alone."""
+    text, the router left alone. `kind`: the model's type (type_of), for the
+    layers PEFT takes no adapter on."""
     from peft import LoraConfig
 
     leave_router_alone()
     # No dropout by default: PEFT refuses it on the fused experts of a
     # mixture of experts (Qwen3 30B-A3B), and adapters train well without.
-    return LoraConfig(r=r, lora_alpha=alpha, lora_dropout=dropout, target_modules="all-linear", exclude_modules=EXCLUDE,
+    return LoraConfig(r=r, lora_alpha=alpha, lora_dropout=dropout, target_modules="all-linear", exclude_modules=EXCLUDE_MAMBA if kind in MAMBA_TYPES else EXCLUDE,
                       task_type="CAUSAL_LM", **extra)

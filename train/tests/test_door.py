@@ -1089,6 +1089,35 @@ class TrainerPlanTests(unittest.TestCase):
         cls.trainer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.trainer)
 
+    def test_a_trainer_that_prepares_shows_it_is_alive(self):
+        # The second model's second review of Train your AI session 32,
+        # finding 1: a trainer reading a million rows says nothing for over
+        # an hour, and the door ended it as hung. One that waits for another
+        # process shows nothing still.
+        say = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import run
+run.SIGN_OF_LIFE_S = 0.05
+over = run.alive_while_it_prepares(sys.argv[2])
+end = time.time() + 1.0
+if sys.argv[3] == "works":
+    while time.time() < end: sum(range(1000))
+else:
+    time.sleep(1.0)
+over()
+seen = open(sys.argv[2]).read() if __import__("os").path.exists(sys.argv[2]) else ""
+if __import__("os").path.exists(sys.argv[2]): __import__("os").unlink(sys.argv[2])
+end = time.time() + 0.3
+while time.time() < end: sum(range(1000))
+print("after" if __import__("os").path.exists(sys.argv[2]) else "over", seen)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for does, rank, want in (("works", "0", r'^over \{"alive": \d+\}$'), ("waits", "0", r"^over $"), ("works", "3", r"^over $")):
+                got = subprocess.run([sys.executable, "-c", say, str(HERE.parent / "trainer"), f"{tmp}/progress.json", does], capture_output=True, text=True, timeout=60, env={**os.environ, "RANK": rank})
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertRegex(got.stdout.rstrip("\n"), want, (does, rank))
+
     def test_many_gpus_train_the_steps_one_would(self):
         # The second model's review of Train your AI session 32, finding 6:
         # each GPU reads its own rows, so 144 of them trained 5,000 rows in 3
@@ -1612,7 +1641,7 @@ class DoorTests(DoorCase):
         spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}
         status, body = self.post_json("/jobs/check", spec)
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["job"]["parallel"], {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 1792})
+        self.assertEqual(body["job"]["parallel"], {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 4352})
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
         self.assertEqual((status, body["job"]["parallel"]["parallel"]), (200, "shard"), body)
         # Its activations worked out again on the way back, as on one GPU.

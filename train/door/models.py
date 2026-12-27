@@ -51,11 +51,11 @@ class DataCapError(ModelError):
     code = "data_cap"
 
 
-def net_bytes(path: Path = Path("/proc/net/dev")) -> int | None:
+def net_bytes(path: Path = Path("/proc/net/dev"), but: str | None = None) -> int | None:
     """Every byte in and out of this machine's network so far, every
-    interface but its own loopback, from the kernel's own counters (in a
-    container: its own network, which starts at zero). None where they
-    cannot be read."""
+    interface but its own loopback (and `but`, a cluster's private one), from
+    the kernel's own counters (in a container: its own network, which starts
+    at zero). None where they cannot be read."""
     try:
         lines = path.read_text().splitlines()[2:]
     except OSError:
@@ -64,7 +64,7 @@ def net_bytes(path: Path = Path("/proc/net/dev")) -> int | None:
     for line in lines:
         name, sep, rest = line.partition(":")
         fields = rest.split()
-        if not sep or name.strip() == "lo" or len(fields) < 9:
+        if not sep or name.strip() in ("lo", but) or len(fields) < 9:
             continue
         try:
             total += int(fields[0]) + int(fields[8])
@@ -311,7 +311,7 @@ class Models:
             # width: read from the model's own config.json beside it.
             config = read_json(self.dir_of(model_id) / "config.json", None)
             kept = {**kept, "expert_width": hub.expert_width_of(config) if isinstance(config, dict) else None}
-        if "streams" not in kept:
+        if "chosen" not in kept:
             # Before train 0.21.0, which reads what a row's memory hangs on.
             config = read_json(self.dir_of(model_id) / "config.json", None)
             kept = {**kept, **(hub.attention_of(config) if isinstance(config, dict) else {})}

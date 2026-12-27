@@ -52,6 +52,7 @@ from door import toolcalls as T  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adapter  # noqa: E402
 import fourbit  # noqa: E402
+import kda  # noqa: E402
 import spread  # noqa: E402
 
 DEFAULTS = {
@@ -66,6 +67,9 @@ DEFAULTS = {
 WARMUP_FROM_STEPS = 34
 # Under this many steps the owner is told they are few.
 FEW_STEPS = 10
+# While it prepares, the trainer shows it is alive this often, in seconds of its
+# own work (alive_while_it_prepares).
+SIGN_OF_LIFE_S = 20
 
 
 def say(line: str) -> None:
@@ -812,6 +816,38 @@ def shared_steps(goal: str, s: dict, named: dict, processes: int) -> str | None:
     return f"{made} {what} a step across {processes} GPUs ({batch} on each" + (f", {accum} times" if accum > 1 else "") + f"; one GPU makes a step of {rows})"
 
 
+def alive_while_it_prepares(progress_path: str):
+    """A sign of life every twenty seconds of work until the first step:
+    reading and writing out a million rows says nothing for over an hour, and
+    the door ends a trainer on several GPUs that says nothing (door/jobs.py
+    Steps; the second model's second review of Train your AI session 32).
+    The timer counts this process's own work, and what it calls runs between
+    two of this program's own instructions: a trainer that waits for another
+    process for ever, in PyTorch's code, shows no sign. Returns what ends it."""
+    import signal
+
+    if os.environ.get("RANK", "0") != "0":
+        return lambda: None
+
+    def sign(*_) -> None:
+        tmp = f"{progress_path}.preparing"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"alive": round(time.time())}, f)
+            os.replace(tmp, progress_path)
+        except OSError:
+            pass
+
+    before = signal.signal(signal.SIGVTALRM, sign)
+    signal.setitimer(signal.ITIMER_VIRTUAL, SIGN_OF_LIFE_S, SIGN_OF_LIFE_S)
+
+    def over() -> None:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+        signal.signal(signal.SIGVTALRM, before)
+
+    return over
+
+
 def network_used(folder: str) -> str | None:
     """Which network NCCL took between the machines, from what it wrote for
     this process (NCCL_DEBUG_FILE, door/cluster.py): InfiniBand or RoCE by
@@ -865,6 +901,7 @@ def main(job_path: str) -> None:
     from datasets import Dataset
     from peft import LoraConfig
 
+    prepared = alive_while_it_prepares(job["progress"])
     s = {**DEFAULTS[goal], **job.get("settings", {})}
     method = s.get("method", "lora")
     cuda = torch.cuda.is_available()
@@ -942,6 +979,8 @@ def main(job_path: str) -> None:
         adapter.leave_experts_alone(adapter.type_of(read_from))
         if job.get("experts_left"):
             say("its experts are left as they are: the adapter trains every other layer, and each GPU keeps its own experts whole")
+    if kda.install(adapter.type_of(read_from)):
+        say("its linear layers are worked out a part at a time: the same numbers, in a fraction of the memory")
     if not shard and spread.block_of(read_from) is not None:
         # A checkpoint kept at 8 bits in blocks, opened to 16 bits on one GPU
         # as spread (each value with its own block's scale), and as the
@@ -1015,8 +1054,9 @@ def main(job_path: str) -> None:
     # 21; every weight, which was planned with no room for rows, session 31).
     # (Spread at 16 bits too: some models' attention takes memory by the
     # square of a row's length; the second model's review of session 32.)
-    budget = int(job.get("tokens") or 0) if bits == 4 or method == "full" or shard else 0
-    how = "at 4 bits" if bits == 4 else "spread across the GPUs" if shard else "with every weight trained"
+    # (And on one GPU at 16 bits, for those models: door/hub.py SQUARE_COUNTS.)
+    budget = int(job.get("tokens") or 0)
+    how = "at 4 bits" if bits == 4 else "spread across the GPUs" if shard else "with every weight trained" if method == "full" else "at 16 bits"
     if budget:
         # The GPU's room beside the weights is one row's at 4 bits (the
         # second model's review of session 21). A pair of answers is two
@@ -1131,7 +1171,7 @@ def main(job_path: str) -> None:
         say(f"going on from {start_from['model']}: its adapter (rank {peft_config.r}, alpha {peft_config.lora_alpha}); "
             "the rank and alpha of this job's settings do not apply")
     elif method == "lora":
-        peft_config = adapter.lora_config(int(s.get("lora_r", 16)), int(s.get("lora_alpha", 32)), float(s.get("lora_dropout", 0.0)))
+        peft_config = adapter.lora_config(int(s.get("lora_r", 16)), int(s.get("lora_alpha", 32)), float(s.get("lora_dropout", 0.0)), adapter.type_of(read_from))
 
     common = dict(
         output_dir=job["output"],
@@ -1194,7 +1234,7 @@ def main(job_path: str) -> None:
             trainer = None
 
             def on_epoch_end(self, args, state, control, **kwargs):
-                self.trainer.save_model(job["output"])
+                keep_model(None)
 
         keep_first = _KeepFirst()
         callbacks.append(keep_first)
@@ -1284,10 +1324,13 @@ def main(job_path: str) -> None:
         say(f"between the machines: {used or 'a network NCCL did not name'}"
             + (": this machine has InfiniBand or RoCE cards and NCCL does not use them, so training is many times slower than it could be" if cards and used and used.startswith("TCP") else ""))
     started = time.time()
-    result = trainer.train()
-    memory_line("after training")
-    trainer.save_model(job["output"])
-    if trainer.accelerator.is_main_process:
+    def keep_model(result) -> None:
+        """The model as it is now in the job's output, with its tokenizer and
+        its record: at the end (`result`), and before an evaluation, whose
+        failure must lose none of it."""
+        trainer.save_model(job["output"])
+        if not trainer.accelerator.is_main_process:
+            return
         processing = getattr(trainer, "processing_class", None)
         if processing is not None:
             # (The door's own chat template is never on this tokenizer
@@ -1317,7 +1360,13 @@ def main(job_path: str) -> None:
             "ended": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         Path(job["output"], "model.json").write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
-        say(f"done: {trainer.state.global_step} steps in {record['seconds']} s, written to {job['output']}")
+        if result is not None:
+            say(f"done: {trainer.state.global_step} steps in {record['seconds']} s, written to {job['output']}")
+
+    prepared()
+    result = trainer.train()
+    memory_line("after training")
+    keep_model(result)
     # Several processes (copies, or a spread model) wait for the first to
     # write the record, then part in order.
     if processes > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():

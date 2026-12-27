@@ -188,6 +188,12 @@ NEEDS_LIBRARY = {
     "Gemma3nForConditionalGeneration": TIMM,
     "FastVlmForConditionalGeneration": TIMM,
     "PerceptionLMForConditionalGeneration": TIMM,
+    # The trainer's adapter is refused on these (tests/check_adapters_attach.py,
+    # Train your AI session 32): said before a machine is paid for.
+    "PI0ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
+    "PI05ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
+    "PPFormulaNetForConditionalGeneration": "it reads formulas out of images alone, and the adapter library finds no words' layer in it",
+    "Qwen3OmniMoeThinkerForConditionalGeneration": "its sound and image parts number their layers as its text part does, and the adapter library takes the ones for the other",
 }
 
 
@@ -420,6 +426,8 @@ def main() -> None:
         "fourBitSpread": sorted((planned - alone) & four),
         "notFourBit": {k: NOT_FOUR_BIT[k] for k in sorted(NOT_FOUR_BIT)},
         "serves": {k: serves[k] for k in sorted(serves)},
+        # (Counted on the models themselves: scripts/row_table.py.)
+        **{k: json.loads((Path(__file__).resolve().parent.parent / "architectures.json").read_text("utf-8")).get(k, {}) for k in ("rowCost", "rowKinds")},
     }
     json.dump(out, sys.stdout, indent=1)
     sys.stdout.write("\n")
