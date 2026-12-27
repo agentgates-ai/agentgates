@@ -55,6 +55,13 @@ OWNER_CODE_WORDS = ("this machine ran its owner's own code, so it answers no ren
                     "a rented model is asked on a machine where no code of its owner's has run")
 
 STOP_GRACE_S = 30
+# A preset on several GPUs whose trainer wrote nothing this long is hung: its
+# processes wait for each other, on paid time, up to PyTorch's own limit of
+# two hours. Before its first step it reads the model; between steps, never
+# less than half an hour, or thirty of its steps (the second model's review
+# of Train your AI session 32, finding 8).
+SILENT_FIRST_S = 3600
+SILENT_S = 1800
 # A model one GPU cannot hold trains spread across every GPU (FSDP2), one
 # process a GPU: the trainer spreads it as it loads, each process reading
 # only its own share of the weights from the files (trainer/spread.py), so
@@ -132,6 +139,33 @@ def clean_settings(raw) -> dict:
             value = int(value) if kind == "int" else float(value)
         out[key] = value
     return out
+
+
+class Steps:
+    """Whether a preset's trainer still says anything: its progress (each
+    step, each part of one, each evaluation batch) and its log."""
+
+    def __init__(self, folder: Path):
+        self.files = (folder / "progress.json", folder / "log.txt")
+        self.seen, self.at, self.step, self.step_at, self.took = None, time.monotonic(), None, 0.0, []
+
+    def hung(self) -> str | None:
+        """Why the job is taken for hung, in words, or None."""
+        now = time.monotonic()
+        seen = tuple((f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else None for f in self.files)
+        if seen != self.seen:
+            self.seen, self.at = seen, now
+            step = (read_json(self.files[0]) or {}).get("step")
+            if isinstance(step, int) and step != self.step:
+                if self.step is not None and step > self.step:
+                    self.took = [*self.took, (now - self.step_at) / (step - self.step)][-20:]
+                self.step, self.step_at = step, now
+            return None
+        limit = SILENT_FIRST_S if self.step is None else max(SILENT_S, 30 * sorted(self.took)[len(self.took) // 2] if self.took else 0)
+        if now - self.at <= limit:
+            return None
+        return (f"its trainer has said nothing for {(now - self.at) / 60:.0f} minutes " + ("before its first step" if self.step is None else f"after step {self.step}")
+                + ": its processes wait for each other and would hold the GPUs, so the job was ended")
 
 
 class Jobs:
@@ -259,15 +293,43 @@ class Jobs:
             for p in sorted(out_dir.rglob("*")) if p.is_file() and not (p.name.startswith(".") and p.name.endswith(".sha256"))
         ]
 
-    def _all_gpus(self) -> list[dict]:
-        """The GPUs a job may train on: this machine's, and those of its
-        cluster's other machines."""
-        return self.gpus if self.cluster is None else self.cluster.gpus(self.gpus)
+    def _all_gpus(self, who: list[int] | None = None) -> list[dict]:
+        """The GPUs a job may train on: this machine's, and those of the
+        cluster's other machines it runs on (`who`, their numbers from 0)."""
+        return self.gpus if self.cluster is None else self.cluster.gpus(self.gpus, who)
 
     def _across(self, job: dict) -> C.Cluster | None:
-        """The cluster a job runs on every machine of, or None: this machine
+        """The cluster whose machines a job runs on, or None: this machine
         alone runs it."""
-        return None if (job.get("parallel") or {}).get("parallel") == "one" else self.cluster
+        return self.cluster if self.cluster is not None and len(job.get("who") or [0]) > 1 else None
+
+    def _who(self, machines) -> list[int]:
+        """The machines a job runs on, by their numbers from 0: every one of
+        the cluster, or as many as the job names of those here."""
+        whole = self.cluster.place.machines if self.cluster is not None else 1
+        if machines is not None:
+            if isinstance(machines, bool) or not isinstance(machines, int) or machines < 1:
+                raise JobError('"machines" is how many machines of the cluster the job runs on, a whole number from 1', code="bad_machines")
+            if machines > whole:
+                raise JobError(f'"machines": {machines}: ' + (f"this cluster has {whole}" if whole > 1 else "this machine is not one of a cluster"), code="bad_machines")
+        if self.cluster is None:
+            return [0]
+        try:
+            return self.cluster.pick(machines, self.gpus)
+        except C.ClusterError as err:
+            raise JobError(str(err), 409, "cluster_not_whole")
+
+    def _room_there(self, who: list[int], base: str | None, entry: dict | None, names: list[str], start_from: dict | None) -> None:
+        """JobError when the disk of another machine the job runs on cannot
+        hold what it brings: said before anything starts, never once the
+        first machine has fetched it all."""
+        size = lambda p: sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else p.stat().st_size if p.is_file() else 0
+        files = sum(size(self.files.path(n)) for n in names)
+        for p in {str(x) for x in ((start_from or {}).get("path"), ((start_from or {}).get("on") or {}).get("path")) if x}:
+            files += size(Path(p))
+        words = self.cluster.room(who, self.models.dir_of(base).name if entry is not None else None, int((entry or {}).get("bytes") or 0), files)
+        if words:
+            raise JobError(words, 409, "disk_full")
 
     # ── starting ────────────────────────────────────────────────────────────
 
@@ -370,12 +432,12 @@ class Jobs:
                 start_from["on"] = {"model": start_from["model"], "path": start_from["path"], "opened": start_from["model"]}
         if entry is not None and entry.get("moe") and settings.get("lora_dropout", 0) > 0 and settings.get("method", "lora") == "lora":
             raise JobError(f'{base} is a mixture of experts: its adapters take no dropout ("lora_dropout": 0)', code="bad_setting")
-        away = self.cluster.missing(self.gpus) if self.cluster is not None else None
-        if away:
-            raise JobError(away, 409, "cluster_not_whole")
+        who = self._who(spec.get("machines"))
         if entry is not None and goal != "code" and start_from and start_from["method"] == "lora" and hub.experts_left(entry) and self._trains_experts(start_from["path"]):
             entry = {**entry, "expertsTrained": True}
-        parallel = self._parallel_for(base, entry, settings, goal) if goal != "code" and entry is not None and self.gpus else None
+        parallel = self._parallel_for(base, entry, settings, goal, who) if goal != "code" and entry is not None and self.gpus else None
+        if parallel and parallel.get("parallel") == "one":
+            who = [0]  # one GPU trains it: the first machine's
         if parallel and parallel.get("parallel") == "shard" and hub.experts_left(entry):
             parallel["expertsLeft"] = True
         if parallel and parallel.get("parallel") == "shard" and goal == "reward":
@@ -387,6 +449,8 @@ class Jobs:
                            code="reward_spread")
         if entry is not None:
             self._room_for(base, entry, settings if goal != "code" else {}, start_from if goal != "code" else None, bool(seal_to))
+        if len(who) > 1:
+            self._room_there(who, base, entry, [*names, *evals, *([code["file"]] if goal == "code" and code.get("file") else [])], start_from)
         if parallel and parallel.get("tokens"):
             self._rows_fit(base, goal, settings, int(parallel["tokens"]), "at 4 bits" if parallel.get("bits") == 4 else "with every weight trained", [self.files.path(n) for n in names])
         if parallel and parallel.get("bits") == 4 and entry is not None and entry.get("moe") and settings.get("gradient_checkpointing") is False:
@@ -404,16 +468,17 @@ class Jobs:
             "sealTo": seal_to,
             "from": start_from,
             "parallel": parallel,
+            **({"who": who, "machines": len(who)} if self.cluster is not None else {}),
         }
 
-    def _parallel_for(self, base: str, entry: dict, settings: dict, goal: str | None = None) -> dict:
+    def _parallel_for(self, base: str, entry: dict, settings: dict, goal: str | None = None, who: list[int] | None = None) -> dict:
         """How the model trains on this machine's GPUs (door/hub.py
         plan_for): on one, a copy on each, or spread across all; JobError
         when it does not fit. A listed model keeps the machines its list
         names (measured or estimated when it was listed)."""
         method = settings.get("method", "lora")
         bits = settings.get("bits")
-        gpus = self._all_gpus()
+        gpus = self._all_gpus(who)
         n = len(gpus)
         copies = {"parallel": "one" if n == 1 else "replica", "gpus": n}
         if bits == 4:
@@ -425,7 +490,7 @@ class Jobs:
             problem = hub.four_bit_problem(entry, opened=n > 1 and hub.experts_whole(entry, n))
             if problem:
                 raise JobError(f"{base} does not train at 4 bits: {problem}", code="bad_setting")
-        shape = self._gpu_shape()
+        shape = self._gpu_shape(n)
         # Each GPU's memory as its kind is sold (the owner's computer decided
         # the purchase on the same number), else as its driver says it.
         kind = shape.split("x", 1)[1] if shape else ""
@@ -627,14 +692,16 @@ class Jobs:
         cfg = read_json(Path(folder) / "adapter_config.json") or {}
         return any("gate.weight" not in str(p) for p in cfg.get("target_parameters") or [])
 
-    def _gpu_shape(self) -> str:
+    def _gpu_shape(self, n: int | None = None) -> str:
+        """This machine's GPUs by the kind they are sold as, `n` of them (its
+        own count; a cluster's across the machines a job runs on)."""
         if not self.gpus:
             return ""
         # The driver's own name for the GPU, without its spaces ("NVIDIA RTX
         # PRO 6000 Blackwell Server Edition" names an RTX PRO 6000; "NVIDIA
         # H100 NVL" an H100; "NVIDIA GeForce RTX 4090" an RTX 4090).
         model = self.gpus[0]["name"].upper().replace(" ", "")
-        n = len(self._all_gpus())
+        n = n or len(self.gpus)
         for key in ("B300", "B200", "H200", "H100", "RTXPRO6000", "RTX5090", "RTX4090"):
             if key in model:
                 return f"{n}x{key.lower()}"
@@ -718,6 +785,7 @@ class Jobs:
         if run is None:
             return status
         run["stop"].set()
+        run["stops"] = run.get("stops", 0) + 1
         proc = run.get("proc")
         if proc is not None and proc.poll() is None:
             try:
@@ -742,7 +810,7 @@ class Jobs:
     def _others(self, others: C.Cluster, job_id: str, order: str, stop: threading.Event, what: str) -> None:
         """Until the cluster's other machines did what they were asked, how
         many have said in the job's phase."""
-        n = others.place.machines - 1
+        n = len(others.order_now["who"]) - 1
 
         def progress(said: dict) -> None:
             done = sum(1 for r in said.values() if r.get("state") == "done")
@@ -751,19 +819,77 @@ class Jobs:
 
         others.wait(order, stop.is_set, progress)
 
+    def _gather(self, others: C.Cluster, job_id: str, who: list[int], halted) -> str | None:
+        """What the owner's code wrote on the cluster's other machines,
+        copied into the job's output here: each file under its own name, or
+        in a folder of its machine's where one of that name is here. None, or
+        why some of it was not copied."""
+        here = [r for r in who if r == 0 or others._here(r)]
+        gone = [r for r in who if r not in here]
+        words = f"machine{'s' if len(gone) > 1 else ''} {C._numbers(gone)} cannot be asked for what {'they' if len(gone) > 1 else 'it'} wrote" if gone else None
+        if len(here) < 2:
+            return words
+        self._set(job_id, phase="copying back what the other machines wrote")
+        order = others.order("gather", job_id, here)
+
+        def progress(said: dict) -> None:
+            got, of = (sum(r.get(k) or 0 for r in said.values()) for k in ("got", "of"))
+            if of:
+                self._set(job_id, phase=f"copying back what the other machines wrote: {got / 1e9:.1f} of {of / 1e9:.1f} GB")
+
+        try:
+            others.wait(order, halted, progress)
+        except C.ClusterError as err:
+            return "; ".join(w for w in (words, "it was stopped" if str(err) == "stopped" else str(err)) if w)
+        n = sum(r.get("got") or 0 for r in others.said(order).values())
+        if n:
+            self._log(job_id, f"what the other machines wrote is copied back, {n / 1e9:.2f} GB")
+        return words
+
+    def gather(self, job_id: str) -> dict:
+        """Asks again for what the other machines wrote, where it was not all
+        copied back (the disk here was full, say): it stays on them until
+        another job starts."""
+        status = self.get(job_id)
+        others = self.cluster
+        now = others.order_now if others is not None else None
+        if not status.get("notCopied") or now is None or now["job"] != job_id:
+            raise JobError(f"nothing of job {job_id} waits on another machine", 409, "nothing_to_gather")
+        with self.lock:
+            for run in self.running.values():
+                if run["thread"].is_alive() and not run.get("sealing"):
+                    raise JobError("a job is running", 409, "busy")
+            stop = threading.Event()
+
+            def again() -> None:
+                left = self._gather(others, job_id, status["who"], stop.is_set)
+                self._set(job_id, phase=status["state"], notCopied=left)
+                self._log(job_id, f"not all copied back: {left}" if left else "all of it is copied back")
+                if not left:
+                    others.clear(job_id)
+
+            thread = threading.Thread(target=again, name=f"gather-{job_id}", daemon=True)
+            self.running[job_id] = {"thread": thread, "proc": None, "stop": stop}
+            thread.start()
+        return {**status, "phase": "copying back what the other machines wrote"}
+
     def _run(self, job_id: str, job: dict, stop: threading.Event) -> None:
         folder = self.root / job_id
         others = self._across(job)
+        who = job.get("who") or [0]
+        left_there = None  # what the other machines wrote and could not give back
         try:
             base_dir = None
             fetching = None
             if others is not None:
-                self._log(job_id, f"it runs on the cluster's {others.place.machines} machines, {len(self.gpus)} GPUs on each")
+                whole = others.place.machines
+                self._log(job_id, f"it runs on the cluster's {whole} machines" if len(who) == whole else f"it runs on {len(who)} of the cluster's {whole} machines (numbers {C._numbers(who)})")
+                self._log(job_id, f"{len(self.gpus)} GPUs on each")
             if job["base"]:
                 entry = self.models.entry(job["base"])
                 if others is not None:
                     # Each machine fetches it itself, at the same time.
-                    fetching = others.order("base", job_id, base=job["base"])
+                    fetching = others.order("base", job_id, who, base=job["base"])
                 self._set(job_id, phase=f"fetching the base model {job['base']}")
                 self._log(job_id, f"base model {job['base']}: {entry['repo']} at {entry['revision'][:12]}, {entry['license']['spdx']}"
                           + (f" (its license file begins: {entry['license']['first_line']})" if not entry.get("listed", True) and entry["license"].get("first_line") else ""))
@@ -785,7 +911,23 @@ class Jobs:
                         got = s.get("fetched", 0) / 1e9
                         self._set(job_id, phase=f"fetching the base model {job['base']}: {got:.1f} of {s['bytes'] / 1e9:.1f} GB")
 
-                self.models.wait_ready(job["base"], stop.is_set, progress)
+                failed = {}
+
+                def ended() -> bool:
+                    # Another machine that cannot have the model ends the job
+                    # now, never once this one has fetched all of it.
+                    if fetching is not None and "words" not in failed:
+                        words = others.trouble(fetching)
+                        if words:
+                            failed["words"] = words
+                    return stop.is_set() or "words" in failed
+
+                try:
+                    self.models.wait_ready(job["base"], ended, progress)
+                except ModelError:
+                    if "words" in failed and not stop.is_set():
+                        raise C.ClusterError(failed["words"])
+                    raise
                 base_dir = self.models.dir_of(job["base"])
                 if fetching is not None:
                     self._others(others, job_id, fetching, stop, f"fetching the base model {job['base']}")
@@ -814,8 +956,8 @@ class Jobs:
                 "output": str(out_dir),
                 "progress": str(folder / "progress.json"),
                 "metrics": str(folder / "metrics.jsonl"),
-                "gpus": len(self._all_gpus()) if others is not None else len(self.gpus),
-                "machines": others.place.machines if others is not None else 1,
+                "gpus": len(self.gpus) * len(who),
+                "machines": len(who),
                 "parallel": (job.get("parallel") or {}).get("parallel"),
                 "bits": (job.get("parallel") or {}).get("bits") or 16,
                 # At 4 bits, or with every weight trained: about how many
@@ -864,7 +1006,7 @@ class Jobs:
                 files = [folder / "job.json", *trainer_job["data"], *trainer_job["eval"], *fetched,
                          *([self.files.path(code["file"])] if code.get("file") else []), *(p for p in (start_from.get("path"), start_from.get("weights"), under) if p)]
                 self._set(job_id, phase="copying the job's files to the cluster's other machines")
-                self._others(others, job_id, others.order("files", job_id, files), stop, "copying the job's files")
+                self._others(others, job_id, others.order("files", job_id, who, files), stop, "copying the job's files")
             cmd, cwd, env = self._command(job_id, job, trainer_job, base_dir, data_dir)
             if job["goal"] == "code" and self.owner_code() is None:
                 # Written before the code runs: a machine where it ran answers
@@ -876,10 +1018,29 @@ class Jobs:
                 self._log(job_id, f"FROM_WEIGHTS_DIR is not set: {missing}")
             self._log(job_id, "training starts: " + (job["code"]["run"] if job["goal"] == "code" else f"preset {job['goal']}"))
             if others is not None:
-                running = others.order("run", job_id, **({"code": job["code"]} if job["goal"] == "code" else {}))
-            code = self._process(job_id, cmd, cwd, env, stop, (lambda: others.trouble(running)) if running else None)
+                running = others.order("run", job_id, who, **({"code": job["code"], "grant": self.grant()} if job["goal"] == "code" else {}))
+            steps = Steps(folder) if job["goal"] != "code" and (job.get("parallel") or {}).get("parallel") in ("shard", "replica") and (len(self.gpus) > 1 or running) else None
+            trouble = (lambda: (others.trouble(running) if running else None) or (steps.hung() if steps else None)) if running or steps else None
+            code = self._process(job_id, cmd, cwd, env, stop, trouble)
+            ended_badly = None
             if running and not stop.is_set():
-                self._others_ended(others, job_id, running, code, folder)
+                try:
+                    self._others_ended(others, job_id, running, code, folder)
+                except C.ClusterError as err:
+                    ended_badly = err
+            if running and job["goal"] == "code":
+                # Its owner's code may keep a part of its model on every
+                # machine: all of it comes here, however the job ended.
+                asked = self.running[job_id].get("stops", 0)
+                left_there = self._gather(others, job_id, who, lambda: self.running[job_id].get("stops", 0) > asked)
+                if left_there:
+                    words = f"what the other machines wrote was not all copied back: {left_there}. It stays on them until another job starts or this machine starts again: ask again with POST /jobs/{job_id}/gather"
+                    self._set(job_id, notCopied=left_there, warning=words)
+                    self._log(job_id, words)
+            if ended_badly is not None:
+                raise ended_badly
+            if self.running[job_id].get("why") and not stop.is_set():
+                raise C.ClusterError(self.running[job_id]["why"])
             if stop.is_set():
                 self._end(job_id, "stopped", code, None)
             elif code == 0:
@@ -906,7 +1067,7 @@ class Jobs:
         except Exception as err:  # noqa: BLE001 - every failure ends the job in words
             self._end(job_id, "failed", None, f"{type(err).__name__}: {str(err)[:300]}")
         finally:
-            if others is not None:
+            if others is not None and not left_there:
                 others.clear(job_id)
 
     def _others_ended(self, others: C.Cluster, job_id: str, order: str, code: int, folder: Path) -> None:
@@ -923,7 +1084,9 @@ class Jobs:
             for rank, tail in others.tails(order):
                 self._log(job_id, f"{C.machine(rank, others.place.machines)}, the end of its log:\n{tail.rstrip()}")
             if code == 0:
-                self._log(job_id, f"this machine's processes ended well, and what they wrote is kept; {err}")
+                words = f"this machine's processes ended well, and what they wrote is kept; {err}"
+                self._set(job_id, warning=words)
+                self._log(job_id, words)
                 return
             if others.trouble(order):
                 raise C.ClusterError(C.reason(str(err), C.stop_words(folder))) from err
@@ -966,8 +1129,8 @@ class Jobs:
     def _process(self, job_id: str, cmd: list[str], cwd: str, env: dict, stop: threading.Event, trouble=None) -> int:
         """Runs one process of a job to its end, its output in the job's log;
         a stop ends it, and so does `trouble` once it answers why the job
-        cannot go on (another machine of the cluster failed). Its exit
-        code."""
+        cannot go on (another machine of the cluster failed, or its trainer
+        hangs), kept as the run's "why". Its exit code."""
         with (self.root / job_id / "log.txt").open("ab") as log:
             proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             with self.lock:
@@ -978,6 +1141,7 @@ class Jobs:
                 if why is None and trouble is not None:
                     why, since = trouble(), time.time()
                     if why:
+                        self.running[job_id]["why"] = why
                         self._log(job_id, f"stopping: {why}")
                 # (A moment first, for this machine's processes to say what
                 # went wrong here: the other's failure may be theirs.)
@@ -1099,7 +1263,8 @@ class Jobs:
             env["AGENTGATES_DATA_GRANT"] = grant
         others = self._across(job)
         if others is not None:
-            env.update(others.place.env(len(self.gpus) or 1))
+            here = others.place.among(job["who"])
+            env.update(here.env(len(self.gpus) or 1))
         if job["goal"] == "code":
             f = job["code"]["file"]
             return ["bash", "-lc", job["code"]["run"]], str(launch.unpack_code(folder, self.files.path(f) if f else None)), env
@@ -1107,7 +1272,8 @@ class Jobs:
         if self.trainer:
             return [*self.trainer, job_json], str(folder), env
         if others is not None:
-            return launch.across(others.place, len(self.gpus) or 1, job_json), str(folder), env
+            launch.name_the_network(env, folder)
+            return launch.across(here, len(self.gpus) or 1, job_json), str(folder), env
         runner = launch.RUNNER
         if (job.get("parallel") or {}).get("parallel") == "one":
             # One GPU trains it (at 4 bits, or every weight where a copy on

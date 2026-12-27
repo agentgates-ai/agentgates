@@ -4,8 +4,12 @@ A cluster is machines of one owner, on one private network, each running this
 image. Its first machine is the one its owner talks to: its door, its files,
 its jobs. The others answer nobody. Each joins the first, fetches the base
 model itself, copies the job's files from the first, runs its share of the
-job's processes, and says how it goes. When the job ends, however it ends,
-the copies are deleted from the others; the base model stays for the next one.
+job's processes, and says how it goes. What the owner's own code wrote on them
+is copied back to the first. When the job ends, however it ends, the copies
+are deleted from the others; the base model stays for the next one.
+
+A job runs on every machine, or on as many as it names ("machines"): one that
+is lost never holds the others, nor the first alone.
 
 A machine is one of a cluster when its seller set:
 
@@ -18,28 +22,37 @@ A machine is one of a cluster when its seller set:
                                network (or PRIMARY_ADDR, or MASTER_ADDR)
   AGENTGATES_CLUSTER_PORT      where the job's processes meet, on the first
                                machine (29500)
+  AGENTGATES_CLUSTER_DOOR      where the first machine answers the others
+                               (8471)
 
 The second names are the ones a provider of clusters sets by itself, the same
 settings being given to every machine of one.
 
 The others ask the first, never the other way: one call, held until there is
-something to do (POST /cluster/next), and one a file (GET /cluster/file).
-Each call carries a time, a number used once and an HMAC under the cluster's
-key, over its method, its path and its body's hash. The first machine's https
-key is checked before anything is sent: another machine at its address gets
-nothing.
+something to do (POST /cluster/next), one a file it copies (GET /cluster/file)
+and one a file it gives back (PUT /cluster/output). They ask on a port of
+their own, at the first machine's private address, never the door its owner
+uses: that one is open to the internet, and strangers' idle connections there
+would shut them out and end a paid job (the second model's review of session
+32, finding 1). Each call carries a time, a number used once, its body's hash
+and an HMAC of them all under the cluster's key, checked before a byte of the
+body is read. The first machine's https key is checked before anything is
+sent: another machine at its address gets nothing. A machine whose clock is
+wrong is told the first one's time and goes by it.
 
-The first machine keeps one order, the newest, and every other machine does
-what it says and nothing else: whatever it was doing for an older one stops.
+The first machine keeps one order, the newest, and every machine it is for
+does what it says and nothing else: whatever it was doing for an older one
+stops, and what is left of another job goes.
 
   base    fetch the base model, every file checked against its hash
   files   copy the job's files, every one checked against its hash
   run     start the job's processes
+  gather  give back what the owner's code wrote (its OUTPUT_DIR)
   clear   end what runs, delete the copies
 
-A machine that fails, starts again, or is not heard from for a minute ends
-the job on all of them, in that machine's words: PyTorch alone would leave
-the others waiting for it, on paid time.
+A machine that fails, starts again, is not heard from for a minute, or whose
+download stops moving ends the job on all of them, in that machine's words:
+PyTorch alone would leave the others waiting for it, on paid time.
 """
 
 from __future__ import annotations
@@ -58,19 +71,26 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import launch
-from .models import Models
+from .models import Models, net_bytes
 from .store import read_json, write_json
+from .tlsdoor import CappedServer
 
 MEET_PORT = 29500
+DOOR_PORT = 8471
 MACHINES_MAX = 512
 HOLD_S = 10.0  # a machine with nothing to do asks again this often
 BUSY_S = 2.0  # one at work says how it goes this often
 QUIET_S = 60.0  # one not heard from this long is gone
+STALL_S = 600.0  # a fetch or a copy that moved nothing this long is stuck
+TRIES = 6  # a file whose copy broke off is gone on with, so many times
+CALL_S = 20.0  # a caller silent this long is let go
+SPARE = 2 << 30  # left free on every disk
 SKEW_S = 300
 STOP_GRACE_S = 30
 BODY_MAX = 1 << 20
@@ -94,6 +114,11 @@ class Place:
     head: str
     port: int
     key: bytes
+    door: int = DOOR_PORT
+
+    def among(self, who: list[int]) -> Place:
+        """This machine's place among those a job runs on."""
+        return replace(self, machines=len(who), rank=who.index(self.rank))
 
     def env(self, each: int) -> dict:
         """What the job's processes on this machine are told of the cluster,
@@ -135,6 +160,7 @@ def place_of(env) -> Place | None:
     machines = number(("AGENTGATES_CLUSTER_MACHINES", "NUM_NODES"), 2, MACHINES_MAX)
     rank = number(("AGENTGATES_CLUSTER_RANK", "NODE_RANK"), 0, machines - 1)
     port = number(("AGENTGATES_CLUSTER_PORT",), 1024, 65535, MEET_PORT)
+    door = number(("AGENTGATES_CLUSTER_DOOR",), 1024, 65535, DOOR_PORT)
     head = next((env[n].strip() for n in ("AGENTGATES_CLUSTER_HEAD", "PRIMARY_ADDR", "MASTER_ADDR") if (env.get(n) or "").strip()), "")
     if not ADDRESS.fullmatch(head):
         raise SystemExit("a machine of a cluster is told the first machine's address on their network (AGENTGATES_CLUSTER_HEAD)")
@@ -143,7 +169,7 @@ def place_of(env) -> Place | None:
     # for the others. A job's processes are told their own (Place.env).
     for name in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "NODE_RANK", "NUM_NODES", "MASTER_ADDR", "MASTER_PORT"):
         env.pop(name, None)
-    return Place(machines, rank, head, port, bytes.fromhex(key.strip()))
+    return Place(machines, rank, head, port, bytes.fromhex(key.strip()), door)
 
 
 # ── the network interface that reaches the first machine ────────────────────
@@ -203,12 +229,12 @@ def interface_to(head: str) -> str | None:
 
 
 def _mac(key: bytes, method: str, path: str, body_sha256: str, at: str, once: str) -> str:
-    return hmac.new(key, "\n".join(("agentgates-cluster-1", method, path, body_sha256, at, once)).encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(key, "\n".join(("agentgates-cluster-2", method, path, body_sha256, at, once)).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def sign(key: bytes, method: str, path: str, body: bytes = b"", at: float | None = None) -> str:
-    when, once = str(int(time.time() if at is None else at)), secrets.token_hex(16)
-    return f"{when}:{once}:{_mac(key, method, path, hashlib.sha256(body).hexdigest(), when, once)}"
+def sign(key: bytes, method: str, path: str, body: bytes = b"", at: float | None = None, body_sha256: str | None = None) -> str:
+    when, once, digest = str(int(time.time() if at is None else at)), secrets.token_hex(16), body_sha256 or hashlib.sha256(body).hexdigest()
+    return f"{when}:{once}:{digest}:{_mac(key, method, path, digest, when, once)}"
 
 
 def machine(rank: int, machines: int) -> str:
@@ -217,6 +243,24 @@ def machine(rank: int, machines: int) -> str:
 
 def _plain(text, limit: int) -> str:
     return " ".join(str(text).split())[:limit]
+
+
+def _numbers(ranks) -> str:
+    """Machines by the numbers their owner counts them by, the first one 1."""
+    ranks = list(ranks)
+    return ", ".join(str(r + 1) for r in ranks[:8]) + (" and more" if len(ranks) > 8 else "")
+
+
+def _kind(gpus: list[dict]) -> list[tuple]:
+    return sorted((str(g.get("name") or "").upper(), round(float(g.get("memoryGb") or 0))) for g in gpus)
+
+
+class Refused(Exception):
+    """A call that is not one of this cluster's, or not a right one."""
+
+    def __init__(self, status: int, words: str, code: str, **more):
+        super().__init__(words)
+        self.status, self.code, self.more = status, code, more
 
 
 class Cluster:
@@ -236,55 +280,98 @@ class Cluster:
         self.boots: dict[int, str] = {}  # who the running job started with
         self.once: dict[str, float] = {}
         self.hashes: dict[tuple, str] = {}
+        # Why calls were turned away, by the address they came from: the
+        # owner reads it where a machine is missing.
+        self.away: dict[str, dict] = {}
 
     # ── who may call ────────────────────────────────────────────────────────
 
-    def admits(self, method: str, path: str, header: str | None, body: bytes) -> bool:
-        """Whether a call carries this cluster's key, is minutes old at most
-        and was not seen before."""
-        at, _, rest = (header or "").partition(":")
-        once, _, mac = rest.partition(":")
-        if not at.isdigit() or len(at) > 12 or not re.fullmatch(r"[0-9a-f]{32}", once):
-            return False
-        if not hmac.compare_digest(mac.encode("utf-8", "replace"), _mac(self.place.key, method, path, hashlib.sha256(body).hexdigest(), at, once).encode()):
-            return False
+    def admit(self, method: str, path: str, header: str | None, address: str = "") -> str:
+        """The body's hash a call was signed with; Refused when it does not
+        carry this cluster's key, is not of now, or was seen before. Nothing
+        of the call but its first lines is read for it."""
+        parts = (header or "").split(":")
+        at, once, digest, mac = parts if len(parts) == 4 else ("", "", "", "")
+        if (not at.isdigit() or len(at) > 12 or not re.fullmatch(r"[0-9a-f]{32}", once) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not hmac.compare_digest(mac.encode("utf-8", "replace"), _mac(self.place.key, method, path, digest, at, once).encode())):
+            self._turned_away(address, "it does not carry this cluster's key")
+            raise Refused(401, "this call does not carry this cluster's key", "not_this_cluster")
         now = time.time()
         if abs(now - int(at)) > SKEW_S:
-            return False
+            raise Refused(401, f"this call's time is {abs(now - int(at)):.0f} seconds off", "clock", now=now)
         with self.cond:
             self.once = {k: t for k, t in self.once.items() if now - t < 2 * SKEW_S}
             if once in self.once:
-                return False
+                raise Refused(401, "this call was made already", "seen")
             self.once[once] = now
-        return True
+        return digest
+
+    def _turned_away(self, address: str, why: str) -> None:
+        with self.cond:
+            if address in self.away or len(self.away) < 32:
+                self.away[address] = {"why": why, "at": time.monotonic()}
 
     # ── who is here ─────────────────────────────────────────────────────────
 
     def _here(self, rank: int) -> dict | None:
         m = self.members.get(rank)
-        return m if m is not None and time.time() - m["seen"] <= QUIET_S else None
+        return m if m is not None and time.monotonic() - m["seen"] <= QUIET_S else None
 
-    def gpus(self, own: list[dict]) -> list[dict]:
-        """Every GPU of the cluster, the first machine's first."""
+    def gpus(self, own: list[dict], who: list[int] | None = None) -> list[dict]:
+        """Every GPU of the machines `who` names (the whole cluster's), the
+        first machine's first."""
         with self.cond:
-            return [*own, *(g for r in range(1, self.place.machines) for g in ((self._here(r) or {}).get("gpus") or []))]
+            return [*own, *(g for r in range(1, self.place.machines) if who is None or r in who for g in ((self._here(r) or {}).get("gpus") or []))]
 
-    def missing(self, own: list[dict]) -> str | None:
-        """Why no job can start on the whole cluster now, in words; None when
-        every machine is here, alike."""
+    def _unlike(self, rank: int, own: list[dict]) -> str | None:
+        """Why a machine that is here cannot share a job with the first."""
+        n, m = self.place.machines, self.members[rank]
+        if m["version"] != self.version:
+            return f"{machine(rank, n)} runs another image ({m['version']}) than the first one ({self.version})"
+        if len(m["gpus"]) != len(own):
+            return f"{machine(rank, n)} has {len(m['gpus'])} GPUs and the first one has {len(own)}"
+        if _kind(m["gpus"]) != _kind(own):
+            return f"{machine(rank, n)} has {m['gpus'][0]['name']} GPUs and the first one has {own[0]['name']}"
+        return None
+
+    def pick(self, wanted: int | None, own: list[dict]) -> list[int]:
+        """The machines a job runs on, the first always among them: every one,
+        or as many as it names, of those that are here and alike.
+        ClusterError in words when there are not that many."""
         n = self.place.machines
+        if wanted == 1:
+            return [0]
         with self.cond:
             away = [r for r in range(1, n) if self._here(r) is None]
+            unlike = {r: self._unlike(r, own) for r in range(1, n) if r not in away}
+            good = [0, *(r for r in unlike if unlike[r] is None)]
+            if len(good) >= (wanted or n):
+                return good[:wanted or n]
+            why = []
             if away:
-                which = ", ".join(str(r + 1) for r in away[:8]) + (" and more" if len(away) > 8 else "")
-                return (f"{n - len(away)} of this cluster's {n} machines are here (not here yet: number{'s' if len(away) > 1 else ''} {which}): "
-                        "a job runs on all of them, so start it once they are")
-            for r in range(1, n):
-                m = self.members[r]
-                if m["version"] != self.version:
-                    return f"{machine(r, n)} runs another image ({m['version']}) than the first one ({self.version}): a job runs on one"
-                if len(m["gpus"]) != len(own):
-                    return f"{machine(r, n)} has {len(m['gpus'])} GPUs and the first one has {len(own)}: a job runs on machines alike"
+                why.append(f"not here: number{'s' if len(away) > 1 else ''} {_numbers(away)}")
+            why += [w for w in unlike.values() if w][:2]
+            now = time.monotonic()
+            why += [f"a machine at {a or 'an address not known'} was turned away: {x['why']}" for a, x in self.away.items() if now - x["at"] < 5 * QUIET_S][:2]
+        on = f'start it on {"those" if len(good) > 1 else "the first alone"} with "machines": {len(good)}'
+        return self._short(len(good), wanted or n, why, on)
+
+    def _short(self, good: int, need: int, why: list[str], on: str):
+        raise ClusterError(f"{good} of this cluster's {self.place.machines} machines can run it now and it asks for {need} ({'; '.join(why)}). "
+                           f"Wait for {'them' if need - good > 1 else 'it'}, or {on}")
+
+    def room(self, who: list[int], base: str | None, base_bytes: int, files_bytes: int) -> str | None:
+        """Why the disk of a machine of `who` cannot hold what a job brings
+        it, or None. `base`: the base model's folder, which a machine that
+        fetched it for an earlier job holds already."""
+        with self.cond:
+            for r in who:
+                m = self._here(r) if r else None
+                if m is None or m["freeGb"] is None:
+                    continue
+                need = files_bytes + (0 if base is None or base in m["bases"] else base_bytes)
+                if m["freeGb"] * 1e9 < need + SPARE:
+                    return f"{machine(r, self.place.machines)} has {m['freeGb']:.1f} GB free on its disk, and this job brings it {need / 1e9:.1f} GB"
         return None
 
     def health(self) -> dict:
@@ -293,12 +380,15 @@ class Cluster:
             return {"machines": self.place.machines, "here": 1 + sum(1 for r in range(1, self.place.machines) if self._here(r))}
 
     def state(self, own: list[dict]) -> dict:
+        now = time.monotonic()
         with self.cond:
             each = [{"machine": 1, "here": True, "gpus": own}]
             for r in range(1, self.place.machines):
                 m = self._here(r)
-                each.append({"machine": r + 1, "here": m is not None, **({"gpus": m["gpus"], "freeGb": m["freeGb"]} if m else {})})
-        return {"machines": self.place.machines, "each": each}
+                unlike = self._unlike(r, own) if m else None
+                each.append({"machine": r + 1, "here": m is not None, **({"gpus": m["gpus"], "freeGb": m["freeGb"]} if m else {}), **({"unlike": unlike} if unlike else {})})
+            away = [{"address": a, "why": x["why"], "secondsAgo": round(now - x["at"])} for a, x in self.away.items() if now - x["at"] < 60 * QUIET_S]
+        return {"machines": self.place.machines, "each": each, **({"turnedAway": away} if away else {})}
 
     # ── orders ──────────────────────────────────────────────────────────────
 
@@ -306,11 +396,7 @@ class Cluster:
         st = path.stat()
         mark = (str(path), st.st_size, st.st_mtime_ns)
         if mark not in self.hashes:
-            h = hashlib.sha256()
-            with path.open("rb") as f:
-                for chunk in iter(lambda: f.read(CHUNK), b""):
-                    h.update(chunk)
-            self.hashes[mark] = h.hexdigest()
+            self.hashes[mark] = sha256_of(path)
         return self.hashes[mark]
 
     def files_of(self, paths) -> list[Path]:
@@ -326,15 +412,15 @@ class Cluster:
                 out[str(real)] = real
         return list(out.values())
 
-    def order(self, kind: str, job: str, files=(), **fields) -> str:
-        """The newest order, for every other machine. Its id."""
+    def order(self, kind: str, job: str, who: list[int], files=(), **fields) -> str:
+        """The newest order, for the machines `who` names. Its id."""
         paths = self.files_of(files)
         listed = [{"path": str(p.relative_to(self.root)), "bytes": p.stat().st_size, "sha256": self._sha256(p)} for p in paths]
         with self.cond:
             if self.order_now is None or self.order_now["job"] != job:
-                self.boots = {r: m["boot"] for r, m in self.members.items()}
+                self.boots = {r: self.members[r]["boot"] for r in who if r in self.members}
             self.n += 1
-            self.order_now = {"id": f"{self.boot}-{self.n}", "kind": kind, "job": job, "root": str(self.root), "files": listed, **fields}
+            self.order_now = {"id": f"{self.boot}-{self.n}", "kind": kind, "job": job, "who": list(who), "root": str(self.root), "files": listed, **fields}
             self.paths = paths
             self.cond.notify_all()
             return self.order_now["id"]
@@ -343,22 +429,31 @@ class Cluster:
         """The job is over: whatever of it runs elsewhere ends, and its copies
         go. Nothing waits for it."""
         with self.cond:
-            if self.order_now is not None and self.order_now["job"] == job and self.order_now["kind"] != "clear":
+            now = self.order_now
+            if now is not None and now["job"] == job and now["kind"] != "clear":
                 self.n += 1
-                self.order_now = {"id": f"{self.boot}-{self.n}", "kind": "clear", "job": job, "root": str(self.root), "files": []}
+                self.order_now = {"id": f"{self.boot}-{self.n}", "kind": "clear", "job": job, "who": now["who"], "root": str(self.root), "files": []}
                 self.paths = []
                 self.cond.notify_all()
+
+    def _others(self, order: str) -> list[int]:
+        """The machines the newest order is for, but the first; none when
+        `order` is not the newest."""
+        now = self.order_now
+        return [r for r in now["who"] if r] if now is not None and now["id"] == order else []
 
     def said(self, order: str) -> dict[int, dict]:
         """What each machine said of this order last."""
         with self.cond:
-            return {r: m["report"] for r, m in self.members.items() if (m.get("report") or {}).get("order") == order}
+            return {r: self.members[r]["report"] for r in self._others(order) if ((self.members.get(r) or {}).get("report") or {}).get("order") == order}
 
     def trouble(self, order: str) -> str | None:
         """Why this order will not be done, in words, or None."""
         n = self.place.machines
+        now = time.monotonic()
         with self.cond:
-            for r in range(1, n):
+            moving = self.order_now is not None and self.order_now["kind"] in ("base", "files", "gather")
+            for r in self._others(order):
                 m = self.members.get(r)
                 if m is not None and self.boots.get(r) not in (None, m["boot"]):
                     return f"{machine(r, n)} started again while the job ran"
@@ -367,6 +462,8 @@ class Cluster:
                     return f"{machine(r, n)}: {report.get('words') or 'it stopped'}"
                 if self._here(r) is None:
                     return f"{machine(r, n)} was not heard from for a minute"
+                if moving and report.get("order") == order and report.get("state") == "working" and now - m["moved"] > STALL_S:
+                    return f"{machine(r, n)}: nothing of what it fetches has moved for {STALL_S / 60:.0f} minutes"
         return None
 
     def tails(self, order: str) -> list[tuple[int, str]]:
@@ -376,20 +473,21 @@ class Cluster:
     def wait(self, order: str, stopped, on_progress=None, limit: float | None = None) -> None:
         """Until every other machine has done this order; ClusterError in
         words when one cannot, or `limit` seconds passed."""
-        started = time.time()
+        started = time.monotonic()
+        with self.cond:
+            others = self._others(order)
         while True:
             words = self.trouble(order)
             if words:
                 raise ClusterError(words)
             said = self.said(order)
             done = [r for r, rep in said.items() if rep.get("state") == "done"]
-            if len(done) == self.place.machines - 1:
+            if len(done) == len(others):
                 return
             if stopped():
                 raise ClusterError("stopped")
-            if limit is not None and time.time() - started > limit:
-                late = next(r for r in range(1, self.place.machines) if r not in done)
-                raise ClusterError(f"{machine(late, self.place.machines)} did not finish within {limit:.0f} seconds")
+            if limit is not None and time.monotonic() - started > limit:
+                raise ClusterError(f"{machine(next(r for r in others if r not in done), self.place.machines)} did not finish within {limit:.0f} seconds")
             if on_progress:
                 on_progress(said)
             with self.cond:
@@ -397,39 +495,53 @@ class Cluster:
 
     # ── the other machines' calls ───────────────────────────────────────────
 
-    def next(self, body) -> dict:
+    def next(self, body, address: str = "") -> dict:
         """A machine says who it is and how it goes, and hears the newest
-        order: at once when it is not the one it holds, else once it changes
-        or its call was held long enough."""
+        order for it: at once when it is not the one it holds, else once it
+        changes or its call was held long enough."""
         if not isinstance(body, dict):
             raise ClusterError("a call names its machine")
         rank, boot, gpus = body.get("rank"), body.get("boot"), body.get("gpus")
         if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank < self.place.machines:
-            raise ClusterError(f"this cluster has {self.place.machines} machines, the others numbered 1 to {self.place.machines - 1}")
+            words = f"this cluster has {self.place.machines} machines, the others numbered 1 to {self.place.machines - 1}, and it says it is number {str(rank)[:10]}"
+            self._turned_away(address, words)
+            raise ClusterError(words)
         if not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{8}", boot) or not isinstance(gpus, list) or len(gpus) > 64:
             raise ClusterError("a call names its machine's start and its GPUs")
         report = body.get("report") if isinstance(body.get("report"), dict) else None
+        number = lambda x: x if isinstance(x, int) and not isinstance(x, bool) else None
         hold = body.get("hold")
         hold = min(HOLD_S, max(0.0, float(hold))) if isinstance(hold, (int, float)) and not isinstance(hold, bool) else HOLD_S
         free = body.get("freeGb")
+        now = time.monotonic()
         with self.cond:
+            before = self.members.get(rank) or {}
+            kept = {"order": _plain(report.get("order") or "", 40), "state": report.get("state") if report.get("state") in ("working", "done", "failed") else "working",
+                    "words": _plain(report.get("words") or "", WORDS_MAX), "log": str(report.get("log") or "")[-TAIL_MAX:],
+                    "got": number(report.get("got")), "of": number(report.get("of")), "made": number(report.get("made"))} if report else None
+            was = before.get("report") or {}
+            # Whether what it fetches moves: by what it says it has, or, a
+            # large file's bytes being counted once it is whole, by what its
+            # network took in.
+            net, mark = number(body.get("net")), before.get("net")
+            still = (kept is not None and (was.get("order"), was.get("got")) == (kept["order"], kept["got"])
+                     and (net is None or mark is None or 0 <= net - mark < 8 << 20))
             self.members[rank] = {
-                "boot": boot, "seen": time.time(), "version": _plain(body.get("version") or "", 40),
+                "boot": boot, "seen": now, "moved": before.get("moved", now) if still else now, "net": mark if still else net, "version": _plain(body.get("version") or "", 40),
                 "gpus": [{"name": _plain(g.get("name") or "", 80), "memoryGb": g.get("memoryGb") if isinstance(g.get("memoryGb"), (int, float)) else None}
                          for g in gpus if isinstance(g, dict)],
                 "freeGb": free if isinstance(free, (int, float)) and not isinstance(free, bool) else None,
-                "report": {"order": _plain(report.get("order") or "", 40), "state": report.get("state") if report.get("state") in ("working", "done", "failed") else "working",
-                           "words": _plain(report.get("words") or "", WORDS_MAX), "log": str(report.get("log") or "")[-TAIL_MAX:],
-                           "got": report.get("got") if isinstance(report.get("got"), int) else None, "of": report.get("of") if isinstance(report.get("of"), int) else None}
-                if report else None,
+                "bases": {str(b)[:300] for b in (body.get("bases") if isinstance(body.get("bases"), list) else [])[:200]},
+                "report": kept,
             }
+            self.away.pop(address, None)
             self.cond.notify_all()
-            until = time.time() + hold
+            until = now + hold
             while True:
-                order = self.order_now
+                order = self.order_now if self.order_now is not None and rank in self.order_now["who"] else None
                 if (order or {}).get("id") != body.get("order"):
                     return {"order": order}
-                left = until - time.time()
+                left = until - time.monotonic()
                 if left <= 0:
                     return {"order": order}
                 self.cond.wait(left)
@@ -442,21 +554,202 @@ class Cluster:
                 raise ClusterError("no such file in the newest order")
             return self.paths[int(n)], self.order_now["files"][int(n)]["bytes"]
 
+    def take(self, order: str, rank: str, name: str, size: int, digest: str, stream) -> str:
+        """A file the owner's code wrote on another machine, into the job's
+        output here: under its own name, or, where this machine or one before
+        wrote one of that name, in a folder of that machine's. The name it is
+        kept under."""
+        with self.cond:
+            now = self.order_now
+            if now is None or now["id"] != order or now["kind"] != "gather" or not rank.isdigit() or int(rank) not in now["who"][1:]:
+                raise ClusterError("no machine is asked for what it wrote now")
+            out = (self.root / "jobs" / now["job"] / "output").resolve()
+        dest = (out / name).resolve()
+        if out not in dest.parents:
+            raise ClusterError(f"{name[:80]} is not a name inside the job's output")
+        if dest.exists():
+            if dest.is_file() and dest.stat().st_size == size and sha256_of(dest) == digest:
+                # The same file, or one it sent before its answer was lost.
+                stream.drop()
+                return name
+            name = f"machine-{int(rank) + 1}/{name}"
+            dest = (out / name).resolve()
+        if size + SPARE > shutil.disk_usage(self.root).free:
+            raise ClusterError(f"this machine's disk has no room for {name[:80]} ({size / 1e9:.1f} GB)")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.part")
+        h, left = hashlib.sha256(), size
+        try:
+            with part.open("wb") as f:
+                while left > 0:
+                    chunk = stream.read(min(CHUNK, left))
+                    if not chunk:
+                        raise ClusterError(f"{name[:80]} ended early")
+                    h.update(chunk)
+                    f.write(chunk)
+                    left -= len(chunk)
+            if h.hexdigest() != digest:
+                raise ClusterError(f"{name[:80]} did not arrive as it was sent")
+            os.replace(part, dest)
+        finally:
+            part.unlink(missing_ok=True)
+        return name
+
+
+class Body:
+    """What a call sends, no byte past its length read."""
+
+    def __init__(self, stream, size: int):
+        self.stream, self.left = stream, size
+
+    def read(self, n: int) -> bytes:
+        chunk = self.stream.read(min(n, self.left)) if self.left > 0 else b""
+        self.left = self.left - len(chunk) if chunk else 0
+        return chunk
+
+    def drop(self, most: int | None = None) -> None:
+        """The rest read and dropped: closed on before its end, a caller sees
+        a broken connection and never the answer."""
+        stop = 0 if most is None else max(0, self.left - most)
+        while self.left > stop:
+            self.read(CHUNK)
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class MemberCalls(BaseHTTPRequestHandler):
+    """The first machine's port for the others: three calls, each checked
+    before anything of it is read."""
+
+    cluster: Cluster = None  # set by listen()
+    server_version = "agentgates-train"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = CALL_S
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def answer(self, status: int, body: dict) -> None:
+        data = json.dumps(body).encode("utf-8")
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def call(self, method: str) -> None:
+        c, address = self.cluster, str(self.client_address[0])
+        path = urlsplit(self.path).path
+        query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            raw = self.headers.get("Content-Length") or "0"
+            if self.headers.get("Transfer-Encoding") or not raw.isdigit() or len(raw) > 15:
+                raise Refused(411, "a call says its length", "length_required")
+            length = int(raw)
+            if method != "PUT" and length > BODY_MAX:
+                raise Refused(413, "a call of the cluster's is a short one", "too_large")
+            digest = c.admit(method, self.path, self.headers.get("X-Cluster-Auth"), address)
+            if method == "PUT" and path == "/cluster/output":
+                self.connection.settimeout(120)
+                sent = Body(self.rfile, length)
+                try:
+                    kept = c.take(query.get("order", ""), query.get("rank", ""), query.get("name", ""), length, digest, sent)
+                except ClusterError:
+                    sent.drop(1 << 30)
+                    raise
+                return self.answer(200, {"kept": kept})
+            body = self.rfile.read(length) if length else b""
+            if hashlib.sha256(body).hexdigest() != digest:
+                raise Refused(401, "the body is not the one this call was signed for", "not_this_cluster")
+            if method == "POST" and path == "/cluster/next":
+                try:
+                    said = json.loads(body)
+                except ValueError:
+                    raise Refused(400, "the body is not JSON", "bad_json")
+                return self.answer(200, c.next(said, address))
+            if method == "GET" and path == "/cluster/file":
+                file, size = c.file(query.get("order", ""), query.get("n", ""))
+                begin = int(query["from"]) if query.get("from", "").isdigit() else 0
+                with file.open("rb") as f:
+                    f.seek(min(begin, size))
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(max(0, size - begin)))
+                    self.end_headers()
+                    self.connection.settimeout(120)
+                    shutil.copyfileobj(f, self.wfile, CHUNK)
+                return
+            raise Refused(404, "a cluster's calls: POST /cluster/next, GET /cluster/file, PUT /cluster/output", "not_found")
+        except Refused as err:
+            self.answer(err.status, {"error": str(err), "code": err.code, **err.more})
+        except (ClusterError, OSError) as err:
+            if isinstance(err, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+                self.close_connection = True
+                return
+            self.answer(409, {"error": str(err), "code": "cluster"})
+
+    def do_GET(self):
+        self.call("GET")
+
+    def do_POST(self):
+        self.call("POST")
+
+    def do_PUT(self):
+        self.call("PUT")
+
+
+def listen(cluster: Cluster, tls=None, *, host: str | None = None, port: int | None = None, tls_folder: str | None = None) -> CappedServer:
+    """The first machine's port for the others, at its private address. Room
+    for every machine's calls: one held, one a file, and as many again while
+    one is taken up anew. `host`, `port` and `tls_folder` are a test's own."""
+    handler = type("BoundMemberCalls", (MemberCalls,), {"cluster": cluster})
+    n = cluster.place.machines
+    context = tls.context(tls_folder) if tls is not None else None
+    room = {"max_connections": max(64, 6 * n), "max_per_address": 8 if host is None else 6 * n}
+    where = [host] if host is not None else []
+    if host is None:
+        try:
+            where = sorted({a[4][0] for a in socket.getaddrinfo(cluster.place.head, None, type=socket.SOCK_STREAM)})
+        except OSError:
+            pass
+    for address in where:
+        try:
+            return CappedServer((address, cluster.place.door if port is None else port), handler, context, **room)
+        except OSError as err:
+            print(f"[cluster] this machine does not answer at {address}: {err}", flush=True)
+    # The address its machines know it by is not one of its own (something in
+    # front of it): every one of its addresses answers, the key still asked.
+    print("[cluster] the others are answered at every address of this machine", flush=True)
+    return CappedServer(("", cluster.place.door), handler, context, **room)
+
 
 # ── the other machines ──────────────────────────────────────────────────────
 
 
 class Head:
-    """The first machine's door, as another machine of its cluster calls it."""
+    """The first machine, as another machine of its cluster calls it."""
 
     def __init__(self, key: bytes, host: str, port: int, pin: str | None):
         """`pin`: the first machine's https key (tlsdoor.pin_of_spki). None:
         plain http, which only the image's own check on CPU uses."""
         self.key, self.host, self.port, self.pin = key, host, port, pin
+        self.ahead = 0.0  # how far the first machine's clock is ahead of this one's
+        self.clock = time.time  # (a test's own)
 
     def _open(self, timeout: float):
         if self.pin is None:
-            return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            conn.connect()
+            return conn
         import ssl
 
         from cryptography import x509
@@ -477,41 +770,96 @@ class Head:
             raise ClusterError("another machine answers at the first machine's address: its https key is not this cluster's")
         return conn
 
-    def _send(self, conn, method: str, path: str, body: bytes):
-        conn.request(method, path, body=body if method == "POST" else None, headers={"X-Cluster-Auth": sign(self.key, method, path, body), "Content-Type": "application/json"})
-        res = conn.getresponse()
-        if res.status != 200:
-            raise ClusterError(f"the first machine answered {res.status}: {_plain(res.read(2000).decode('utf-8', 'replace'), 300)}")
-        return res
+    def _send(self, timeout: float, method: str, path: str, body=b"", size: int | None = None, digest: str | None = None):
+        """One call, its answer still to be read, and its connection. Told its
+        clock is off, it goes by the first machine's and calls once more."""
+        for again in (False, True):
+            conn = self._open(timeout)
+            try:
+                auth = sign(self.key, method, path, body if digest is None else b"", self.clock() + self.ahead, digest)
+                conn.request(method, path, body=body or None, headers={"X-Cluster-Auth": auth, "Content-Type": "application/json", "Content-Length": str(len(body) if size is None else size)})
+                res = conn.getresponse()
+                if res.status == 200:
+                    return conn, res
+                try:
+                    said = json.loads(res.read(4000))
+                except ValueError:
+                    said = {}
+                conn.close()
+                if said.get("code") == "clock" and isinstance(said.get("now"), (int, float)) and not again:
+                    self.ahead = said["now"] - self.clock()
+                    print(f"[cluster] this machine's clock is {abs(self.ahead):.0f} seconds off the first one's: it goes by that one", flush=True)
+                    if hasattr(body, "seek"):
+                        body.seek(0)
+                    continue
+                raise ClusterError(f"the first machine answered {res.status}: {_plain(said.get('error') or 'nothing', 300)}")
+            except BaseException:
+                conn.close()
+                raise
+        raise ClusterError("the first machine does not take this one's time")
 
     def next(self, body: dict, hold: float) -> dict:
-        conn = self._open(hold + 20)
+        conn, res = self._send(hold + 20, "POST", "/cluster/next", json.dumps({**body, "hold": hold}).encode("utf-8"))
         try:
-            return json.loads(self._send(conn, "POST", "/cluster/next", json.dumps({**body, "hold": hold}).encode("utf-8")).read())
+            return json.loads(res.read())
         finally:
             conn.close()
 
+    def _tries(self, what: str, once, halted):
+        """`once` until it goes through: a connection that breaks is one of
+        TRIES, an answer in words is the end."""
+        for n in range(1, TRIES + 1):
+            try:
+                return once()
+            except (OSError, http.client.HTTPException) as err:
+                if n == TRIES or halted():
+                    raise ClusterError(f"{what}: the connection to the first machine broke off {n} times ({_plain(err, 120) or type(err).__name__})") from err
+                again = time.monotonic() + min(20, 2 ** n)
+                while time.monotonic() < again and not halted():
+                    time.sleep(0.2)
+                if halted():
+                    raise ClusterError("stopped") from err
+
     def copy(self, order: str, n: int, dest: Path, size: int, on_bytes, halted) -> str:
-        """One file of an order, written to `dest`. Its sha256."""
-        conn = self._open(60)
-        h = hashlib.sha256()
-        try:
-            res = self._send(conn, "GET", f"/cluster/file?order={order}&n={n}", b"")
-            left = size
-            with dest.open("wb") as f:
-                while left > 0:
-                    if halted():
-                        raise ClusterError("stopped")
-                    chunk = res.read(min(CHUNK, left))
-                    if not chunk:
-                        raise ClusterError("the first machine ended a file early")
-                    h.update(chunk)
-                    f.write(chunk)
-                    left -= len(chunk)
-                    on_bytes(len(chunk))
-        finally:
-            conn.close()
+        """One file of an order, written to `dest`, gone on with where a
+        broken connection left it. Its sha256."""
+        h, got = hashlib.sha256(), [0]
+        dest.unlink(missing_ok=True)
+
+        def once():
+            conn, res = self._send(60, "GET", f"/cluster/file?order={order}&n={n}&from={got[0]}")
+            try:
+                with dest.open("ab") as f:
+                    while got[0] < size:
+                        if halted():
+                            raise ClusterError("stopped")
+                        chunk = res.read(min(CHUNK, size - got[0]))
+                        if not chunk:
+                            raise ConnectionError("the file ended early")
+                        f.write(chunk)
+                        h.update(chunk)
+                        got[0] += len(chunk)
+                        on_bytes(len(chunk))
+            finally:
+                conn.close()
+
+        if size:
+            self._tries(dest.name.removesuffix(".part")[:80], once, halted)
+        else:
+            dest.touch()
         return h.hexdigest()
+
+    def give(self, order: str, rank: int, name: str, path: Path, on_bytes, halted) -> None:
+        """One file this machine's code wrote, to the first machine."""
+        size, digest = path.stat().st_size, sha256_of(path)
+
+        def once():
+            with path.open("rb") as f:
+                conn, res = self._send(300, "PUT", f"/cluster/output?order={order}&rank={rank}&name={quote(name, safe='/')}", f, size, digest)
+                conn.close()
+
+        self._tries(name[:80], once, halted)
+        on_bytes(size)
 
 
 class Member:
@@ -531,6 +879,7 @@ class Member:
         self.boot = secrets.token_hex(4)
         self.lock = threading.Lock()
         self.order: str | None = None
+        self.job: str | None = None  # the job its folder holds something of
         self.report: dict | None = None
         self.halt = threading.Event()
         self.group: int | None = None  # the process group of the last run
@@ -539,17 +888,21 @@ class Member:
 
     # ── the loop ────────────────────────────────────────────────────────────
 
+    def bases(self) -> list[str]:
+        """The base models it holds whole, by their folders' names."""
+        return [p.parent.name for p in self.models.root.glob("*/.state.json") if (read_json(p) or {}).get("state") == "ready"]
+
     def run(self) -> None:
         self._wipe()
-        heard, said = time.time(), None
+        heard, said = time.monotonic(), None
         while not self.over.is_set():
             with self.lock:
                 report = dict(self.report) if self.report else None
             busy = bool(report) and report["state"] == "working"
             try:
                 answer = self.head.next({"rank": self.place.rank, "boot": self.boot, "version": self.version, "gpus": self.gpus, "order": self.order, "report": report,
-                                         "freeGb": round(shutil.disk_usage(self.root).free / 1e9, 1)}, BUSY_S if busy else HOLD_S)
-                heard = time.time()
+                                         "freeGb": round(shutil.disk_usage(self.root).free / 1e9, 1), "bases": self.bases(), "net": net_bytes()}, BUSY_S if busy else HOLD_S)
+                heard = time.monotonic()
                 if said != "":
                     said = ""
                     print(f"[cluster] {machine(self.place.rank, self.place.machines)}: the first machine answers", flush=True)
@@ -558,7 +911,7 @@ class Member:
                 if words != said:
                     said = words
                     print(f"[cluster] the first machine does not answer: {words}", flush=True)
-                if time.time() - heard > QUIET_S and self.order is not None:
+                if time.monotonic() - heard > QUIET_S and self.order is not None:
                     # The first machine is gone, and the job with it.
                     self._take(None)
                 self.over.wait(2)
@@ -574,16 +927,20 @@ class Member:
                 self.report = {**(self.report or {}), "order": order, **fields}
 
     def _take(self, order: dict | None) -> None:
-        """The newest order: whatever ran for the one before it ends first."""
+        """The newest order: whatever ran for the one before it ends first,
+        and what is left of another job goes (its "clear" may have been
+        missed)."""
         self.halt.set()
         if self.thread is not None:
             self.thread.join()
         self.halt = threading.Event()
+        if order is None or order["job"] != self.job:
+            self._wipe()
         with self.lock:
             self.order = order["id"] if order else None
+            self.job = order["job"] if order else None
             self.report = {"order": order["id"], "state": "working"} if order else None
         if order is None:
-            self._wipe()
             self.thread = None
             return
         self.thread = threading.Thread(target=self._do, args=(order, self.halt), name=f"order-{order['id']}", daemon=True)
@@ -591,7 +948,7 @@ class Member:
 
     def _do(self, order: dict, halt: threading.Event) -> None:
         try:
-            {"base": self._base, "files": self._files, "run": self._run, "clear": lambda o, h: self._wipe()}[order["kind"]](order, halt)
+            {"base": self._base, "files": self._files, "run": self._run, "gather": self._give, "clear": lambda o, h: self._wipe()}[order["kind"]](order, halt)
             self._say(order["id"], state="done")
         except Exception as err:  # noqa: BLE001 - the first machine hears every failure in words
             self._say(order["id"], state="failed", words=_plain(err, WORDS_MAX) or type(err).__name__)
@@ -625,7 +982,7 @@ class Member:
         files = order["files"]
         total, got = sum(f["bytes"] for f in files), [0]
         free = shutil.disk_usage(self.root).free
-        if total + (1 << 30) > free:
+        if total + SPARE > free:
             raise ClusterError(f"the disk has {free / 1e9:.1f} GB free and the job's files are {total / 1e9:.1f} GB")
 
         def on_bytes(n: int) -> None:
@@ -639,6 +996,25 @@ class Member:
             if self.head.copy(order["id"], i, part, f["bytes"], on_bytes, halt.is_set) != f["sha256"]:
                 raise ClusterError(f"{dest.name[:80]} did not arrive as the first machine has it")
             os.replace(part, dest)
+
+    def _written(self, job: str) -> list[Path]:
+        """What the owner's code wrote to its OUTPUT_DIR here."""
+        out = self.root / "jobs" / job / "output"
+        return sorted(p for p in out.rglob("*") if p.is_file() and not p.is_symlink())
+
+    def _give(self, order: dict, halt: threading.Event) -> None:
+        out = self.root / "jobs" / order["job"] / "output"
+        files = self._written(order["job"])
+        total, got = sum(p.stat().st_size for p in files), [0]
+
+        def on_bytes(n: int) -> None:
+            got[0] += n
+            self._say(order["id"], got=got[0], of=total)
+
+        for p in files:
+            if halt.is_set():
+                raise ClusterError("stopped")
+            self.head.give(order["id"], self.place.rank, str(p.relative_to(out)), p, on_bytes, halt.is_set)
 
     def _own(self, value, root: str):
         """A job's settings with the first machine's folder read as this
@@ -663,16 +1039,19 @@ class Member:
         write_json(folder / "job.json", job)
         (folder / "output").mkdir(exist_ok=True)
         (folder / "data").mkdir(exist_ok=True)
-        each = len(self.gpus) or 1
+        each, here = len(self.gpus) or 1, self.place.among(order["who"])
         env = launch.env_of(job_id, job["goal"], folder, files_dir=self.root / "files", data_dir=folder / "data", api=self.api,
                             base_dir=job["base"]["path"] if job.get("base") else None, start_from=job.get("from"))
-        env.update(self.place.env(each))
+        env.update(here.env(each))
         if job["goal"] == "code":
             code = order["code"]
+            if order.get("grant"):
+                env["AGENTGATES_DATA_GRANT"] = order["grant"]
             cmd, cwd = ["bash", "-lc", code["run"]], launch.unpack_code(folder, self._inside(f"files/{code['file']}") if code.get("file") else None)
         else:
             job_json = str(folder / "job.json")
-            cmd, cwd = [*self.trainer, job_json] if self.trainer else launch.across(self.place, each, job_json), folder
+            launch.name_the_network(env, folder)
+            cmd, cwd = [*self.trainer, job_json] if self.trainer else launch.across(here, each, job_json), folder
         log = folder / "log.txt"
         with log.open("ab") as out:
             proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -683,6 +1062,8 @@ class Member:
         if proc.returncode != 0:
             self._say(order["id"], log=_tail(log))
             raise ClusterError(last_words(folder) or f"its processes ended with code {proc.returncode}")
+        if job["goal"] == "code":
+            self._say(order["id"], made=sum(p.stat().st_size for p in self._written(job_id)))
 
 
 def end(proc: subprocess.Popen, halt: threading.Event) -> None:
@@ -754,8 +1135,3 @@ def reason(theirs: str, own: str | None) -> str:
         return theirs
     return f"{own} ({theirs})" if FOLLOWS.search(theirs) else f"{theirs} (this machine: {own})"
 
-
-def order_in(path: str) -> tuple[str, str]:
-    """The order and the file's place a /cluster/file call names."""
-    query = parse_qs(urlsplit(path).query)
-    return (query.get("order") or [""])[0], (query.get("n") or [""])[0]

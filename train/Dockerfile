@@ -46,8 +46,11 @@ RUN pip uninstall -y spin && pip install --no-deps --require-hashes -r /opt/trai
 # base). Triton
 # builds some of its GPU kernels on the machine, and wants a C compiler; the
 # image holds no CUDA compiler, so vLLM serves with its own compiled kernels.
+# libibverbs, its cards' drivers and librdmacm: NCCL loads them when it
+# starts, and without them machines of a cluster talk over TCP, many times
+# slower, with no word of it.
 COPY engine.lock /opt/train/engine.lock
-RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libc6-dev libibverbs1 ibverbs-providers librdmacm1 && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv --without-pip /opt/engine \
  && python3 -m pip --python /opt/engine/bin/python3 install --no-deps --require-hashes -r /opt/train/engine.lock \
  && python3 -m pip --python /opt/engine/bin/python3 check

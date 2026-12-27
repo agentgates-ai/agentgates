@@ -39,6 +39,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -63,6 +64,8 @@ DEFAULTS = {
 
 # A warm-up of 3% rounds up to one whole step under this many steps.
 WARMUP_FROM_STEPS = 34
+# Under this many steps the owner is told they are few.
+FEW_STEPS = 10
 
 
 def say(line: str) -> None:
@@ -735,6 +738,7 @@ class Progress:
         self.metrics_path = job["metrics"]
         # The last of each number: the summary at the end names no reward.
         self.last: dict = {}
+        self.wrote = 0.0
 
     def callback(self):
         from transformers import TrainerCallback
@@ -742,6 +746,15 @@ class Progress:
         outer = self
 
         class _CB(TrainerCallback):
+            # A sign of life within a step and an evaluation: the door ends a
+            # job whose trainer says nothing for half an hour (door/jobs.py
+            # Steps), and a step of a large model can take minutes a row.
+            def on_substep_end(self, args, state, control, **kwargs):
+                outer.alive(state)
+
+            def on_prediction_step(self, args, state, control, **kwargs):
+                outer.alive(state)
+
             def on_log(self, args, state, control, logs=None, **kwargs):
                 if not state.is_world_process_zero:
                     return
@@ -759,12 +772,60 @@ class Progress:
                     if isinstance(logs.get(key), (int, float)) and math.isfinite(logs[key]):
                         progress["reward"] = round(float(logs[key]), 6)
                         break
-                tmp = outer.progress_path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(progress, f)
-                os.replace(tmp, outer.progress_path)
+                outer.write()
 
         return _CB()
+
+    def write(self) -> None:
+        tmp = self.progress_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.last, f)
+        os.replace(tmp, self.progress_path)
+        self.wrote = time.monotonic()
+
+    def alive(self, state) -> None:
+        if state.is_world_process_zero and time.monotonic() - self.wrote > 20:
+            self.last["alive"] = round(time.time())
+            self.write()
+
+
+def shared_steps(goal: str, s: dict, named: dict, processes: int) -> str | None:
+    """Several GPUs, a copy or a share on each, every one reading its own
+    rows: as many rows make a step as on one GPU where the settings name
+    none, so more GPUs train the same steps sooner. Left as they were, 144
+    GPUs trained 5,000 rows in 3 steps, which teach next to nothing (the
+    second model's review of Train your AI session 32, finding 6). What it
+    did, in words, or None."""
+    if processes < 2 or "grad_accum" in named:
+        return None
+    batch, accum = int(s["batch_size"]), int(s["grad_accum"])
+    rows = batch * accum
+    group = int(s.get("generations", 1)) if goal == "reward" else 1  # a prompt's answers stay on one GPU
+    if "batch_size" not in named:
+        batch = max(group, min(batch, -(-rows // processes // group) * group))
+    accum = max(1, rows // (batch * processes))
+    if (batch, accum) == (int(s["batch_size"]), int(s["grad_accum"])):
+        return None
+    s["batch_size"], s["grad_accum"] = batch, accum
+    made = batch * accum * processes
+    what = "answers" if goal == "reward" else "pairs" if goal == "prefer" else "rows"
+    return f"{made} {what} a step across {processes} GPUs ({batch} on each" + (f", {accum} times" if accum > 1 else "") + f"; one GPU makes a step of {rows})"
+
+
+def network_used(folder: str) -> str | None:
+    """Which network NCCL took between the machines, from what it wrote for
+    this process (NCCL_DEBUG_FILE, door/cluster.py): InfiniBand or RoCE by
+    its cards, or plain TCP, many times slower."""
+    for f in sorted(Path(folder).glob("nccl-*.txt")):
+        text = f.read_text("utf-8", "replace")
+        ib = re.search(r"NET/IB\s*:\s*Using (.{3,200})", text)
+        if ib:
+            cards = sorted(set(re.findall(r"\[\d+\]([\w.-]+):", ib.group(1))))
+            return f"InfiniBand or RoCE ({', '.join(cards[:8]) or 'its cards'})"
+        tcp = re.search(r"NET/Socket\s*:\s*Using (.{3,120})", text)
+        if tcp:
+            return f"TCP ({' '.join(tcp.group(1).split())[:80]})"
+    return None
 
 
 def weights_of(job: dict) -> str:
@@ -936,6 +997,17 @@ def main(job_path: str) -> None:
             whose = "Agentgates' own chat template for it" if reward_ours else "the model's own template"
             say(f"each prompt is asked as the user's turn, written by {whose} as it is served (thinking off)")
     rows_record = None
+    # (One process a GPU, on every machine of a cluster.)
+    shared = [False]
+
+    def share_the_step() -> None:
+        """Once the settings of one GPU's step are known: shared_steps."""
+        if not shared[0]:
+            shared[0] = True
+            did = shared_steps(goal, s, job.get("settings", {}), processes)
+            if did:
+                say(did)
+
     # At 4 bits, and with every weight trained, the GPU holds the weights and
     # a step of about this many tokens (the door's estimate, hub.py
     # token_bytes): a longer row is left out at 4 bits, or cut as its
@@ -1000,6 +1072,7 @@ def main(job_path: str) -> None:
         if did:
             say(f"{how} {did}")
         if tools:
+            share_the_step()
             # An agent's kept turns are few (tens to hundreds of answers):
             # passes enough for about sixty steps, five at most, unless the
             # settings say.
@@ -1037,8 +1110,10 @@ def main(job_path: str) -> None:
     # A short run with a warm-up spends its first step at a learning rate of
     # zero (a run of one step learns nothing): under 34 steps there is none,
     # unless the settings name one.
-    # (One process a GPU, on every machine of a cluster.)
+    share_the_step()
     steps = planned_steps(goal, len(train), s, max(processes, torch.cuda.device_count()))
+    if steps < FEW_STEPS and not {"max_steps", "epochs"} & set(job.get("settings", {})):
+        say(f"about {steps} steps in all, few for a model to learn much from: more rows, or more passes over them (\"epochs\"), make more")
     if "warmup" not in job.get("settings", {}) and steps < WARMUP_FROM_STEPS:
         s["warmup"] = 0.0
         say(f"about {steps} steps: no warm-up")
@@ -1184,6 +1259,11 @@ def main(job_path: str) -> None:
         say("its experts adapted, each layer's as one weight; the router left alone")
     loading.__exit__()
     memory_line("with the model loaded", loading.peak_kb)
+    if int(job.get("machines") or 1) > 1 and int(os.environ.get("RANK", "0") or 0) == 0:
+        used = network_used(str(Path(job["progress"]).parent))
+        cards = Path("/dev/infiniband").is_dir()
+        say(f"between the machines: {used or 'a network NCCL did not name'}"
+            + (": this machine has InfiniBand or RoCE cards and NCCL does not use them, so training is many times slower than it could be" if cards and used and used.startswith("TCP") else ""))
     started = time.time()
     result = trainer.train()
     memory_line("after training")

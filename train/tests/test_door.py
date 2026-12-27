@@ -1089,6 +1089,26 @@ class TrainerPlanTests(unittest.TestCase):
         cls.trainer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.trainer)
 
+    def test_many_gpus_train_the_steps_one_would(self):
+        # The second model's review of Train your AI session 32, finding 6:
+        # each GPU reads its own rows, so 144 of them trained 5,000 rows in 3
+        # steps where one trains 313.
+        steps = lambda goal, n, processes, named=None: (lambda s: (self.trainer.shared_steps(goal, s, named or {}, processes),
+                                                                   self.trainer.planned_steps(goal, n, s, processes), s["batch_size"], s["grad_accum"]))({**self.trainer.DEFAULTS[goal], "epochs": 1, **(named or {})})
+        one = steps("imitate", 5000, 1)
+        self.assertEqual(one, (None, 313, 2, 8))
+        self.assertEqual(steps("imitate", 5000, 2)[1:], (313, 2, 4))
+        self.assertEqual(steps("imitate", 5000, 8)[1:], (313, 2, 1))
+        words, n, batch, accum = steps("imitate", 5000, 16)
+        self.assertEqual((n, batch, accum), (313, 1, 1))
+        self.assertEqual(words, "16 rows a step across 16 GPUs (1 on each; one GPU makes a step of 16)")
+        self.assertEqual(steps("imitate", 5000, 144)[1:], (35, 1, 1))
+        # A prompt's answers stay together on one GPU.
+        self.assertEqual(steps("reward", 5000, 8)[2:], (8, 1))
+        # The settings' own word is kept.
+        self.assertEqual(steps("imitate", 5000, 8, {"grad_accum": 8})[0], None)
+        self.assertEqual(steps("prefer", 5000, 4, {"batch_size": 4})[2:], (4, 4))
+
     def test_a_step_reads_no_more_rows_than_the_gpu_holds_beside_the_weights(self):
         within = self.trainer.within_budget
         def after(goal, budget, bits=16, longest=None, **s):

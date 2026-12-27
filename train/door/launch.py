@@ -61,6 +61,13 @@ def unpack_code(folder: Path, src: Path | None) -> Path:
     return work
 
 
+def name_the_network(env: dict, folder: Path) -> None:
+    """NCCL writes beside the job which network it took between the machines
+    (trainer/run.py network_used reads it), unless the seller set its own."""
+    if "NCCL_DEBUG" not in env:
+        env.update({"NCCL_DEBUG": "INFO", "NCCL_DEBUG_SUBSYS": "INIT,NET", "NCCL_DEBUG_FILE": str(folder / "nccl-%p.txt")})
+
+
 def across(place, each: int, job_json: str) -> list[str]:
     """One machine's command for a job that runs on every machine of its
     cluster: `each` processes here, one a GPU, joined with the others at the

@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import hub
@@ -469,13 +469,27 @@ class Models:
                     dest.unlink(missing_ok=True)
                 raise ModelError(f"{f['name']} did not match its hash twice")
 
-            with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
-                for future in [pool.submit(one, f) for f in todo]:
-                    future.result()
-            # Every file, including the ones already on disk, checked once.
-            for f in m["files"]:
+            def held(f: dict) -> None:
+                # Already on the disk when the fetch began: checked once, as
+                # each file that came was when it came.
                 if not file_holds(folder / f["name"], f):
                     raise ModelError(f"{f['name']} does not match its hash")
+                with self.lock:
+                    self.progress[m["id"]] = self.progress.get(m["id"], 0) + 1  # it moves
+
+            here = [f for f in m["files"] if f not in todo]
+            # The first that fails ends the fetch: files not begun are dropped,
+            # never fetched for a model that will not come, and those under
+            # way are not waited for.
+            pool = ThreadPoolExecutor(max_workers=PARALLEL)
+            try:
+                asked = [*(pool.submit(one, f) for f in todo), *(pool.submit(held, f) for f in here)]
+                ended, _ = wait(asked, return_when=FIRST_EXCEPTION)
+                failed = next((a.exception() for a in ended if a.exception() is not None), None)
+                if failed is not None:
+                    raise failed
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
             write_json(state_path, {"state": "ready", "revision": m["revision"], "at": time.time()})
         except Exception as err:  # noqa: BLE001 - the state says it in words
             write_json(state_path, {"state": "failed", "error": str(err)[:300], "at": time.time()})

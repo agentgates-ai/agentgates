@@ -97,7 +97,9 @@ A model one GPU holds trains on one, or as a copy on each GPU of the machine, ea
 
 ### Several machines
 
-Plain machines started together on one private network, each running this image, train one job as one: a cluster. Their owner talks to the first machine alone. The others join it, fetch the base model themselves, copy the job's files from it, and run their share of the job's processes, one a GPU, joined by PyTorch's launcher. A copy on each GPU, a model spread across all of them and the owner's own code run on every machine; a job that trains on one GPU runs on the first. No job starts until every machine is here, with the same image and as many GPUs. A machine that fails, starts again, or is not heard from for a minute ends the job on all of them, in that machine's words. When a job ends, its rows and its model are deleted from every machine but the first; the base model stays for the next one.
+Plain machines started together on one private network, each running this image, train one job as one: a cluster. Their owner talks to the first machine alone. The others join it, fetch the base model themselves, copy the job's files from it, and run their share of the job's processes, one a GPU, joined by PyTorch's launcher. A copy on each GPU, a model spread across all of them and the owner's own code run on every machine; a job that trains on one GPU runs on the first. A job runs on every machine, or on as many as it names (`"machines": 3`): of those that are here, with the same image and the same GPUs, so one that is lost holds neither the others nor the first alone. Every disk is checked before anything starts. A machine that fails, starts again, is not heard from for a minute, or whose download stops moving ends the job on all of them, in that machine's words; so does a trainer that says nothing for half an hour. Across several GPUs as many rows make a step as on one (`grad_accum` is divided among them unless the settings name it), so more GPUs train the same steps sooner. When a job ends, its rows and its model are deleted from every machine but the first; the base model stays for the next one.
+
+The other machines call the first at a port of their own on their network (8471), never at the door its owner uses.
 
 | Setting | On | What it is |
 | --- | --- | --- |
@@ -106,9 +108,10 @@ Plain machines started together on one private network, each running this image,
 | `AGENTGATES_CLUSTER_RANK` | every machine | its number, the first one's 0 (or `NODE_RANK`) |
 | `AGENTGATES_CLUSTER_HEAD` | every machine | the first machine's address on their network (or `PRIMARY_ADDR`, `MASTER_ADDR`) |
 | `AGENTGATES_CLUSTER_PORT` | every machine | where the job's processes meet, 29500 |
+| `AGENTGATES_CLUSTER_DOOR` | every machine | the port where the first machine answers the others, 8471 |
 | `AGENTGATES_CLUSTER_PIN` | the others | the fingerprint of the first machine's https key, where they are not handed `AGENTGATES_DOOR_KEY` |
 
-The owner's own code runs on every machine with `NUM_NODES`, `NODE_RANK`, `GPUS_PER_NODE`, `MASTER_ADDR` and `MASTER_PORT` set, as in `torchrun --nnodes $NUM_NODES --nproc-per-node $GPUS_PER_NODE --node-rank $NODE_RANK --master-addr $MASTER_ADDR --master-port $MASTER_PORT train.py`. What it writes to `OUTPUT_DIR` is kept from the first machine (`NODE_RANK` 0) alone. `/health` says how many machines there are and how many are here.
+The owner's own code runs on every machine with `NUM_NODES`, `NODE_RANK`, `GPUS_PER_NODE`, `MASTER_ADDR` and `MASTER_PORT` set, as in `torchrun --nnodes $NUM_NODES --nproc-per-node $GPUS_PER_NODE --node-rank $NODE_RANK --master-addr $MASTER_ADDR --master-port $MASTER_PORT train.py`. What it writes to `OUTPUT_DIR` on any machine is in the job's outputs once it ends, however it ends: each file under its own name, or in `machine-2/` and so on where two wrote one of the same name. Where the first machine's disk has no room for it, the job says so (`notCopied`), it stays where it was written until another job starts, and `POST /jobs/<id>/gather` asks for it again. `/health` says how many machines there are and how many are here; `/status`, each of them, and why one was turned away.
 
 ## The goals
 

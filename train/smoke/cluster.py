@@ -13,9 +13,12 @@ they are sold. A third container, alone, trains the same jobs.
   same order: every weight of the two adapters agrees to rounding.
 - The owner's own code runs on both, and PyTorch joins them over their
   network by the settings the job is given.
-- The second machine answers nobody, and holds nothing of a job once it ends.
+- The second machine answers nobody, and holds nothing of a job once it ends;
+  what the owner's code wrote on it comes back to the first.
+- Strangers' silent connections, as many as the owner's door takes, end no job.
 - The second machine is killed while a job runs: the job ends on the first,
-  in words. Started again it joins again, and the next job runs on both.
+  in words, and the first goes on alone. Started again it joins again, and the
+  next job runs on both.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import array
 import hashlib
 import http.client
 import json
+import socket
 import ssl
 import subprocess
 import sys
@@ -52,6 +56,7 @@ x = torch.tensor([float(dist.get_rank() + 1)])
 dist.all_reduce(x)
 if dist.get_rank() == 0:
     open(os.path.join(os.environ["OUTPUT_DIR"], "sum.json"), "w").write(json.dumps({"sum": x.item(), "processes": dist.get_world_size(), "interface": os.environ.get("GLOO_SOCKET_IFNAME"), "nccl": os.environ.get("NCCL_SOCKET_IFNAME")}))
+open(os.path.join(os.environ["OUTPUT_DIR"], f"part-{dist.get_rank()}.txt"), "w").write("its part")
 dist.barrier()
 '''
 
@@ -224,13 +229,28 @@ def main() -> None:
         job = run_job("first", {"goal": "code", "name": "own", "code": {"file": "own.py", "run": run}})
         made = json.loads(call("first", "GET", f"/jobs/{job['id']}/outputs/sum.json", raw=True)[1])
         print(f"the owner's own code on both: {made}", flush=True)
+        kept = [o["name"] for o in call("first", "GET", f"/jobs/{job['id']}/outputs")[1]["outputs"]]
+        if kept != ["part-0.txt", "part-1.txt", "sum.json"]:
+            raise SystemExit(f"what each machine's code wrote did not come back: {kept}")
         if made["sum"] != 3.0 or made["processes"] != 2 or made["nccl"] != f"={made['interface']}" or not made["interface"]:
             raise SystemExit("the owner's own code did not run as one job on both machines")
 
         # The second machine answers nobody.
-        shut = docker("exec", "second", "python3", "-c", "import socket\nfor p in (8080, 8443):\n    s = socket.socket(); s.settimeout(2); print(p, s.connect_ex(('127.0.0.1', p)))")
+        shut = docker("exec", "second", "python3", "-c", "import socket\nfor p in (8080, 8443, 8471):\n    s = socket.socket(); s.settimeout(2); print(p, s.connect_ex(('127.0.0.1', p)))")
         if any(line.endswith(" 0") for line in shut.splitlines()):
             raise SystemExit(f"the second machine answers: {shut}")
+
+        # Strangers holding the owner's door, open to the internet, end nothing.
+        status, body = post("first", "/jobs", {"goal": "code", "name": "held", "code": {"run": "sleep 75"}})
+        assert status == 201, body
+        idle = [socket.create_connection(("127.0.0.1", PORTS["first"]), timeout=5) for _ in range(64)]
+        time.sleep(70)
+        for c in idle:
+            c.close()
+        job = ended("first", body["job"]["id"], 60)
+        print(f"sixty-four silent connections on the owner's door for 70 s: the job ended {job['state']}", flush=True)
+        if job["state"] != "done":
+            raise SystemExit(f"strangers' connections ended a job: {job['error']}")
 
         # It dies while a job runs; it comes back, and the next job runs.
         status, body = post("first", "/jobs", {"goal": "code", "name": "long", "code": {"run": "sleep 300"}})
@@ -242,6 +262,8 @@ def main() -> None:
         print(f"killed the second machine: the job ended {job['state']} after {time.time() - at:.0f} s: {job['error']}", flush=True)
         if job["state"] != "failed" or job["error"] != "machine 2 of 2 was not heard from for a minute":
             raise SystemExit("a machine's end did not end the job in its words")
+        # Without it, the first alone still works.
+        job = run_job("first", {"goal": "imitate", "base": base, "data": ["imitate.jsonl"], "name": "alone", "machines": 1, "settings": {**SETTINGS, "batch_size": 4, "max_steps": 1}})
         docker("start", "second")
         until(lambda: call("first", "GET", "/health")[1]["cluster"]["here"] == 2, 90, "the second machine did not join again")
         job = run_job("first", {"goal": "imitate", "base": base, "data": ["imitate.jsonl"], "name": "after", "settings": {**SETTINGS, "batch_size": 2, "max_steps": 1}})

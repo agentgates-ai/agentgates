@@ -24,6 +24,7 @@ them; the others start none, and do what the first asks."""
 
 import json
 import os
+import threading
 from pathlib import Path
 
 from . import attest, cluster
@@ -46,7 +47,7 @@ def member(place, handed: str | None, trainer: str | None, plain: bool) -> None:
     data = Path(os.environ.get("AGENTGATES_TRAIN_DATA", "/data"))
     print(f"[cluster] {cluster.machine(place.rank, place.machines)}, asking {place.head} what to do", flush=True)
     cluster.Member(
-        place, cluster.Head(place.key, place.head, int(os.environ.get("PORT", "8443" if pin else "8080")), pin), data,
+        place, cluster.Head(place.key, place.head, place.door, pin), data,
         Models(Path(os.environ.get("AGENTGATES_TRAIN_MODELS", str(HERE / "models.json"))), data / f"machine-{place.rank + 1}" / "models"),
         version=os.environ.get("AGENTGATES_TRAIN_VERSION", "dev"), gpus=read_gpus(),
         api=os.environ.get("AGENTGATES_API", "https://api.agentgates.ai"), trainer=json.loads(trainer) if trainer else None,
@@ -99,6 +100,10 @@ def main() -> None:
         # of the GPUs (it hands the container no GPU that did not pass).
         starter=attest.starter_info() if on_starter else None,
     )
+    if door.cluster is not None:
+        others = cluster.listen(door.cluster, tls)
+        threading.Thread(target=others.serve_forever, name="cluster", daemon=True).start()
+        print(f"[cluster] {cluster.machine(0, place.machines)}, the others are answered on port {place.door}", flush=True)
     port = int(os.environ.get("PORT", "8443" if own_https else "8080"))
     if tls is not None:
         # The proof names both keys: this machine's seal key and the https

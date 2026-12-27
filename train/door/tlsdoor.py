@@ -35,6 +35,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import os
+import socket
 import ssl
 import tempfile
 import threading
@@ -179,13 +180,16 @@ def make_door_key(name: str = "agentgates-door", handed: bytes | None = None) ->
     )
 
 
-class TlsDoorServer(ThreadingHTTPServer):
-    """The door's server with https ended here. Each connection's handshake
-    runs in its own thread, within HANDSHAKE_S."""
+class CappedServer(ThreadingHTTPServer):
+    """A server with https ended here (`context`; None: plain http, a test's)
+    that holds so many connections at once, and so many from one address.
+    Each connection's handshake runs in its own thread, within HANDSHAKE_S."""
 
     daemon_threads = True
 
-    def __init__(self, address, handler, context: ssl.SSLContext, max_connections: int = MAX_CONNECTIONS, max_per_address: int = MAX_PER_ADDRESS):
+    def __init__(self, address, handler, context: ssl.SSLContext | None, max_connections: int = MAX_CONNECTIONS, max_per_address: int = MAX_PER_ADDRESS):
+        if ":" in str(address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(address, handler)
         self.tls_context = context
         self.max_connections = max_connections
@@ -228,6 +232,9 @@ class TlsDoorServer(ThreadingHTTPServer):
             self._give(str(client_address[0]) if client_address else "")
 
     def finish_request(self, request, client_address):
+        if self.tls_context is None:
+            self.RequestHandlerClass(request, client_address, self)
+            return
         request.settimeout(HANDSHAKE_S)
         try:
             tls = self.tls_context.wrap_socket(request, server_side=True)
@@ -242,3 +249,10 @@ class TlsDoorServer(ThreadingHTTPServer):
                 tls.close()
             except OSError:
                 pass
+
+
+class TlsDoorServer(CappedServer):
+    """The door's server with https ended here."""
+
+    def __init__(self, address, handler, context: ssl.SSLContext, **room):
+        super().__init__(address, handler, context, **room)

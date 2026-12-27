@@ -116,8 +116,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agauth
-from .cluster import BODY_MAX as CLUSTER_BODY_MAX
-from .cluster import Cluster, ClusterError, order_in
+from .cluster import Cluster
 from .files import FileError, Files
 from .hub import HubError
 from .jobs import OWNER_CODE_WORDS, JobError, Jobs
@@ -363,7 +362,8 @@ class Door:
         self.jobs = Jobs(data_root / "jobs", self.models, self.files, api=self.api, grant=self.grant_header, gpus=self.gpus, trainer=trainer, version=version, sealed=self.sealed, owner=self.owner, gate=self.gate)
         self.serving = Serving(data_root, self.models, self.jobs, self.sealed, gpus=self.gpus, gate=self.gate, worker=server, version=version, rent=self.rent is not None, engine=engine)
         self.jobs.serving = self.serving.busy
-        # The first machine of a cluster (cluster.py): the others join it here.
+        # The first machine of a cluster (cluster.py): the others join it at a
+        # port of their own (cluster.listen), never at this door.
         self.cluster = Cluster(place, data_root, version) if place is not None else None
         self.jobs.cluster = self.cluster
         self.jobs.after_seal = lambda job_id, model, base: self.store_model(model, job=job_id, base=base, quiet=True)
@@ -877,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if self.headers.get("Transfer-Encoding"):
             raise JobError("send the body with a Content-Length", 411, "length_required")
-        if length > limit:
+        if not 0 <= length <= limit:
             raise JobError(f"the body is over {limit >> 20} MB", 413, "too_large")
         body = self.rfile.read(length) if length else b""
         self.body_read = True
@@ -919,8 +919,6 @@ class Handler(BaseHTTPRequestHandler):
                                  **({"cluster": self.door.cluster.health()} if self.door.cluster is not None else {})})
             return
         seg = [s for s in path.split("/") if s]
-        if seg[:1] == ["cluster"] and self.door.cluster is not None:
-            return self.cluster_route(method, seg)
         # On a machine that serves renters, the AI door asks the chat and
         # reads what is served; every other call is the owner's alone.
         door_ok = (method == "POST" and seg == ["v1", "chat", "completions"]) or (method == "GET" and seg == ["serve"])
@@ -997,6 +995,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, d.jobs.logs(job_id, start, limit))
                 if method == "POST" and seg[2:] == ["stop"]:
                     return self.send_json(200, {"job": d.jobs.stop(job_id)})
+                if method == "POST" and seg[2:] == ["gather"]:
+                    return self.send_json(202, {"job": d.jobs.gather(job_id)})
                 if method == "POST" and seg[2:] == ["seal"]:
                     return self.send_json(202, {"job": d.jobs.seal(job_id, self.json_of(self.read_json_body()))})
                 if method == "GET" and seg[2:] == ["outputs"]:
@@ -1020,33 +1020,6 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(404, str(err), "unknown_base")
         except ValueError:
             self.refuse(400, "a number in the query does not parse", "bad_query")
-
-    def cluster_route(self, method: str, seg: list[str]) -> None:
-        """The cluster's other machines, each call under the cluster's key,
-        never the owner's signature: what to do next, and the files of it."""
-        c = self.door.cluster
-        length = int(self.headers.get("Content-Length") or 0)
-        if self.headers.get("Transfer-Encoding") or length > CLUSTER_BODY_MAX:
-            return self.refuse(413, "a call of the cluster's is a short one", "too_large")
-        body = self.rfile.read(length) if length else b""
-        self.body_read = True
-        if not c.admits(method, self.path, self.headers.get("X-Cluster-Auth"), body):
-            return self.refuse(401, "this call does not carry this cluster's key", "not_this_cluster")
-        try:
-            if method == "POST" and seg == ["cluster", "next"]:
-                return self.send_json(200, c.next(self.json_of(body)))
-            if method == "GET" and seg == ["cluster", "file"]:
-                path, size = c.file(*order_in(self.path))
-                with path.open("rb") as f:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(size))
-                    self.end_headers()
-                    shutil.copyfileobj(f, self.wfile, 8 << 20)
-                return
-        except (ClusterError, JobError, OSError) as err:
-            return self.refuse(409, str(err), "cluster")
-        return self.refuse(404, "a cluster's calls: POST /cluster/next, GET /cluster/file", "not_found")
 
     @staticmethod
     def small_call(method: str, seg: list[str]) -> bool:
