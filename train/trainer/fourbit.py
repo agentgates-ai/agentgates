@@ -106,14 +106,20 @@ FORMATS = (FORMAT_BLOCK, FORMAT_LAYER)
 BLOCK_BYTES = 0.5 + 4 / BLOCKSIZE
 
 
-def pieces(experts: int, per: int) -> list[tuple[int, int]]:
-    """Runs of whole experts, `(first, last + 1)`, of at most MAX_VALUES
-    values each, `per` values an expert: the calls a tensor is made 4 bits
-    and read back in."""
+# A tensor larger than one call counts is read back in runs of about this
+# many values (1 GB at 16 bits), written into the one tensor it becomes: no
+# second copy of a layer's experts at 16 bits stands beside the first.
+READ_VALUES = 2**29
+
+
+def pieces(experts: int, per: int, most: int = MAX_VALUES) -> list[tuple[int, int]]:
+    """Runs of whole experts, `(first, last + 1)`, of at most `most`
+    (MAX_VALUES) values each, `per` values an expert: the calls a tensor is
+    made 4 bits and read back in."""
     if per % BLOCKSIZE:
         raise ValueError(f"one expert's tensor holds {per:,} values, not a whole number of blocks of {BLOCKSIZE}: its experts are not read at 4 bits")
     too_large(per)
-    k = max(1, MAX_VALUES // per)
+    k = max(1, most // per)
     return [(a, min(a + k, experts)) for a in range(0, experts, k)]
 
 
@@ -208,6 +214,9 @@ def set_four_bits(module, name: str, fmt: str) -> bool:
 # in the format install_alone() names.
 _ALONE: str | None = None
 _ALONE_INSTALLED = False
+# How many experts tensors were made 4 bits an expert at a time as they were
+# read (install_alone), said in the log.
+OPENED_ALONE = 0
 
 
 def install_alone(fmt: str) -> None:
@@ -222,21 +231,78 @@ def install_alone(fmt: str) -> None:
     load_one_at_a_time()
     if _ALONE_INSTALLED:
         return
+    import torch
+    from bitsandbytes.functional import QuantState
     from transformers import core_model_loading as loading
 
-    plain_set = loading.set_param_for_module
+    plain_set, plain_convert = loading.set_param_for_module, loading.WeightConverter.convert
+
+    def held_by(model, target_name: str):
+        module_path, _, name = target_name.rpartition(".")
+        try:
+            return (model.get_submodule(module_path) if module_path else model), name
+        except AttributeError:
+            return None, name
+
+    def convert(self, layer_name, model=None, config=None, hf_quantizer=None, loading_info=None):
+        """A layer's experts kept one tensor an expert in the model's files,
+        joined by transformers into one a projection: each expert opened and
+        made 4 bits before the next is read. Joined first, a layer's experts
+        stood twice on the GPU at 16 bits (19 GB for GLM-5.3 Flash) among the
+        layers already there, and the load of a model of 321 billion
+        parameters on four 96 GB cards ran out of memory (Train your AI
+        session 32). In the "block" format an expert made 4 bits alone holds
+        the bytes it holds in the whole tensor."""
+        global OPENED_ALONE
+
+        def plain():
+            return plain_convert(self, layer_name, model=model, config=config, hf_quantizer=hf_quantizer, loading_info=loading_info)
+
+        module, name = held_by(model, layer_name) if _ALONE == FORMAT_BLOCK and model is not None else (None, "")
+        if module is None or not is_expert_param(module, name) or self.quantization_operation is not None:
+            return plain()
+        experts, files = int(getattr(module, name).shape[0]), dict(self.collected_tensors)
+        if experts < 2 or not files or any(len(v) != experts for v in files.values()):
+            return plain()
+        codes, scales, state, said, shape = [], [], None, None, ()
+        for e in range(experts):
+            self.collected_tensors = {k: [v[e]] for k, v in files.items()}
+            opened = plain()
+            if len(opened) != 1:
+                raise ValueError(f"{layer_name}: one expert opened as {len(opened)} tensors")
+            ((said, tensor),) = opened.items()
+            tensor = tensor[0] if isinstance(tensor, list) else tensor
+            if tensor.dim() != 3 or tensor.shape[0] != 1:
+                raise ValueError(f"{layer_name}: one expert opened as a tensor of {list(tensor.shape)}")
+            shape = tuple(tensor.shape[1:])
+            packed, state = quantize_blocks(tensor.to(torch.bfloat16).contiguous())
+            codes.append(packed.reshape(-1))
+            scales.append(state.absmax)
+        OPENED_ALONE += 1
+        whole = QuantState(absmax=torch.cat(scales), shape=torch.Size((experts, *shape)), code=state.code, blocksize=BLOCKSIZE, quant_type=QUANT_TYPE, dtype=state.dtype)
+        return {said: held_at_4_bits(torch.cat(codes).reshape(-1, 1), whole)}
 
     def set_param_for_module(model, target_name, param_value, loading_info, hf_quantizer):
+        module, name = held_by(model, target_name) if _ALONE else (None, "")
+        if module is not None and is_quantized(param_value) and is_expert_param(module, name):
+            # Made 4 bits as it was read (convert, above): set as
+            # transformers sets a tensor, its shape the one it stands for.
+            loading_info.missing_keys.discard(target_name)
+            have, want = tuple(param_value.quant_state.shape), tuple(getattr(module, name).shape)
+            if have != want:
+                loading_info.mismatched_keys.add((target_name, have, want))
+                return None
+            param_value._is_hf_initialized = True
+            module._parameters[name] = param_value
+            return None
         result = plain_set(model, target_name, param_value, loading_info, hf_quantizer)
-        if _ALONE:
-            module_path, _, name = target_name.rpartition(".")
-            try:
-                module = model.get_submodule(module_path) if module_path else model
-            except AttributeError:
-                return result
-            set_four_bits(module, name, _ALONE)
+        if module is not None and set_four_bits(module, name, _ALONE):
+            # transformers keeps the tensor it set until the next one is
+            # open: its 16 bits are let go now.
+            param_value.data = param_value.data.new_empty(0)
         return result
 
+    loading.WeightConverter.convert = convert
     loading.set_param_for_module = set_param_for_module
     _ALONE_INSTALLED = True
 
@@ -302,9 +368,11 @@ def count_experts_at_four_bits() -> None:
 
 def alone_device_map(model_path, gpu_bytes: list[int]) -> dict:
     """Where each part of a model loaded "experts alone" goes, across GPUs of
-    `gpu_bytes` usable bytes each: whole layers, filled in order, its experts
-    counted at 4 bits (BLOCK_BYTES a value) and every other weight at its
-    16 bits. Built from the model made empty on no device."""
+    `gpu_bytes` usable bytes each: whole layers in order, shared as evenly as
+    whole layers go, its experts counted at 4 bits (BLOCK_BYTES a value) and
+    every other weight at its 16 bits. Built from the model made empty on no
+    device. (Filled one after the other, the first cards had no room left to
+    open a layer or read a long chat while the last stood empty.)"""
     import torch
     import transformers
     from accelerate import infer_auto_device_map
@@ -328,17 +396,32 @@ def alone_device_map(model_path, gpu_bytes: list[int]) -> dict:
     for m in model.modules():
         if isinstance(m, transformers.PreTrainedModel):
             no_split |= set(getattr(m, "_no_split_modules", None) or [])
-    placed = infer_auto_device_map(model, max_memory={i: int(b) for i, b in enumerate(gpu_bytes)}, no_split_module_classes=sorted(no_split))
-    off = sorted({str(v) for v in placed.values() if not isinstance(v, int)})
-    if off:
-        raise ValueError(f"the model at 4 bits (its experts) does not fit this machine's GPUs: parts would go to {', '.join(off)}")
+
+    def across(most: float) -> dict:
+        return infer_auto_device_map(model, max_memory={i: int(min(b, most)) for i, b in enumerate(gpu_bytes)}, no_split_module_classes=sorted(no_split))
+
+    def off(placed: dict) -> list[str]:
+        return sorted({str(v) for v in placed.values() if not isinstance(v, int)})
+
+    placed = across(max(gpu_bytes))
+    if off(placed):
+        raise ValueError(f"the model at 4 bits (its experts) does not fit this machine's GPUs: parts would go to {', '.join(off(placed))}")
+    # The least each GPU can be held to with every layer still on one.
+    low, high = 0.0, float(max(gpu_bytes))
+    for _ in range(9):
+        middle = (low + high) / 2
+        tried = across(middle)
+        if off(tried):
+            low = middle
+        else:
+            placed, high = tried, middle
     return placed
 
 
 def experts_read_back_bytes(model_path) -> int:
     """The GPU memory one layer's experts take read back to 16 bits as they
-    compute (every expert of the layer): kept free on each GPU beside the
-    layers it holds."""
+    compute (every expert of the layer, and the run being read: READ_VALUES):
+    kept free on each GPU beside the layers it holds."""
     import json
     from pathlib import Path
 
@@ -347,7 +430,7 @@ def experts_read_back_bytes(model_path) -> int:
     experts = next((int(text[k]) for k in EXPERT_KEYS if isinstance(text.get(k), (int, float)) and not isinstance(text.get(k), bool) and text[k] > 1), 0)
     width = next((int(text[k]) for k in ("moe_intermediate_size", "expert_intermediate_size", "intermediate_size") if isinstance(text.get(k), int) and text[k] > 0), 0)
     hidden = int(text.get("hidden_size") or 0)
-    return 3 * experts * width * hidden * 2
+    return 3 * experts * width * hidden * 2 + (2 * READ_VALUES if 2 * experts * width * hidden > MAX_VALUES else 0)
 
 
 def dequantized(p, dtype):
@@ -369,12 +452,32 @@ def dequantized(p, dtype):
     shape = tuple(state.shape)
     per = values // shape[0]
     codes, scales = p.data.reshape(-1), state.absmax
-    out = []
-    for a, b in pieces(shape[0], per):
+    out = torch.empty(shape, dtype=dtype, device=p.data.device)
+    for a, b in pieces(shape[0], per, READ_VALUES):
         part = QuantState(absmax=scales[a * per // BLOCKSIZE:b * per // BLOCKSIZE], shape=(b - a, *shape[1:]), code=state.code, blocksize=state.blocksize,
                           quant_type=state.quant_type, dtype=state.dtype)
-        out.append(dequantize_4bit(codes[a * per // 2:b * per // 2].reshape(-1, 1), part).to(dtype))
-    return torch.cat(out)
+        out[a:b] = dequantize_4bit(codes[a * per // 2:b * per // 2].reshape(-1, 1), part)
+    return out
+
+
+def dequantized_experts(p, chosen, dtype):
+    """The experts numbered `chosen` (a 1-D tensor of their numbers) of a
+    parameter held in the "block" format, read back to `dtype`, `[chosen,
+    ...]`: each block keeps its own scale, so an expert read alone holds the
+    values it holds in the whole tensor."""
+    import torch
+    from bitsandbytes.functional import QuantState, dequantize_4bit
+
+    state = p.quant_state
+    shape = tuple(state.shape)
+    per = int(p.data.numel()) * 2 // shape[0]
+    codes, scales = p.data.reshape(shape[0], -1), state.absmax.reshape(shape[0], -1)
+    out = torch.empty((len(chosen), *shape[1:]), dtype=dtype, device=p.data.device)
+    for a, b in pieces(len(chosen), per, READ_VALUES):
+        part = QuantState(absmax=scales[chosen[a:b]].reshape(-1), shape=(b - a, *shape[1:]), code=state.code, blocksize=state.blocksize,
+                          quant_type=state.quant_type, dtype=state.dtype)
+        out[a:b] = dequantize_4bit(codes[chosen[a:b]].reshape(-1, 1), part)
+    return out
 
 
 class _Read:
@@ -392,15 +495,46 @@ class _Read:
         return getattr(self.__dict__["_module"], name)
 
 
+# While a model answers, a layer reads back only the experts its words go to.
+# A word goes to a few (8 of GLM-5.3 Flash's 288 a layer), and reading them
+# all back took 14.5 GB a layer for each word written.
+READ_CHOSEN = True
+
+
+def experts_chosen(module, held: list[str], top_k_index):
+    """The numbers of the experts a call's words go to, in order, when only
+    those are read back; None when the layer's experts are read whole: while
+    it trains (transformers' own computation, as before), with its experts
+    cut across GPUs, held in another format, with a bias or a norm of their
+    own looked up by their numbers, or when the words go to more than half of
+    them."""
+    import torch
+
+    if not READ_CHOSEN or torch.is_grad_enabled() or any(getattr(module, flag, False) for flag in ("_is_expert_parallel", "has_bias", "has_post_expert_norm")):
+        return None
+    if not held or any(getattr(module, n, None) is not None and format_of(getattr(module, n)) != FORMAT_BLOCK for n in EXPERT_PARAMS):
+        return None
+    chosen = torch.unique(top_k_index)
+    return chosen if 2 * int(chosen.numel()) <= int(module.num_experts) else None
+
+
 def experts_forward(self, hidden_states, top_k_index, top_k_weights):
     """transformers' grouped computation of a layer's experts (the one it
     picks for these classes when nothing is asked), on the layer's experts
-    read back from 4 bits for this call alone."""
+    read back from 4 bits for this call alone: all of them, or while it
+    answers those its words go to (experts_chosen), each given its place
+    among them."""
+    import torch
     from transformers.integrations.moe import grouped_mm_experts_forward
 
-    weights = {name: dequantized(getattr(self, name), hidden_states.dtype)
-               for name in EXPERT_PARAMS if getattr(self, name, None) is not None and is_quantized(getattr(self, name))}
-    return grouped_mm_experts_forward(_Read(self, weights), hidden_states, top_k_index, top_k_weights)
+    held = [name for name in EXPERT_PARAMS if getattr(self, name, None) is not None and is_quantized(getattr(self, name))]
+    chosen = experts_chosen(self, held, top_k_index)
+    if chosen is None:
+        weights = {name: dequantized(getattr(self, name), hidden_states.dtype) for name in held}
+        return grouped_mm_experts_forward(_Read(self, weights), hidden_states, top_k_index, top_k_weights)
+    weights = {name: dequantized_experts(getattr(self, name), chosen, hidden_states.dtype) for name in held}
+    return grouped_mm_experts_forward(_Read(self, {**weights, "num_experts": int(chosen.numel())}), hidden_states,
+                                      torch.searchsorted(chosen, top_k_index.contiguous()), top_k_weights)
 
 
 _INSTALLED = False

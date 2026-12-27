@@ -1564,6 +1564,39 @@ class DoorTests(DoorCase):
         log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
         self.assertIn("its weights are read at 4 bits to train an adapter on one GPU, about 6.0 GB", log)
 
+    def test_the_check_says_when_a_machine_cannot_answer_with_what_it_trains(self):
+        # Train your AI session 32: a model spread at 4 bits is trained on
+        # cards that cannot answer with it (a layer's experts are read back
+        # whole on one GPU to answer, and cut across all of them to train),
+        # and the owner reads it before the job starts, not after it ends.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0].update(params=1_598_839_674_782, weights_bytes=864_720_000_000, layers=61, vocab=129280, moe=True, model_type="deepseek_v4",
+                                    experts=384, expert_width=3072, hidden=7168, moe_layers=61, architecture="DeepseekV4ForCausalLM", quantized="fp8",
+                                    heads=128, index_heads=64, streams=4)
+        catalog["models"][0].pop("fits", None)
+        self.door.models.catalog = catalog
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"]}
+
+        def note(gpu: str, gb: int, n: int, settings: dict | None = None):
+            self.door.jobs.gpus = [{"name": gpu, "memoryGb": gb}] * n
+            status, body = self.post_json("/jobs/check", {**spec, **({"settings": settings} if settings else {})})
+            self.assertEqual(status, 200, body)
+            return body["job"].get("note")
+
+        self.assertEqual(note("NVIDIA H200", 141, 16), "toy-1b: this machine trains it and cannot answer with it: answering takes about 144 GB on each of its 16 GPUs, which hold 141. "
+                                                       "The trained adapter is yours to download and serve on larger GPUs")
+        self.assertIsNone(note("NVIDIA B300", 268, 8))
+        # At 16 bits this model's adapter has no serving process here.
+        at_16 = note("NVIDIA B300", 268, 16)
+        self.assertIn("an adapter trained on toy-1b at 16 bits is not served on this machine", at_16)
+        self.assertTrue(at_16.endswith('; trained with its experts at 4 bits ("bits": 4) it is served here'), at_16)
+        self.assertIsNone(note("NVIDIA B300", 268, 16, {"bits": 4}))
+        # In the job's log too, and nothing for a model one GPU holds.
+        self.door.jobs.gpus = [{"name": "NVIDIA H200", "memoryGb": 141}] * 16
+        job = self.wait_state(self.post_json("/jobs", spec)[1]["job"]["id"])
+        self.assertIn("this machine trains it and cannot answer with it", (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text())
+
     def test_a_mixture_trains_at_4_bits_across_gpus_its_experts_alone(self):
         # Train your AI session 30: Qwen3.6 35B-A3B on two 24 GB cards. One
         # does not hold it at 4 bits; two do with its experts alone at 4 bits

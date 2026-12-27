@@ -40,10 +40,15 @@ and glm5 on four too (one expert each), it passes when:
    (server/serve.py load_model: its experts alone at 4 bits, made as they
    load, every other weight at 16 bits, 8-bit blocks opened as the trainer
    opens them), the model holds the reference's experts byte for byte, no
-   4-bit linear layer, and answers exactly as the reference;
+   4-bit linear layer, and answers exactly as the reference; experts its
+   files keep one at a time were opened and made 4 bits one at a time; and
+   on one word at a time, where a layer reads back only the experts the word
+   goes to, it answers exactly as when it reads them all;
 6. the serving process's placement across GPUs (trainer/fourbit.py
    alone_device_map, on no device here) counts the experts at 4 bits: the
-   model goes on two GPUs that hold 75% of it each, on none that hold 10%;
+   model goes on two GPUs that hold 75% of it each, on none that hold 10%,
+   and on two that each hold all of it, it is shared: neither holds more
+   than half of it and its largest layer;
 7. transformers' reserve of each GPU's memory before loading counts the
    experts at 4 bits (fourbit.count_experts_at_four_bits).
 """
@@ -247,12 +252,32 @@ def serve_worker(folder: str, out_file: str) -> None:
     model.requires_grad_(False)
     for row in range(len(cs.TOKENS)):
         own[f"__logits__@{row}"] = cs.forward(model, row).contiguous()
+    # One word at a time: the experts it goes to, read alone, against all.
+    reads, plain_read = [], served_fourbit.dequantized_experts
+
+    def counted(p, chosen, dtype):
+        reads.append(int(chosen.numel()))
+        return plain_read(p, chosen, dtype)
+
+    served_fourbit.dequantized_experts = counted
+    words = sorted({t for row in cs.TOKENS for t in row})
+    same = True
+    for word in words:
+        said_by = []
+        for chosen_alone in (True, False):
+            served_fourbit.READ_CHOSEN = chosen_alone
+            with torch.no_grad():
+                said_by.append(model(input_ids=torch.tensor([[word]]), use_cache=False).logits)
+        same = same and torch.equal(*said_by)
+    served_fourbit.READ_CHOSEN = True
+    said.update(openedAlone=served_fourbit.OPENED_ALONE, wordsAlone=len(words), readsOfChosen=len(reads), chosenAtMost=max(reads, default=0), sameWordAlone=bool(same))
     save_file(own, out_file)
     Path(out_file + ".json").write_text(json.dumps(said))
 
 
-def serve_load(folder: Path, work: Path, whole: dict) -> dict:
-    """5: the serving process's loading, against the reference."""
+def serve_load(folder: Path, work: Path, whole: dict, one_by_one: bool) -> dict:
+    """5: the serving process's loading, against the reference
+    (`one_by_one`: the model's files keep its experts one at a time)."""
     import torch
     from safetensors.torch import load_file
 
@@ -269,7 +294,9 @@ def serve_load(folder: Path, work: Path, whole: dict) -> dict:
     answers = [k for k in whole if k.startswith("__logits__@")]
     same_answers = all(k in have and torch.equal(have[k], whole[k]) for k in answers)
     ok = (not differ and said.get("oneAtATime") and said.get("expertsHeld") and said.get("expertsAt4Bits") == said.get("expertsHeld") and said.get("linear4bit") == 0
-          and bool(answers) and same_answers)
+          and bool(answers) and same_answers
+          and said.get("openedAlone") == (said.get("expertsHeld") if one_by_one else 0)
+          and said.get("sameWordAlone") and said.get("readsOfChosen", 0) > 0)
     return {"ok": bool(ok), **said, "expertsDiffer": differ[:6], "answersCompared": len(answers), "sameAnswers": same_answers}
 
 
@@ -295,12 +322,24 @@ def placement(folder: Path) -> dict:
         out["onTwo"] = sorted({str(v) for v in placed.values()})
     except ValueError as err:
         out["onTwo"] = f"refused: {str(err)[:200]}"
+    # Shared: neither of two GPUs that hold it all has more than half of it
+    # and its largest layer.
+    placed = fourbit.alone_device_map(folder, [int(size * 2), int(size * 2)])
+    held, largest = {}, 0
+    for where, gpu in placed.items():
+        part = sum(p.numel() * (fourbit.BLOCK_BYTES if fourbit.is_expert_param(m, n) else 2)
+                   for m in (model.get_submodule(where) if where else model).modules() for n, p in m.named_parameters(recurse=False))
+        held[gpu] = held.get(gpu, 0) + part
+        largest = max(largest, part)
+    out["shared"] = {str(k): int(v) for k, v in sorted(held.items())}
+    out["largestPart"] = int(largest)
+    shared = len(held) == 2 and max(held.values()) <= size / 2 + largest * 1.01
     try:
         fourbit.alone_device_map(folder, [int(size * 0.1), int(size * 0.1)])
         out["onSmall"] = "placed"
     except ValueError:
         out["onSmall"] = "refused"
-    out["ok"] = out["onTwo"] == ["0", "1"] and out["onSmall"] == "refused"
+    out["ok"] = out["onTwo"] == ["0", "1"] and out["onSmall"] == "refused" and shared
     return out
 
 
@@ -434,7 +473,7 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
     whole, said = reference(folder)
     result["reference"] = said
     ok = said["exactReadBack"] and said["experts"] > 0
-    result["served"] = serve_load(folder, work, whole)
+    result["served"] = serve_load(folder, work, whole, kind != "qwen35-fused")
     result["placement"] = placement(folder)
     result["warmup"] = warmup_count(folder)
     ok = ok and result["served"]["ok"] and result["placement"]["ok"] and result["warmup"]["ok"]

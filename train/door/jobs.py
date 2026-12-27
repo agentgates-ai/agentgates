@@ -473,14 +473,22 @@ class Jobs:
             **({"note": note} if (note := self._served_note(base, entry, parallel) if goal != "code" else None) else {}),
         }
 
-    @staticmethod
-    def _served_note(base: str, entry: dict | None, parallel: dict | None) -> str | None:
-        """What the owner is told before they pay or start: a model whose
-        trained adapter this machine cannot answer with."""
-        if entry is None or entry.get("model_type") not in hub.SERVED_AT_4_BITS_ALONE or not parallel or parallel.get("bits") == 4:
+    def _served_note(self, base: str, entry: dict | None, parallel: dict | None) -> str | None:
+        """What the owner is told before they pay or start: a model this
+        machine trains and does not answer with (on several machines the
+        first one answers, alone)."""
+        if entry is None or not parallel or not self.gpus:
             return None
-        return (f"an adapter trained on {base} at 16 bits is not served on this machine: the serving engine names this model's layers otherwise. It is yours to "
-                'download and serve elsewhere; trained with its experts at 4 bits ("bits": 4) it is served here')
+        here = [float(g.get("memoryGb") or 0) for g in self.gpus]
+        if entry.get("model_type") in hub.SERVED_AT_4_BITS_ALONE and parallel.get("bits") != 4:
+            at_4 = hub.answer_problem(entry, {"parallel": "shard", "bits": 4}, here) is None
+            return (f"an adapter trained on {base} at 16 bits is not served on this machine: the serving engine names this model's layers otherwise. It is yours to "
+                    "download and serve elsewhere" + ('; trained with its experts at 4 bits ("bits": 4) it is served here' if at_4 else ""))
+        problem = hub.answer_problem(entry, parallel, here)
+        if problem is None:
+            return None
+        who = "this machine trains it and cannot answer with it" if self.cluster is None else "these machines train it, and the first one, which answers alone, cannot"
+        return f"{base}: {who}: {problem}. The trained adapter is yours to download and serve on larger GPUs"
 
     def _parallel_for(self, base: str, entry: dict, settings: dict, goal: str | None = None, who: list[int] | None = None) -> dict:
         """How the model trains on this machine's GPUs (door/hub.py
@@ -915,6 +923,8 @@ class Jobs:
                 elif plan.get("tokens") and plan.get("parallel") != "shard":
                     where = "each GPU, a copy on each" if plan.get("gpus") != 1 else "the GPU" if len(self.gpus) == 1 else f"the first of its {len(self.gpus)} GPUs (a copy on each would not fit)"
                     self._log(job_id, f"every weight is trained, about {plan.get('perGpuGb')} GB on {where} (an estimate), with room for about {plan['tokens']} tokens a step")
+                if job.get("note"):
+                    self._log(job_id, job["note"])
                 last = {"t": 0.0}
 
                 def progress(s: dict) -> None:

@@ -120,9 +120,11 @@ def opened_config(config):
 
 def alone_device_map(weights) -> dict:
     """Where a model held "experts alone" goes across the machine's GPUs
-    (trainer/fourbit.py alone_device_map): whole layers in order, each GPU
-    keeping free one layer's experts read back to 16 bits and room for a
-    chat beside the layers it holds."""
+    (trainer/fourbit.py alone_device_map): whole layers in order, shared as
+    evenly as they go, each GPU keeping free one layer's experts read back
+    to 16 bits and room for a chat beside the layers it holds (the door says
+    before a job starts when a machine cannot: door/hub.py
+    answer_problem)."""
     import torch
 
     back = fourbit.experts_read_back_bytes(weights)
@@ -131,7 +133,7 @@ def alone_device_map(weights) -> dict:
         free, _ = torch.cuda.mem_get_info(i)
         usable.append(max(0, int(free * 0.9) - back - (2 << 30)))
     placed = fourbit.alone_device_map(weights, usable)
-    say(f"its layers across {len(set(placed.values()))} of {len(usable)} GPUs, its experts at 4 bits, every other weight at 16")
+    say(f"its layers shared across {len(set(placed.values()))} of {len(usable)} GPUs, its experts at 4 bits, every other weight at 16")
     return placed
 
 
@@ -210,7 +212,7 @@ def load_model(spec: dict, weights: str, config, cls, cuda: bool, safe: dict):
         elif at4 != held:
             raise RuntimeError(f"{at4} of the model's {held} experts tensors were read at 4 bits")
         else:
-            say(f"its experts read at 4 bits as the trainer reads them: {held} tensors")
+            say(f"its experts read at 4 bits as the trainer reads them: {held} tensors" + (f", {fourbit.OPENED_ALONE} of them an expert at a time" if fourbit.OPENED_ALONE else ""))
     return model
 
 

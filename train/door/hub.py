@@ -404,6 +404,55 @@ def experts_whole(entry: dict, gpus: int) -> bool:
 # review of Train your AI session 32, finding 3). Trained with its experts at
 # 4 bits, transformers serves it.
 SERVED_AT_4_BITS_ALONE = ("deepseek_v4",)
+# What answering holds on each GPU beside a model's layers (server/serve.py
+# alone_device_map): a tenth of the GPU and 2 GiB for chats. The engine
+# holds the weights in nine tenths of each GPU with room for chats beside
+# them (server/engine.py GPU_SHARE), transformers the whole model and a
+# tenth more (door/serving.py SERVE_ROOM).
+ANSWER_SHARE, ANSWER_ROOM = 0.9, 2 * 2**30
+ENGINE_SHARE, ENGINE_GPUS = 0.85, (1, 2, 4, 8)
+WHOLE_ROOM = 1.1
+
+
+def answer_need(entry: dict, gpus: int, bits: int | None = None) -> float | None:
+    """The GPU memory each of one machine's `gpus` GPUs needs to answer with
+    this model once it is trained spread. Trained with its experts alone at 4
+    bits (`bits` 4, server/serve.py): its share of the layers, one layer more
+    where they do not divide evenly, one layer's experts read back to 16 bits
+    as they compute, and room for a chat. At 16 bits: the least of the
+    engine's, which reads a checkpoint as its files keep it (one kept at 8
+    bits stays at 8) across 1, 2, 4 or 8 GPUs, and transformers', at 16 bits
+    or at 4. None when the entry does not say enough."""
+    if gpus < 1:
+        return None
+    if bits == 4:
+        layer, layers = experts_layer_values(entry), entry.get("layers")
+        if layer is None or experts_values(entry) is None or not isinstance(layers, int) or layers < 1:
+            return None
+        held = alone_bytes(entry)
+        return (held / gpus + (held / layers if gpus > 1 else 0) + 2 * layer + ANSWER_ROOM) / ANSWER_SHARE
+    needs = [(train_bytes(entry) if four_bit_problem(entry) else four_bit_bytes(entry)) * WHOLE_ROOM / gpus]
+    support, files = support_of(entry.get("architecture")), int(entry.get("weights_bytes") or entry.get("bytes") or 0)
+    if support["engine"] and support["engineAdapters"] and files:
+        heads = entry.get("heads")
+        across = max(t for t in ENGINE_GPUS if t <= gpus and (not isinstance(heads, int) or heads < 1 or heads % t == 0))
+        needs.append(files / across / ENGINE_SHARE)
+    return min(needs) or None
+
+
+def answer_problem(entry: dict, parallel: dict | None, gpus: list[float]) -> str | None:
+    """Why a machine of `gpus` (GB each) does not hold the model to answer
+    with it once it is trained spread as `parallel` says, or None. Several
+    machines train on all their GPUs, and the first one answers on its own
+    alone; a model trained at 4 bits answers with a layer's experts at 16
+    bits on one GPU, which training cuts across them all."""
+    if not gpus or (parallel or {}).get("parallel") != "shard":
+        return None
+    n, each = len(gpus), min(gpus)
+    need = answer_need(entry, n, parallel.get("bits"))
+    if not each or need is None or need <= each * 1e9:
+        return None
+    return f"answering takes about {need / 1e9:.0f} GB on {'its GPU, which holds' if n == 1 else f'each of its {n} GPUs, which hold'} {each:.0f}"
 
 
 def experts_left(entry: dict) -> bool:

@@ -342,9 +342,11 @@ class HubTests(unittest.TestCase):
     # The largest mixtures as their repositories' config.json and headers give
     # them (Hugging Face, 2026-12-26).
     GLM53 = {"params": 753_329_940_480, "layers": 78, "moe": True, "experts": 256, "expert_width": 2048, "hidden": 6144, "vocab": 154880, "moe_layers": 75,
-             "model_type": "glm_moe_dsa", "architecture": "GlmMoeDsaForCausalLM", "quantized": "fp8", "heads": 64, "index_heads": 32, "streams": 1}
+             "model_type": "glm_moe_dsa", "architecture": "GlmMoeDsaForCausalLM", "quantized": "fp8", "heads": 64, "index_heads": 32, "streams": 1,
+             "weights_bytes": 755_632_050_320}
     V4_PRO = {"params": 1_598_839_674_782, "layers": 61, "moe": True, "experts": 384, "expert_width": 3072, "hidden": 7168, "vocab": 129280, "moe_layers": 61,
-              "model_type": "deepseek_v4", "architecture": "DeepseekV4ForCausalLM", "quantized": "fp8", "heads": 128, "index_heads": 64, "streams": 4}
+              "model_type": "deepseek_v4", "architecture": "DeepseekV4ForCausalLM", "quantized": "fp8", "heads": 128, "index_heads": 64, "streams": 4,
+              "weights_bytes": 864_720_000_000}
 
     def test_the_largest_mixtures_across_a_machine_or_a_cluster(self):
         # Train your AI session 32. GLM-5.3's experts, which one GPU's
@@ -399,6 +401,30 @@ class HubTests(unittest.TestCase):
             self.assertTrue(1024 <= tokens <= most, (e["model_type"], n, gb, tokens, most))
         # Its layers whose experts are picked by a table hold experts too.
         self.assertEqual(hub.moe_layers_of({"model_type": "deepseek_v4", "num_hidden_layers": 4, "mlp_layer_types": ["hash_moe", "hash_moe", "moe", "moe"]}), 4)
+
+    def test_which_machine_answers_with_what_it_trained(self):
+        """GLM-5.3 Flash trained on four 96 GB cards and ran out of memory
+        loading to answer (Train your AI session 32): what answering takes
+        is counted apart from what training takes."""
+        flash = {"params": 321_323_031_390, "vocab": 154_880, "hidden": 4096, "layers": 45, "experts": 288, "expert_width": 2048, "moe": True, "moe_layers": 42,
+                 "weights_bytes": 328_337_455_672, "model_type": "glm5_next", "architecture": "Glm5NextForConditionalGeneration", "quantized": "fp8", "heads": 64}
+        four, sixteen = {"parallel": "shard", "bits": 4}, {"parallel": "shard"}
+        # Its share of the layers at 4 bits, one more, a layer's experts at 16, a chat.
+        self.assertEqual([round(hub.answer_need(e, n, 4) / 1e9) for e, n in ((flash, 4), (self.GLM53, 8), (self.V4_PRO, 8))], [81, 95, 212])
+        self.assertIsNone(hub.answer_problem(flash, four, [96.0] * 4))
+        self.assertIsNone(hub.answer_problem(self.GLM53, four, [96.0] * 8))
+        self.assertIsNone(hub.answer_problem(self.V4_PRO, four, [268.0] * 8))
+        # Two machines of eight 141 GB cards train DeepSeek V4 Pro; the first alone does not hold it to answer.
+        self.assertEqual(hub.plan_for(self.V4_PRO, [141.0] * 16)["bits"], 4)
+        self.assertEqual(hub.answer_problem(self.V4_PRO, four, [141.0] * 8), "answering takes about 212 GB on each of its 8 GPUs, which hold 141")
+        # At 16 bits the engine reads the files as they are kept, at 8.
+        self.assertIsNone(hub.answer_problem(self.GLM53, sixteen, [268.0] * 8))
+        self.assertIsNone(hub.answer_problem(self.GLM53, sixteen, [141.0] * 8))
+        self.assertEqual(hub.answer_problem(self.GLM53, sixteen, [141.0] * 4), "answering takes about 222 GB on each of its 4 GPUs, which hold 141")
+        self.assertEqual(hub.answer_problem(self.GLM53, sixteen, [268.0]), "answering takes about 889 GB on its GPU, which holds 268")
+        # Only a model spread is asked: one on one GPU answers where it trained.
+        self.assertIsNone(hub.answer_problem(self.V4_PRO, {"parallel": "one", "bits": 4}, [24.0]))
+        self.assertIsNone(hub.answer_problem({"params": 10 ** 12, "layers": 10}, four, [24.0] * 2))
 
     def test_on_one_gpu_nothing_of_that_changes(self):
         # Qwen3 30B-A3B's experts are trained by one GPU's adapter, as before,

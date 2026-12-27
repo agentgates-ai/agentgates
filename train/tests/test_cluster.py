@@ -263,6 +263,24 @@ class ClusterCase(unittest.TestCase):
 
 
 class JobTests(ClusterCase):
+    def test_what_the_first_machine_cannot_answer_with_is_said_before_the_job(self):
+        """Machines train on all their GPUs, and the first answers alone."""
+        eight = [dict(H200)] * 8
+        self.door.gpus = self.door.jobs.gpus = eight
+        catalog = json.loads(self.catalog.read_text())
+        catalog["models"][0].update(params=1_598_839_674_782, weights_bytes=864_720_000_000, layers=61, vocab=129280, moe=True, model_type="deepseek_v4",
+                                    experts=384, expert_width=3072, hidden=7168, moe_layers=61, architecture="DeepseekV4ForCausalLM", quantized="fp8",
+                                    heads=128, index_heads=64, streams=4)
+        catalog["models"][0].pop("fits", None)
+        self.door.models.catalog = catalog
+        for rank in (1, 2):
+            self.join(rank, gpus=eight)
+        until(self.ready)
+        checked = self.door.jobs.check({"goal": "imitate", "base": "toy-1b", "data": ["rows.jsonl"], "settings": {"bits": 4}})
+        self.assertEqual((checked["parallel"]["gpus"], checked["parallel"]["bits"], checked["machines"]), (24, 4, 3))
+        self.assertEqual(checked["note"], "toy-1b: these machines train it, and the first one, which answers alone, cannot: answering takes about 212 GB on each of its 8 GPUs, "
+                                          "which hold 141. The trained adapter is yours to download and serve on larger GPUs")
+
     def test_a_job_waits_for_every_machine_then_runs_on_all(self):
         self.join(1)
         until(lambda: self.door.cluster.health()["here"] == 2)
