@@ -29,7 +29,7 @@ from door import launch  # noqa: E402
 from door.jobs import JobError  # noqa: E402
 from door.models import Models, net_bytes  # noqa: E402
 from door.server import Door, serve  # noqa: E402
-from test_door import OWNER, Downloader, fake_catalog  # noqa: E402
+from test_door import OWNER, Downloader, fake_catalog, lingering  # noqa: E402
 
 KEY = "ab" * 32
 H200 = {"name": "NVIDIA H200", "memoryGb": 141}
@@ -581,14 +581,18 @@ class JobTests(ClusterCase):
         usage = C.shutil.disk_usage
         full = lambda p: usage(p)._replace(free=1 << 20) if str(p) == str(self.root / "first") else usage(p)
         run = 'echo "part $NODE_RANK" > "$OUTPUT_DIR/shard-$NODE_RANK.pt"'
-        with unittest.mock.patch.object(C.shutil, "disk_usage", full):
-            job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
-            done = self.ended(job_id)
-        self.assertEqual(done["state"], "done")
-        self.assertIn("this machine's disk has no room for shard-", done["notCopied"])
-        self.assertIn("It stays on them until another job starts", done["warning"])
-        self.assertFalse(any(self.bare(m) for m in self.members))
-        self.door.jobs.gather(job_id)
+        with lingering() as let_go:
+            with unittest.mock.patch.object(C.shutil, "disk_usage", full):
+                job_id = self.door.jobs.start({"goal": "code", "data": [], "name": "own", "code": {"run": run}})["id"]
+                done = self.ended(job_id)
+            self.assertEqual(done["state"], "done")
+            self.assertIn("this machine's disk has no room for shard-", done["notCopied"])
+            self.assertIn("It stays on them until another job starts", done["warning"])
+            self.assertFalse(any(self.bare(m) for m in self.members))
+            # Asked for again the moment the job reads done, its thread not over.
+            self.assertTrue(self.door.jobs.running[job_id]["thread"].is_alive())
+            let_go()
+            self.door.jobs.gather(job_id)
         until(lambda: not self.door.jobs.get(job_id).get("notCopied"))
         self.assertEqual([o["name"] for o in self.door.jobs.outputs(job_id)], ["shard-0.pt", "shard-1.pt", "shard-2.pt"])
         for m in self.members:
@@ -678,6 +682,7 @@ class JobTests(ClusterCase):
             done = self.ended(job_id)
         self.assertEqual((done["state"], done["error"]), ("failed", "OSError: no space left"))
         until(lambda: not self.door.jobs.running[job_id]["thread"].is_alive())
+        self.assertEqual(self.door.jobs.get(job_id)["phase"], "failed")  # and no longer "copying back"
         self.assertEqual(len(self.door.jobs.outputs(job_id)), 3)
 
     def test_a_large_file_there_is_no_room_for_is_said_so(self):

@@ -73,6 +73,11 @@ SILENT_S = 1800
 # largest models.
 LOG_PAGE_MAX = 1 << 20
 END_STATES = ("done", "failed", "stopped")
+# A job's end is written a moment before its thread is over (its last log
+# line, the word to a cluster's other machines). Whoever read "done" and asked
+# for the next thing in that moment was told a job is running (the image's own
+# tests met it, 2026-12-27): it is waited for, seconds at most.
+OVER_S = 5.0
 
 # Each setting a preset takes: (kind, low, high). Anything else is refused.
 SETTINGS = {
@@ -264,6 +269,17 @@ class Jobs:
             except JobError:
                 continue
         return out
+
+    def settle(self) -> None:
+        """Waits, OVER_S at most, for a job or an encryption whose end is
+        written and whose thread is not over yet, so whoever read that end can
+        start, serve, encrypt or delete at once. Never called with the lock."""
+        with self.lock:
+            runs = [(run.get("sealing"), run.get("sealing") or job_id, run["thread"]) for job_id, run in self.running.items() if run["thread"].is_alive() and not run.get("again")]
+        for sealing, job_id, thread in runs:
+            status = read_json(self.root / job_id / "status.json") or {}
+            if ((status.get("sealed") or {}).get("state") not in (None, "sealing")) if sealing else status.get("state") in END_STATES:
+                thread.join(OVER_S)
 
     def current(self) -> str | None:
         with self.lock:
@@ -785,6 +801,7 @@ class Jobs:
     def reads(self, model: str) -> str | None:
         """The job running now that goes on from this model (or trains on its
         weights), or None: until it ends, the model stays opened here."""
+        self.settle()
         job_id = self.current()
         start = ((read_json(self.root / job_id / "status.json") or {}).get("from") or {}) if job_id else {}
         return job_id if model in (start.get("model"), (start.get("on") or {}).get("opened")) else None
@@ -802,6 +819,7 @@ class Jobs:
             return self._start(job)
 
     def _start(self, job: dict) -> dict:
+        self.settle()
         with self.lock:
             for job_id, run in self.running.items():
                 if run["thread"].is_alive() and not run.get("sealing"):
@@ -925,6 +943,7 @@ class Jobs:
         """Asks again for what the other machines wrote, where it was not all
         copied back (the disk here was full, say): it stays on them until
         another job starts."""
+        self.settle()
         status = self.get(job_id)
         others = self.cluster
         now = others.order_now if others is not None else None
@@ -944,7 +963,7 @@ class Jobs:
                     others.clear(job_id)
 
             thread = threading.Thread(target=again, name=f"gather-{job_id}", daemon=True)
-            self.running[job_id] = {"thread": thread, "proc": None, "stop": stop}
+            self.running[job_id] = {"thread": thread, "proc": None, "stop": stop, "again": True}
             thread.start()
         return {**status, "phase": "copying back what the other machines wrote"}
 
@@ -1148,11 +1167,11 @@ class Jobs:
                     self._seal(job_id, job["sealTo"], False)
                 self._end(job_id, "done", 0, None)
             else:
-                kept = job["goal"] != "code" and (out_dir / "model.json").is_file()
-                self._end(job_id, "failed", code, (C.last_words(folder) or f"the training process ended with code {code}")[:300])
-                if kept:
+                why = (C.last_words(folder) or f"the training process ended with code {code}")[:300]
+                if job["goal"] != "code" and (out_dir / "model.json").is_file():
                     self._set(job_id, kept=True, warning="the model as its last whole pass left it is kept in the job's outputs: it can be served and downloaded as a done job's")
                     self._log(job_id, "the model as its last whole pass left it is kept in the job's outputs: it can be served and downloaded as a done job's")
+                self._end(job_id, "failed", code, why)
         except ModelError as err:
             if str(err) == "stopped" or stop.is_set():
                 self._end(job_id, "stopped", None, None)
@@ -1172,6 +1191,7 @@ class Jobs:
                     bring_back()
                 except Exception as err:  # noqa: BLE001 - the job's own error is said already
                     print(f"[jobs] {job_id}: what the other machines wrote was not brought back: {type(err).__name__}: {err}", flush=True)
+                self._set(job_id, phase=self.get(job_id)["state"])
             if others is not None and not left_there:
                 others.clear(job_id)
 
@@ -1307,6 +1327,7 @@ class Jobs:
     def seal(self, job_id: str, body) -> dict:
         """Seals an ended job's output now, in the background (a job that names
         its key is sealed when it ends)."""
+        self.settle()
         status = self.get(job_id)
         if not isinstance(body, dict) or not isinstance(body.get("to"), str):
             raise JobError('the body is {"to": "<the owner\'s version 2 key, k2.…>", "checkpoints": false}', code="bad_seal")
@@ -1333,6 +1354,7 @@ class Jobs:
     def forget(self, job_id: str) -> int:
         """Deletes an ended job's plain output from the disk; a sealed copy of
         it (in /data/sealed) stays. Answers how many files went."""
+        self.settle()
         status = self.get(job_id)
         if status["state"] not in END_STATES:
             raise JobError(f"job {job_id} is {status['state']}: its output is deleted once it ends", 409, "busy")
@@ -1356,8 +1378,9 @@ class Jobs:
         # model it made holds them already).
         shutil.rmtree(self.root / job_id / WEIGHTS, ignore_errors=True)
         progress = read_json(self.root / job_id / "progress.json") or {}
-        self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})
+        # The log's last line first: whoever follows it stops at the end.
         self._log(job_id, f"job {state}" + (f": {error}" if error else ""))
+        self._set(job_id, state=state, phase=state, ended=now_iso(), exit_code=code, error=error, **{k: progress[k] for k in ("step", "steps", "epoch", "loss", "reward") if k in progress})
 
     def _last_line(self, folder: Path) -> str | None:
         path = folder / "log.txt"

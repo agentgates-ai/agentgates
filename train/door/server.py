@@ -1068,6 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
             info = d.files.info(name)
             return self.send_json(200, {"file": info}) if info else self.refuse(404, f'no file "{name}"', "unknown_file")
         if method == "DELETE":
+            d.jobs.settle()
             if d.jobs.current() is not None:
                 job = d.jobs.get(d.jobs.current())
                 if name in (job.get("data") or []) or name == (job.get("code") or {}).get("file"):

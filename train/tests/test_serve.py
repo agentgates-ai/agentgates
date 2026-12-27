@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE))
 from door import agauth, toolcalls as T  # noqa: E402
 from door.server import Door, serve  # noqa: E402
 from door.serving import Serving  # noqa: E402
-from test_door import FAKE_TRAINER, OWNER, OWNER_KEY, Downloader, fake_catalog  # noqa: E402
+from test_door import FAKE_TRAINER, OWNER, OWNER_KEY, Downloader, fake_catalog, lingering  # noqa: E402
 
 os.environ["TRAIN_DIR"] = str(HERE.parent)
 
@@ -328,6 +328,16 @@ class ServeTests(ServeCase):
         status, body = self.post("/serve", {"model": "toy-1b"})
         self.assertEqual((status, body["code"]), (409, "busy"))
         self.call("POST", f"/jobs/{job_id}/stop", b"")
+
+    def test_a_model_is_served_the_moment_its_job_reads_done(self):
+        """Refused in that moment before, "job j_… is training"."""
+        with lingering() as let_go:
+            job_id = self.done_job()
+            self.assertTrue(self.door.jobs.running[job_id]["thread"].is_alive())
+            let_go()
+            status, body = self.post("/serve", {"model": job_id})
+        self.assertEqual(status, 202, body)
+        self.assertEqual(self.wait_serving()["state"], "ready")
 
     def test_a_done_jobs_adapter_is_served_on_its_base_and_answers_as_its_base_too(self):
         job_id = self.done_job()

@@ -532,6 +532,7 @@ class Serving:
                 if cur.get("model") == model and cur.get("thinking") == thinking and (cur.get("asked") or {"engine": "auto", "eager": False, "context": None}) == options:
                     return cur
                 raise ServeError(f"{cur.get('model')} is served on this machine: one model at a time. Stop serving it first (DELETE /serve)", 409, "serving")
+            self.jobs.settle()
             running = self.jobs.current()
             if running:
                 raise ServeError(f"job {running} is training: a machine trains or serves, one at a time. Stop the job (POST /jobs/{running}/stop) or wait for its end", 409, "busy")

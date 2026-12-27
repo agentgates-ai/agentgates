@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -115,6 +116,24 @@ def named(path: str, name: str | None) -> str:
     if not name or "for=" in path:
         return path
     return f"{path}{'&' if '?' in path else '?'}for={name}"
+
+
+@contextlib.contextmanager
+def lingering():
+    """Each job's thread is held after its end is written, until the function
+    this gives is called: it ends a moment later, the next call under way."""
+    end, go = Jobs._end, threading.Event()
+
+    def held(jobs, job_id, *said):
+        end(jobs, job_id, *said)
+        go.wait(20)
+        go.clear()
+
+    with unittest.mock.patch.object(Jobs, "_end", held):
+        try:
+            yield lambda: threading.Timer(0.3, go.set).start()
+        finally:
+            go.set()
 
 
 class DoorCase(unittest.TestCase):
@@ -1460,6 +1479,26 @@ class DoorTests(DoorCase):
         self.assertEqual(self.call("POST", f"/jobs/{first['id']}/stop", b"")[0], 200)
         job = self.wait_state(first["id"])
         self.assertEqual(job["state"], "stopped")
+
+    def test_a_job_read_as_done_holds_nobody(self):
+        """Its end is written a moment before its thread is over: the next job
+        and a deletion asked for in that moment were refused, "a job is
+        running" (met by the image's own tests, 2026-12-27)."""
+        self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
+        spec = {"goal": "imitate", "base": "toy-1b", "data": ["train.jsonl"], "settings": {"max_steps": 2}}
+        with lingering() as let_go:
+            first = self.post_json("/jobs", spec)[1]["job"]
+            self.wait_state(first["id"])
+            self.assertTrue(self.door.jobs.running[first["id"]]["thread"].is_alive())
+            log = self.call("GET", f"/jobs/{first['id']}/logs")[1]
+            self.assertEqual((log["done"], "job done" in log["text"]), (True, True), log)
+            let_go()
+            status, body = self.post_json("/jobs", spec)
+            self.assertEqual(status, 201, body)
+            self.wait_state(body["job"]["id"])
+            self.assertTrue(self.door.jobs.running[body["job"]["id"]]["thread"].is_alive())
+            let_go()
+            self.assertEqual(self.call("DELETE", "/files/train.jsonl")[0], 200)
 
     def test_a_failed_job_says_its_last_line(self):
         self.put_file("train.jsonl", b'{"prompt":"a","completion":"b"}\n')
