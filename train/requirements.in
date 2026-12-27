@@ -13,3 +13,6 @@ cryptography==51.0.1
 # 4-bit training (an adapter on weights read at 4 bits): bitsandbytes, whose
 # wheel carries its CUDA 13.2 build beside the others.
 bitsandbytes==0.50.2
+# transformers builds Inkling's image part with it (952 billion parameters, and
+# the 266 billion of Inkling Small): without it neither model loads.
+scipy==1.18.1

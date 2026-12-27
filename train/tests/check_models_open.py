@@ -1,10 +1,11 @@
 """With the trainer's libraries, no GPU and no weights: the open models people
-use most, each opened the way the trainer opens one, from its repository's own
+use most, each trained one step the way the trainer does, from its repository's own
 text files: its config, its tokenizer and chat template, its class at its real
-size on no device, and the trainer's adapter on it. A model the door accepts
-and that does not open is a machine paid for and a job that fails once the
-weights are down: Qwen4 35B-A3B was one, its tokenizer in a file the trainer
-does not read (Train your AI session 32).
+size on no device with the trainer's adapter on it, and one training step on a
+row of 64 tokens, on tensors that hold no numbers (trainer/rowroom.py). A
+model the door accepts and that fails here is a machine paid for and a job
+that fails once the weights are down: Qwen4 35B-A3B was one, its tokenizer in
+a file the trainer does not read (Train your AI session 32).
 
 The door is asked what it says of each (door/hub.py read_entry). One it
 refuses for its kind or its tokenizer is opened too, and named if it would
@@ -38,7 +39,10 @@ from door import hub  # noqa: E402
 LISTS = [(tag, sort) for tag in ("text-generation", "image-text-to-text") for sort in ("downloads", "likes")]
 OPENED_ANYWAY = ("needs_maker_code", "no_tokenizer")  # refused, and opened to see whether rightly
 TEXT_MAX = 64 << 20
-SECONDS = 300
+SECONDS = 900
+# Said by tensors that hold no numbers alone (a model that reads a number in
+# the middle of its step): no finding, and named apart.
+NOT_JUDGED = ("DataDependentOutputException", "DynamicOutputShapeException", "UnsupportedOperatorException", "UnsupportedFakeTensorException", "GuardOnDataDependentSymNode")
 
 
 def get(url: str) -> bytes:
@@ -108,30 +112,19 @@ def open_one(folder: str, out) -> None:
     try:
         os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
         os.dup2(1, 2)
-        import torch
         import transformers
-        from peft import get_peft_model
 
-        import adapter
+        import rowroom
         import run
 
         step = "config"
-        config = transformers.AutoConfig.from_pretrained(folder, trust_remote_code=False)
+        transformers.AutoConfig.from_pretrained(folder, trust_remote_code=False)
         step = "tokenizer"
         tok, _ = run.chat_writer(folder)
         if len(tok("BTC rose 2% today.", add_special_tokens=False)["input_ids"]) < 3:
             raise ValueError("it reads a sentence as fewer than three tokens")
-        step = "class"
-        cls = getattr(transformers, (config.architectures or [""])[0], None)
-        if cls is None:
-            raise ValueError(f"no class {config.architectures}")
-        if getattr(config, "quantization_config", None) is not None:
-            del config.quantization_config
-        with torch.device("meta"):
-            model = cls._from_config(config, dtype=torch.bfloat16)
-            step = "adapter"
-            adapter.leave_experts_alone(config.model_type)
-            model = get_peft_model(model, adapter.lora_config(16, 32, 0.0, config.model_type))
+        step = "training"
+        rowroom.rows(folder, [64])
         out.send("")
     except BaseException as err:  # noqa: BLE001 - said, and judged by the caller
         out.send(f"{step}: {type(err).__name__}: {' '.join(str(err).split())[:260]}")
@@ -148,8 +141,15 @@ def judge(item: tuple[str, str]) -> tuple[str, str, str]:
             fetch(repo, revision, Path(tmp))
             fork = multiprocessing.get_context("fork")
             here, there = fork.Pipe(duplex=False)
-            p = fork.Process(target=open_one, args=(tmp, there), daemon=True)
-            p.start()
+            for turn in range(20):
+                p = fork.Process(target=open_one, args=(tmp, there), daemon=True)
+                try:
+                    p.start()
+                    break
+                except RuntimeError:  # a library guards the moment of a fork; the next one passes
+                    if turn == 19:
+                        raise
+                    time.sleep(0.5)
             there.close()
             why = "it did not open in time"
             try:
@@ -180,7 +180,7 @@ def main() -> int:
     import run  # noqa: F401
 
     torch.set_num_threads(1)
-    sold_and_fail, refused_and_open, unread, opened, refused = [], [], [], 0, {}
+    sold_and_fail, refused_and_open, unread, unjudged, opened, refused = [], [], [], [], 0, {}
     with cf.ThreadPoolExecutor(5) as pool:
         for repo, said, why in pool.map(judge, items):
             if said == "unread":
@@ -188,15 +188,18 @@ def main() -> int:
             elif said:
                 refused[said] = refused.get(said, 0) + 1
                 if said in OPENED_ANYWAY:
-                    print(f"refused ({said}), {'and it does not open: ' + why if why else 'YET IT OPENS'}: {repo}", flush=True)
+                    print(f"refused ({said}), {'and it does not train: ' + why if why else 'YET IT TRAINS'}: {repo}", flush=True)
                     if not why:
                         refused_and_open.append(repo)
+            elif any(name in why for name in NOT_JUDGED):
+                print(f"accepted, its step not judged: {repo}: {why}", flush=True)
+                unjudged.append(repo)
             elif why:
-                print(f"ACCEPTED AND IT DOES NOT OPEN: {repo}: {why}", flush=True)
+                print(f"ACCEPTED AND IT DOES NOT TRAIN: {repo}: {why}", flush=True)
                 sold_and_fail.append(repo)
             else:
                 opened += 1
-    print(json.dumps({"opened": opened, "accepted and do not open": len(sold_and_fail), "refused": refused, "refused yet open": len(refused_and_open), "unread": unread[:20]}))
+    print(json.dumps({"train": opened, "accepted and do not train": len(sold_and_fail), "not judged": len(unjudged), "refused": refused, "refused yet train": len(refused_and_open), "unread": unread[:20]}))
     return 1 if sold_and_fail or refused_and_open else 0
 
 

@@ -53,7 +53,6 @@
   "DeepseekVLForConditionalGeneration",
   "DeepseekVLHybridForConditionalGeneration",
   "DiffLlamaForCausalLM",
-  "DiffusionGemmaForBlockDiffusion",
   "DogeForCausalLM",
   "DoryForCausalLM",
   "Dots1ForCausalLM",
@@ -76,7 +75,6 @@
   "FalconMambaForCausalLM",
   "FlexOlmoForCausalLM",
   "FlintForCausalLM",
-  "Florence2ForConditionalGeneration",
   "FuyuForCausalLM",
   "GPT2LMHeadModel",
   "GPTBigCodeForCausalLM",
@@ -1131,7 +1129,9 @@
   "zoedepth"
  ],
  "needsLibrary": {
+  "DiffusionGemmaForBlockDiffusion": "it writes a block of words at a time by diffusion, which this image's trainer does not train",
   "FastVlmForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
+  "Florence2ForConditionalGeneration": "it writes captions of images, and most of its repositories keep their tokenizer in a form only their maker's code opens",
   "Gemma3nForConditionalGeneration": "its image part needs the timm library, which the training image does not hold",
   "PI05ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
   "PI0ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
@@ -1178,7 +1178,6 @@
   "DeepseekV3ForCausalLM",
   "DeepseekV4ForCausalLM",
   "DiffLlamaForCausalLM",
-  "DiffusionGemmaForBlockDiffusion",
   "DogeForCausalLM",
   "DoryForCausalLM",
   "Dots1ForCausalLM",

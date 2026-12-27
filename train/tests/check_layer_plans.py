@@ -28,7 +28,7 @@ sys.path.insert(0, str(HERE.parent / "trainer"))
 # class that does not build fails the check: it may be a new reason.
 EXPECTED_UNBUILT = {
     "ChameleonForConditionalGeneration", "CohereCompassForCausalLM", "CohereCompassForConditionalGeneration", "DbrxForCausalLM",
-    "DeepseekOcr2ForConditionalGeneration", "DiffusionGemmaForBlockDiffusion", "Dots1ForCausalLM", "Emu3ForConditionalGeneration",
+    "DeepseekOcr2ForConditionalGeneration", "Dots1ForCausalLM", "Emu3ForConditionalGeneration",
     "Granite4VisionForConditionalGeneration", "HunYuanDenseV1ForCausalLM", "HunYuanMoEV1ForCausalLM", "HunYuanVLForConditionalGeneration",
     "Lfm2MoeForCausalLM", "MinistralForCausalLM", "NemotronForCausalLM",
 }

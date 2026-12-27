@@ -108,7 +108,16 @@ def layer_plan(model_path) -> dict:
     cfg = AutoConfig.from_pretrained(str(model_path), trust_remote_code=False)
     arch = (getattr(cfg, "architectures", None) or [None])[0]
     cls = getattr(transformers, arch, None) if arch else None
-    return plan_of_layers(cls, cfg) if cls is not None else {}
+    return plan_of_layers(cls, own_config(cls, cfg, model_path)) if cls is not None else {}
+
+
+def own_config(cls, cfg, model_path):
+    """The config this class takes from the model's folder, as its own
+    from_pretrained reads it: a class of the text alone, named by a model of
+    several parts, reads the text's (dots3-note names one, and built from the
+    whole config it stops)."""
+    own = getattr(cls, "config_class", None)
+    return cfg if own is None or isinstance(cfg, own) else own.from_pretrained(str(model_path))
 
 
 def plan_of_layers(cls, cfg) -> dict:

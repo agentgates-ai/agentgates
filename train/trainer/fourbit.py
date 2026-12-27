@@ -383,8 +383,13 @@ def alone_device_map(model_path, gpu_bytes: list[int]) -> dict:
     cls = getattr(transformers, arch, None) if arch else None
     if cls is None:
         raise ValueError(f"this image's transformers has no class {arch!r} to place the model's parts with")
+    try:
+        import spread
+    except ImportError:  # the serving process, whose path holds the trainer as a package
+        from trainer import spread
+
     with torch.device("meta"):
-        model = cls(cfg).to(torch.bfloat16)
+        model = cls(spread.own_config(cls, cfg, model_path)).to(torch.bfloat16)
     # Each experts tensor counted at its 4-bit size: a tensor of bytes in
     # its place, on no device.
     for module in model.modules():

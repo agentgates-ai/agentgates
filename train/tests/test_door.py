@@ -1197,6 +1197,24 @@ print("after" if __import__("os").path.exists(sys.argv[2]) else "over", seen)
             self.assertEqual(self.trainer.fit_rows(rows, "x", 46), (rows[:2], 1, 46))
             self.assertEqual(self.trainer.fit_rows(rows, "x", 20), ([], 3, 0))
 
+    def test_a_model_that_keeps_no_processor_has_no_chat_template_and_trains(self):
+        """A fine-tune of a model that reads images, its text alone: the
+        library's words for the missing image part ended its job (Train your
+        AI session 32)."""
+        def missing(path, trust_remote_code):
+            raise OSError(f"Can't load feature extractor for '{path}'")
+
+        tok = unittest.mock.Mock(chat_template=None)
+        stand_in = unittest.mock.Mock(AutoTokenizer=unittest.mock.Mock(from_pretrained=lambda path, trust_remote_code: tok),
+                                      AutoProcessor=unittest.mock.Mock(from_pretrained=missing))
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(sys.modules, {"transformers": stand_in}):
+            Path(folder, "config.json").write_text('{"model_type": "gemma4_unified"}')
+            self.assertEqual(self.trainer.chat_writer(folder), (tok, None))
+            # One that is there and does not load is said, as before.
+            Path(folder, "preprocessor_config.json").write_text("{}")
+            with self.assertRaisesRegex(OSError, "feature extractor"):
+                self.trainer.chat_writer(folder)
+
     def test_a_runs_steps_are_its_rows_over_what_a_step_reads_times_its_passes(self):
         steps = self.trainer.planned_steps
         self.assertEqual(steps("imitate", 84, {"batch_size": 1, "grad_accum": 4, "epochs": 3}), 63)

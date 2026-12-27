@@ -125,6 +125,7 @@ def rows(folder: str, lengths: list[int], attach=True, dtype=None, lean=True, gp
 
     import adapter
     import kda
+    import spread
 
     config = AutoConfig.from_pretrained(folder, trust_remote_code=False)
     if lean:
@@ -137,9 +138,13 @@ def rows(folder: str, lengths: list[int], attach=True, dtype=None, lean=True, gp
     if cls is None:
         raise ValueError(f"this image's transformers has no class {(config.architectures or ['?'])[0]!r}")
     dtype = dtype or torch.bfloat16
+    kind = config.model_type
     if attach:
-        adapter.leave_experts_alone(getattr(config, "model_type", None))
-    out: dict = {"model_type": config.model_type, "class": cls.__name__, "rows": {}}
+        adapter.leave_experts_alone(kind)
+    config = spread.own_config(cls, config, folder)
+    if getattr(config, "quantization_config", None) is not None:
+        del config.quantization_config
+    out: dict = {"model_type": kind, "class": cls.__name__, "rows": {}}
     started = time.time()
     # Made on no device, then every weight one that holds no numbers: moving
     # a module of those from one type to another is refused.
@@ -148,7 +153,7 @@ def rows(folder: str, lengths: list[int], attach=True, dtype=None, lean=True, gp
         out["attention"] = getattr(model.config, "_attn_implementation", None)
         model.requires_grad_(False)
         if attach:
-            model = get_peft_model(model, adapter.lora_config(16, 32, 0.0, config.model_type))
+            model = get_peft_model(model, adapter.lora_config(16, 32, 0.0, kind))
     back = as_a_gpu_attends() if gpu else (lambda: None)
     fake = FakeTensorMode(allow_non_fake_inputs=True)
     weights: list = []

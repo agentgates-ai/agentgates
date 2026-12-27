@@ -211,6 +211,8 @@ NEEDS_LIBRARY = {
     "PerceptionLMForConditionalGeneration": TIMM,
     # The trainer's adapter is refused on these (tests/check_adapters_attach.py,
     # Train your AI session 32): said before a machine is paid for.
+    "Florence2ForConditionalGeneration": "it writes captions of images, and most of its repositories keep their tokenizer in a form only their maker's code opens",
+    "DiffusionGemmaForBlockDiffusion": "it writes a block of words at a time by diffusion, which this image's trainer does not train",
     "PI0ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
     "PI05ForConditionalGeneration": "it steers a robot and writes no text, which is what this machine trains",
     "PPFormulaNetForConditionalGeneration": "it reads formulas out of images alone, and the adapter library finds no words' layer in it",

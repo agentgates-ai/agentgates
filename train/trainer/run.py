@@ -195,8 +195,9 @@ def chat_writer(path: str):
             tok.chat_template = getattr(AutoProcessor.from_pretrained(path, trust_remote_code=False), "chat_template", None)
         except Exception:
             # A processor that does not load: its own error, as before,
-            # unless the door carries a template for this model's type.
-            if T.carried_template(path) is None:
+            # unless the door carries a template for this model's type, or
+            # the model keeps no processor at all.
+            if T.carried_template(path) is None and T.ships_processor(path):
                 raise
     ours = T.own_or_carried(tok, path)
     if not tok.chat_template:

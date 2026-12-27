@@ -2849,6 +2849,15 @@ def carried_template(folder) -> tuple[str, str] | None:
         return None
 
 
+def ships_processor(folder) -> bool:
+    """Whether the model's repository keeps a processor (of images, sound or
+    video). A fine-tune of the text of a model that reads images often keeps
+    none, and transformers' error for that is no fault of the model: it has
+    no chat template, and that is all (a Gemma 4 fine-tune people use much,
+    Train your AI session 32)."""
+    return any(Path(folder, name).is_file() for name in ("processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"))
+
+
 def own_or_carried(tokenizer, folder) -> str | None:
     """A tokenizer with no chat template gets the door's own, when the
     model whose config is in `folder` is of a type the door carries one
