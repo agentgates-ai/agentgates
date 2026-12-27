@@ -254,6 +254,10 @@ class Served:
         if self.method == "lora":
             from peft import PeftModel
 
+            from trainer import adapter
+
+            if adapter.experts_untouched(spec["path"]):
+                adapter.leave_experts_alone(adapter.type_of(weights))
             model = PeftModel.from_pretrained(model, spec["path"], is_trainable=False)
         model.eval()
         self.model = model

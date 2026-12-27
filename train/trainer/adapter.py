@@ -11,9 +11,12 @@ from __future__ import annotations
 # Gemma 4 adapter that held its audio projection (`embed_audio`; Train your
 # AI session 24, at Modal). Gemma 4's and Gemma 3n's projections of images
 # and sound into the text (`embed_vision`, `embed_audio`) sit outside their
-# towers; Gemma 4's router holds a linear layer (`router.proj`).
+# towers; Gemma 4's router holds a linear layer (`router.proj`). DeepSeek V4's
+# first output projection (`o_a_proj`) is a linear layer cut in groups, each
+# reading its own part of the attention's output: LoRA takes it for a whole
+# one and the first step stops on its shape (Train your AI session 32).
 EXCLUDE = (r"(.*\.)?(visual|vision_tower|vision_model|vision_encoder|image_encoder|multi_modal_projector|mm_projector|audio_tower|audio_model"
-           r"|audio_encoder|embed_vision|embed_audio)(\..*)?$|.*\.mlp\.gate$|.*\.router(\..*)?$")
+           r"|audio_encoder|embed_vision|embed_audio)(\..*)?$|.*\.mlp\.gate$|.*\.router(\..*)?$|.*\.self_attn\.o_a_proj$")
 
 
 def leave_router_alone() -> None:
@@ -30,6 +33,44 @@ def leave_router_alone() -> None:
 
     for mapping in conversion._MOE_TARGET_MODULE_MAPPING.values():
         mapping.pop("gate", None)
+
+
+def leave_experts_alone(model_type) -> None:
+    """In this process, an adapter on a mixture of this type is on its linear
+    layers alone. PEFT 0.22 adds the routed experts' fused weights for the
+    types it lists (GLM-5.3, DeepSeek V3 and Qwen3's mixtures among them:
+    door/hub.py experts_left): an adapter with a part on every expert cannot
+    be split across GPUs that each keep their own experts whole, and the
+    inference engine serves none such. Called where the adapter is attached
+    spread across GPUs, and wherever one that holds no part on the experts is
+    gone on from or served: PEFT reads the layers it names (`gate_proj`,
+    `up_proj`, `down_proj`, the shared experts' too) as the routed experts'
+    as well, and would add parts it never trained."""
+    from peft.utils import transformers_weight_conversion as conversion
+
+    conversion._MODEL_TO_CONVERSION_PATTERN.pop(model_type, None)
+
+
+def experts_untouched(folder) -> bool:
+    """Whether a saved adapter holds no part on its mixture's experts: its
+    adapter_config.json names no parameters but a router's."""
+    import json
+    from pathlib import Path
+
+    cfg = json.loads(Path(folder, "adapter_config.json").read_text("utf-8"))
+    return not any("gate.weight" not in str(p) for p in cfg.get("target_parameters") or [])
+
+
+def type_of(model_path) -> str | None:
+    """A model's type as PEFT reads it: its config.json's own, the top one of
+    a model that reads images too."""
+    import json
+    from pathlib import Path
+
+    try:
+        return json.loads(Path(model_path, "config.json").read_text("utf-8")).get("model_type")
+    except (OSError, ValueError):
+        return None
 
 
 def routers_trained(model) -> list[str]:

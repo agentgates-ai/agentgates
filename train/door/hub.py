@@ -250,7 +250,7 @@ def expert_width_of(config: dict) -> int | None:
 # Model types whose config names no list of its mixture's layers, by how
 # their own code (transformers) places them: how many first layers are dense,
 # every other layer a mixture.
-DENSE_FIRST_BY_TYPE = {"qwen3_5_moe": 0, "qwen3_5_moe_text": 0, "glm5_next": 3, "glm5_next_text": 3}
+DENSE_FIRST_BY_TYPE = {"qwen3_5_moe": 0, "qwen3_5_moe_text": 0, "glm5_next": 3, "glm5_next_text": 3, "deepseek_v4": 0}
 
 
 def moe_layers_of(config: dict) -> int | None:
@@ -379,7 +379,18 @@ def experts_whole(entry: dict, gpus: int) -> bool:
     its experts divide by the GPUs), so no layer's experts are gathered."""
     experts = entry.get("experts")
     return (isinstance(experts, int) and gpus > 1 and experts % gpus == 0
-            and entry.get("model_type") in architectures().get("expertsWhole", ()))
+            and (entry.get("model_type") in architectures().get("expertsWhole", ()) or experts_left(entry)))
+
+
+def experts_left(entry: dict) -> bool:
+    """Whether an adapter spread across GPUs leaves this mixture's experts
+    alone where one on a single GPU trains them (architectures.json
+    expertsLeft: GLM-5.3, DeepSeek V3, Qwen3's mixtures): each GPU then keeps
+    its own experts whole, a machine several times smaller holds the model,
+    and the engine serves the adapter. Never for a job that goes on from an
+    adapter that trained them ("expertsTrained", door/jobs.py): it keeps its
+    shape, and its experts are gathered."""
+    return entry.get("model_type") in architectures().get("expertsLeft", ()) and not entry.get("expertsTrained")
 
 
 def entry_spreads(entry: dict) -> bool:
@@ -399,13 +410,18 @@ def train_bytes(entry: dict) -> int:
     return weights * 2 if entry.get("quantized") else weights
 
 
-def experts_at_4_bits(entry: dict) -> bool:
+def experts_at_4_bits(entry: dict, spread: bool = False) -> bool:
     """Whether this mixture's experts are read at 4 bits by the trainer and
     both serving processes (trainer/fourbit.py): its model type is listed
     in architectures.json's fourBitExperts (transformers holds its experts
     as one tensor a projection, laid out as the engine keeps them, and the
-    adapter leaves them alone)."""
-    return bool(entry.get("moe")) and entry.get("model_type") in architectures().get("fourBitExperts", ())
+    adapter leaves them alone), or, `spread` across GPUs, in its
+    fourBitSpread (the same layout, its experts left alone there:
+    experts_left)."""
+    if not entry.get("moe"):
+        return False
+    kind = entry.get("model_type")
+    return kind in architectures().get("fourBitExperts", ()) or bool(spread and experts_left(entry) and kind in architectures().get("fourBitSpread", ()))
 
 
 def experts_four(entry: dict, opened: bool = False) -> bool:
@@ -417,7 +433,7 @@ def experts_four(entry: dict, opened: bool = False) -> bool:
     none of them reads it from the model's own config, which can name
     experts a dense model has none of, or write their count as 128.0 (the
     second model's review of Train your AI session 28, third pass)."""
-    return experts_at_4_bits(entry) and four_bit_problem(entry, opened) is None
+    return experts_at_4_bits(entry, opened) and four_bit_problem(entry, opened) is None
 
 
 def alone_bytes(entry: dict) -> int:
@@ -446,7 +462,7 @@ def four_bit_problem(entry: dict, opened: bool = False) -> str | None:
     bits, or None. `opened`: its experts alone at 4 bits, spread across GPUs
     (four_bit_spread_plan), where a checkpoint kept at 8 bits (or MXFP4) is
     opened to 16 bits first, as at full width."""
-    if entry.get("moe") and not experts_at_4_bits(entry):
+    if entry.get("moe") and not experts_at_4_bits(entry, opened):
         why = architectures().get("notFourBit", {}).get(entry.get("model_type") or "")
         return why or "a mixture of experts of this kind keeps its experts' weights at full width at 4 bits"
     if entry.get("moe"):
@@ -508,7 +524,7 @@ def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
     size the entry does not say, or no room for a row of
     FOUR_BIT_MIN_TOKENS. `tokens`: about the longest row each GPU holds."""
     n = len(gpus_gb)
-    if n < 2 or not entry_spreads(entry) or not experts_at_4_bits(entry) or not experts_whole(entry, n) or four_bit_problem(entry, opened=True):
+    if n < 2 or not entry_spreads(entry) or not experts_at_4_bits(entry, True) or not experts_whole(entry, n) or four_bit_problem(entry, opened=True):
         return None
     need = four_bit_spread_need(entry, n)
     if need is None:
@@ -671,7 +687,13 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
         return None
     layers = entry.get("layers") or 0
     layer = w / layers if layers else w / 32
-    held = LAYERS_HELD_GATHERED if entry.get("moe") and not experts_whole(entry, n) else LAYERS_HELD
+    whole = entry.get("moe") and experts_whole(entry, n)
+    held = LAYERS_HELD_GATHERED if entry.get("moe") and not whole else LAYERS_HELD
+    if whole and layers:
+        # Kept whole on their GPUs, the experts are never gathered: a layer
+        # being worked on brings the rest of its weights alone (DeepSeek V4
+        # Pro's is 1.7 GB of a layer's 52).
+        layer = max(0, w - 2 * (experts_values(entry) or 0)) / layers
     per = w / n * LORA_ROOM + held * layer
     if per <= each:
         return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1)}

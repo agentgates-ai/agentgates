@@ -5,12 +5,15 @@ experts one process makes 4 bits from the same model, and trains alike.
 
     python3 tests/check_fourbit_spread.py
 
-Two small mixtures with random weights, made here:
+Small mixtures with random weights, made here:
 
 - glm5: GLM-5 Next shaped as GLM-5.3 Flash, kept at 8 bits in blocks of 128
   by 128 as its files are (tests/check_spread.py's), its experts one at a
   time on disk; and glm5-partial, the same with a weight kept at 8 bits
   whose rows are not whole blocks (192), opened as the trainer opens it;
+- glm53-left and v4: GLM-5.3's and DeepSeek V4 Pro's (tests/check_spread.py's,
+  stored as their files are: 8-bit blocks; V4's experts at 4 bits already, in
+  another format, opened to 16 first);
 - qwen35: Qwen3.5's mixture (Qwen3.6 35B-A3B's family), saved twice: its
   experts one tensor a projection, as its repository ships them, and one
   expert at a time, as transformers writes them.
@@ -76,8 +79,8 @@ def make(kind: str, folder: Path) -> dict:
     blocks), qwen35 one tensor a projection or one expert at a time."""
     import torch
 
-    if kind == "glm5":
-        return cs.make("glm5", folder)
+    if kind in ("glm5", "glm53-left", "v4"):
+        return cs.make(kind, folder)
     if kind == "glm5-partial":
         # A weight kept at 8 bits whose rows are not whole blocks (q_a_proj
         # of 192 rows: two blocks' scales, which transformers would spread
@@ -161,6 +164,8 @@ def worker(folder: str, out_file: str) -> None:
     import spread
 
     world = int(os.environ["WORLD_SIZE"])
+    if cs.left_alone(Path(folder).name):
+        cs.adapter.leave_experts_alone(cs.adapter.type_of(folder))
     fourbit.install(fourbit.FORMAT_BLOCK)
     spread.install(folder, experts_four=True)
     distributed = spread.config(world, folder)
@@ -424,6 +429,8 @@ def check(kind: str, work: Path, runs: list[int]) -> dict:
     folder = work / kind
     folder.mkdir()
     result: dict = {"model": kind, "made": make(kind, folder)}
+    if cs.left_alone(kind):
+        cs.adapter.leave_experts_alone(cs.adapter.type_of(folder))
     whole, said = reference(folder)
     result["reference"] = said
     ok = said["exactReadBack"] and said["experts"] > 0
@@ -473,8 +480,9 @@ def main() -> int:
     fourbit.install(fourbit.FORMAT_BLOCK)
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        for kind, runs in (("glm5", [PROCESSES, 4]), ("glm5-partial", [PROCESSES]), ("qwen35-fused", [PROCESSES]), ("qwen35-one", [PROCESSES])):
-            r = check(kind, Path(tmp), runs)
+        kinds = {"glm5": [PROCESSES, 4], "glm5-partial": [PROCESSES], "qwen35-fused": [PROCESSES], "qwen35-one": [PROCESSES], "glm53-left": [PROCESSES, 4], "v4": [PROCESSES, 4]}
+        for kind in sys.argv[1:] or kinds:
+            r = check(kind, Path(tmp), kinds[kind])
             print(json.dumps(r), flush=True)
             results.append(r)
     ok = all(r["ok"] for r in results)

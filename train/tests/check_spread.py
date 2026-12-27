@@ -4,14 +4,25 @@ in one process, and answers the same.
 
     python3 tests/check_spread.py
 
-Two small models with random weights, made here:
+Small models with random weights, made here:
 
 - glm5: GLM-5 Next shaped as GLM-5.3 Flash (linear and sparse attention,
   hyper-connections, a mixture of experts, the q, k and v convolutions joined
   into one weight), kept at 8 bits in blocks of 128 by 128 as GLM-5.3
   Flash's files are, with weights whose rows two processes do not cut on
   block lines (384 and 128 rows: 192 and 64 a process);
-- glm4: GLM-4.5 Air's architecture (Glm4Moe), at 16 bits.
+- glm4: GLM-4.5 Air's architecture (Glm4Moe), at 16 bits, its experts trained
+  by the adapter and so gathered, as a job that goes on from such an adapter
+  spreads it;
+- glm4-left: the same, its experts left alone and so kept whole, as every
+  other adapter spread across GPUs leaves them (door/hub.py experts_left);
+- glm53-left: GLM-5.3's architecture (GlmMoeDsa: latent attention, its sparse
+  attention's indexer), kept at 8 bits in blocks as its files are;
+- v4: DeepSeek V4's (shared keys and values, compressed attention of both
+  kinds, hyper-connections, a first layer whose experts are picked by a table
+  of words), stored as DeepSeek V4 Pro's files are: its attention and shared
+  experts at 8 bits in blocks, its routed experts at 4 bits (MXFP4: two values
+  a byte, a scale of one power of two every 32 values).
 
 Each loads the trainer's way (TRL's create_model_from_path), whole in one
 process, then spread across two (torchrun on CPU): with the corrections,
@@ -92,6 +103,30 @@ GLM4 = {
     "routed_scaling_factor": 1.0, "tie_word_embeddings": False, "topk_group": 1, "use_cache": True,
     "use_qk_norm": False, "vocab_size": 512,
 }
+# GLM-5.3's shape: the dense first layer, then its experts.
+GLM53 = {
+    "attention_bias": False, "attention_dropout": 0.0, "eos_token_id": [1], "pad_token_id": 0, "first_k_dense_replace": 1, "hidden_act": "silu",
+    "hidden_size": 256, "initializer_range": 0.02, "intermediate_size": 384, "moe_intermediate_size": 128, "index_head_dim": 64, "index_n_heads": 2,
+    "index_topk": 8, "kv_lora_rank": 128, "q_lora_rank": 384, "qk_rope_head_dim": 16, "qk_nope_head_dim": 48, "v_head_dim": 64,
+    "max_position_embeddings": 4096, "n_group": 1, "topk_group": 1, "n_routed_experts": 4, "n_shared_experts": 1, "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_key_value_heads": 4, "num_experts_per_tok": 2, "num_hidden_layers": 4, "rms_norm_eps": 1e-05,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 1000000}, "routed_scaling_factor": 2.5, "tie_word_embeddings": False, "vocab_size": 512,
+}
+HCA, CSA = "heavily_compressed_attention", "compressed_sparse_attention"
+V4 = {
+    "eos_token_id": 1, "pad_token_id": 0, "hidden_act": "silu", "hidden_size": 256, "initializer_range": 0.02, "moe_intermediate_size": 128,
+    "num_hidden_layers": 5, "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 64, "q_lora_rank": 128, "o_lora_rank": 128, "o_groups": 2,
+    "n_routed_experts": 4, "n_shared_experts": 1, "num_experts_per_tok": 2, "layer_types": [HCA, HCA, CSA, HCA, CSA],
+    "mlp_layer_types": ["hash_moe", "moe", "moe", "moe", "moe"], "compress_rates": {CSA: 4, HCA: 8}, "sliding_window": 8, "partial_rotary_factor": 0.25,
+    "index_n_heads": 2, "index_head_dim": 64, "index_topk": 8, "max_position_embeddings": 4096, "routed_scaling_factor": 2.5, "swiglu_limit": 10.0,
+    "num_nextn_predict_layers": 0, "rms_norm_eps": 1e-06, "tie_word_embeddings": False, "vocab_size": 512,
+}
+# What DeepSeek V4 Pro's files keep at 8 bits in blocks, by their own names
+# (its safetensors headers, 2026-12-26); its routed experts are at 4 bits.
+V4_EIGHT = re.compile(r"\.(attn\.(wkv|wq_a|wq_b|wo_a|wo_b|indexer\.wq_b)|ffn\.shared_experts\.w[123])\.weight$")
+V4_FOUR = re.compile(r"\.ffn\.experts\.\d+\.w[123]\.weight$")
+# MXFP4's eight sizes (e2m1), a sign beside each.
+FOUR_BIT_SIZES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # Each process its own tokens (the k-th process the k-th row), compared to
 # the whole model on the same tokens: an answer or a gradient that came back
 # to the wrong process would differ (the second model's review).
@@ -165,10 +200,82 @@ def quantize(folder: Path) -> list[str]:
     return changed
 
 
+def two_to(exponent):
+    """Powers of two as the files keep a scale: an exponent alone, one byte."""
+    import torch
+
+    return (exponent + 127).to(torch.uint8).view(torch.float8_e8m0fnu).contiguous()
+
+
+def store_as_v4(folder: Path) -> dict:
+    """Keeps the folder's weights as DeepSeek V4 Pro's files keep them."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    index, made = {}, {"eightBit": 0, "fourBit": 0}
+    for f in sorted(folder.glob("*.safetensors")):
+        tensors = load_file(str(f))
+        for name in list(tensors):
+            w = tensors[name].float()
+            if V4_EIGHT.search(name):
+                rows, cols = w.shape
+                rb, cb = -(-rows // BLOCK), -(-cols // BLOCK)
+                padded = torch.zeros(rb * BLOCK, cb * BLOCK)
+                padded[:rows, :cols] = w
+                blocks = padded.reshape(rb, BLOCK, cb, BLOCK)
+                e = torch.ceil(torch.log2(blocks.abs().amax(dim=(1, 3)).clamp(min=1e-12) / 448.0))
+                tensors[name] = (blocks / torch.exp2(e)[:, None, :, None]).reshape(rb * BLOCK, cb * BLOCK)[:rows, :cols].to(torch.float8_e4m3fn)
+                made["eightBit"] += 1
+            elif V4_FOUR.search(name):
+                rows, cols = w.shape
+                runs = w.reshape(rows, cols // 32, 32)
+                e = torch.ceil(torch.log2(runs.abs().amax(dim=-1).clamp(min=1e-12) / 6.0))
+                sizes = torch.tensor(FOUR_BIT_SIZES)
+                q = (runs / torch.exp2(e)[..., None]).reshape(rows, cols)
+                code = (q.abs()[..., None] - sizes).abs().argmin(dim=-1) + 8 * (q < 0).long()
+                tensors[name] = (code[:, 0::2] + 16 * code[:, 1::2]).to(torch.uint8).view(torch.int8).contiguous()
+                made["fourBit"] += 1
+            else:
+                continue
+            tensors[name[: -len("weight")] + "scale"] = two_to(e)
+        save_file(tensors, str(f), metadata={"format": "pt"})
+        index.update(dict.fromkeys(tensors, f.name))
+    index_file = folder / "model.safetensors.index.json"
+    if index_file.exists():
+        data = json.loads(index_file.read_text())
+        data["weight_map"] = index
+        index_file.write_text(json.dumps(data))
+    cfg = json.loads((folder / "config.json").read_text())
+    cfg["expert_dtype"] = "fp4"
+    cfg["quantization_config"] = {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "scale_fmt": "ue8m0", "weight_block_size": [BLOCK, BLOCK]}
+    (folder / "config.json").write_text(json.dumps(cfg, indent=1))
+    if not made["eightBit"] or not made["fourBit"]:
+        raise SystemExit(f"the small DeepSeek V4 was not saved under its files' own names: {sorted(index)[:12]}")
+    return made
+
+
+def left_alone(kind: str) -> bool:
+    """Whether the adapter leaves this model's experts alone where PEFT would
+    adapt them (the door's decision, a job's "experts_left")."""
+    return kind.endswith("-left")
+
+
 def make(kind: str, folder: Path) -> dict:
     import torch
 
-    if kind == "glm5":
+    if kind == "v4":
+        from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
+
+        model = DeepseekV4ForCausalLM(DeepseekV4Config(**V4))
+        with torch.no_grad():
+            for name, b in model.named_buffers():
+                if name.endswith("tid2eid"):
+                    b.copy_(torch.stack([torch.randperm(4, generator=torch.Generator().manual_seed(i))[:2] for i in range(b.shape[0])]))
+    elif kind.startswith("glm53"):
+        from transformers import GlmMoeDsaConfig, GlmMoeDsaForCausalLM
+
+        model = GlmMoeDsaForCausalLM(GlmMoeDsaConfig(**GLM53))
+    elif kind == "glm5":
         from transformers import Glm5NextConfig, Glm5NextForConditionalGeneration
 
         model = Glm5NextForConditionalGeneration(Glm5NextConfig(text_config=dict(GLM5_TEXT), vision_config=dict(GLM5_VISION), **GLM5_TOP))
@@ -181,6 +288,8 @@ def make(kind: str, folder: Path) -> dict:
     model = model.to(torch.bfloat16)
     randomize(model)
     model.save_pretrained(str(folder))
+    if kind == "v4":
+        return {"kind": kind, **store_as_v4(folder)}
     names = []
     for f in folder.glob("*.safetensors"):
         from safetensors import safe_open
@@ -194,6 +303,10 @@ def make(kind: str, folder: Path) -> dict:
         if not any(".q_conv1d." in n for n in joined):
             raise SystemExit(f"the small GLM-5 Next was not saved with its q, k and v convolutions apart: {joined[:3]}")
         made["eightBit"] = len(quantize(folder))
+    if kind.startswith("glm53"):
+        made["eightBit"] = len(quantize(folder))
+        if not any(".experts.0." in n for n in names):
+            raise SystemExit(f"the small GLM-5.3 was not saved one expert at a time: {names[:6]}")
     return made
 
 
@@ -263,6 +376,8 @@ def worker(folder: str, out_file: str, how: str) -> None:
 
     world = int(os.environ["WORLD_SIZE"])
     distributed = {"fsdp_size": world}
+    if left_alone(Path(folder).name):
+        adapter.leave_experts_alone(adapter.type_of(folder))
     if how != "plain":
         spread.install(folder)
     if how == "trainer":
@@ -377,6 +492,14 @@ def check(kind: str, work: Path) -> dict:
     folder = work / kind
     folder.mkdir()
     result = {"model": kind, "made": make(kind, folder)}
+    if left_alone(kind):
+        adapter.leave_experts_alone(adapter.type_of(folder))
+    # Opened as the trainer opens it on one GPU: a weight whose rows are not
+    # whole blocks (GLM-5.3's kv_a_proj_with_mqa: 576 rows, here 144) is
+    # opened wrong by transformers alone.
+    import spread
+
+    spread.install_fp8_opening(folder)
     model = load(str(folder))
     whole = {n: v.detach().to("cpu").contiguous() for n, v in model.state_dict().items()}
     model.requires_grad_(False)
@@ -396,7 +519,7 @@ def check(kind: str, work: Path) -> dict:
         result["adapter"] = f"not on CPU: {type(err).__name__}: {str(err)[:160]}"
     del model
     runs = [("corrected", "corrected", PROCESSES), ("trainer", "asTrained", PROCESSES), ("plain", "transformersAlone", PROCESSES)]
-    if kind == "glm5":
+    if kind in ON_FOUR:
         # Four processes: some take no rows of the smallest weights.
         runs.append(("trainer", "asTrainedOnFour", 4))
     for how, key, processes in runs:
@@ -409,14 +532,17 @@ def check(kind: str, work: Path) -> dict:
         return ("failed" not in c and c.get("differCount") == 0 and not c.get("extra")
                 and "__logits__@0" in whole and c.get("sameAnswer") is True and "__loss__@0" in whole and c.get("sameStep") is True)
 
-    # The trainer keeps glm5's experts whole (its adapter leaves them alone)
-    # and gathers glm4's (its adapter trains them).
-    want_whole = kind == "glm5"
+    # The trainer keeps every one's experts whole but glm4's (its adapter
+    # trains them, so they are gathered).
+    want_whole = kind != "glm4"
     chose = bool((result["asTrained"].get("distributed") or {}).get("ep_size"))
     result["expertsWhole"] = chose
     result["ok"] = (passed(result["corrected"]) and passed(result["asTrained"]) and chose == want_whole
-                    and (kind != "glm5" or passed(result["asTrainedOnFour"])))
+                    and (kind not in ON_FOUR or passed(result["asTrainedOnFour"])))
     return result
+
+
+ON_FOUR = ("glm5", "glm53-left", "v4")
 
 
 def main() -> int:
@@ -428,7 +554,9 @@ def main() -> int:
 
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        for kind in ("glm5", "glm4"):
+        # (glm4 first of its type: once its experts are left alone in this
+        # process, they are for every later model of the type.)
+        for kind in sys.argv[1:] or ("glm5", "glm4", "glm4-left", "glm53-left", "v4"):
             r = check(kind, Path(tmp))
             print(json.dumps(r), flush=True)
             results.append(r)

@@ -6,8 +6,9 @@ PeftModel.from_pretrained on the base) answers as it did when trained.
 
 The small GLM-4.5 Air of tests/check_spread.py (Glm4Moe: PEFT adapts its
 routed experts as one fused weight beside every linear layer, its router
-left alone: trainer/adapter.py) and the small GLM-5 Next (whose experts the
-adapter leaves alone). For each: the adapter
+left alone: trainer/adapter.py), the small GLM-5 Next (whose experts the
+adapter leaves alone), and the small GLM-5.3, whose experts PEFT would adapt
+and an adapter spread across GPUs leaves alone. For each: the adapter
 attached as the trainer attaches it, from a random start that changes the
 answer, saved with save_pretrained; the base loaded again and the adapter
 loaded onto it, every key of it checked (strict); the answers to the same
@@ -35,6 +36,8 @@ def reload(kind: str, work: Path) -> dict:
     folder = work / kind
     folder.mkdir()
     C.make(kind, folder)
+    if C.left_alone(kind):
+        C.adapter.leave_experts_alone(C.adapter.type_of(folder))
     model = C.load(str(folder))
     model.requires_grad_(False)
     peft = C.attach(model)
@@ -53,6 +56,16 @@ def reload(kind: str, work: Path) -> dict:
     out = {"model": kind, "adapterKeys": len(keys), "fusedExpertKeys": sum(1 for k in keys if ".experts." in k and not any(p.isdigit() for p in k.split(".experts.")[1].split(".")[:1])),
            "routerKeys": sum(1 for k in keys if ".mlp.gate." in k),
            "targetParameters": sorted(json.loads((saved / "adapter_config.json").read_text()).get("target_parameters") or [])[:6]}
+    if C.left_alone(kind):
+        # A serving process starts with PEFT as it ships, and reads from the
+        # adapter whether it left the experts alone (server/serve.py).
+        from peft.utils import transformers_weight_conversion as conversion
+
+        kind_of = C.adapter.type_of(folder)
+        conversion._MODEL_TO_CONVERSION_PATTERN[kind_of] = "qwen2_moe"
+        out["experts"] = "untouched" if C.adapter.experts_untouched(saved) else "trained"
+        if out["experts"] == "untouched":
+            C.adapter.leave_experts_alone(kind_of)
     fresh = C.load(str(folder))
     fresh.requires_grad_(False)
     said = []
@@ -82,7 +95,7 @@ def reload(kind: str, work: Path) -> dict:
 def main() -> int:
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        for kind in ("glm4", "glm5"):
+        for kind in ("glm4", "glm5", "glm53-left"):
             r = reload(kind, Path(tmp))
             print(json.dumps(r), flush=True)
             results.append(r)

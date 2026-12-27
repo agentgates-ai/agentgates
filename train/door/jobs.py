@@ -373,7 +373,11 @@ class Jobs:
         away = self.cluster.missing(self.gpus) if self.cluster is not None else None
         if away:
             raise JobError(away, 409, "cluster_not_whole")
+        if entry is not None and goal != "code" and start_from and start_from["method"] == "lora" and hub.experts_left(entry) and self._trains_experts(start_from["path"]):
+            entry = {**entry, "expertsTrained": True}
         parallel = self._parallel_for(base, entry, settings, goal) if goal != "code" and entry is not None and self.gpus else None
+        if parallel and parallel.get("parallel") == "shard" and hub.experts_left(entry):
+            parallel["expertsLeft"] = True
         if parallel and parallel.get("parallel") == "shard" and goal == "reward":
             # Unmeasured, and far from the price of a step: each word the
             # reward goal writes would gather every layer from every GPU (the
@@ -452,7 +456,7 @@ class Jobs:
         # At 4 bits: the weights, their room, and a row of FOUR_BIT_MIN_TOKENS.
         need4 = (hub.four_bit_need(entry) + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9
         have = f"{n} x {min(sizes):.0f} GB"
-        spread4 = hub.four_bit_spread_need(entry, n) if n > 1 and hub.experts_whole(entry, n) and hub.experts_at_4_bits(entry) else None
+        spread4 = hub.four_bit_spread_need(entry, n) if n > 1 and hub.experts_whole(entry, n) and hub.experts_at_4_bits(entry, True) else None
         spread_words = (f", or about {(spread4 + hub.FOUR_BIT_MIN_TOKENS * hub.token_bytes(entry)) / 1e9:.0f} GB on each of this machine's {n} GPUs "
                         "with its experts alone read at 4 bits") if spread4 is not None else ""
         if bits == 4:
@@ -615,6 +619,13 @@ class Jobs:
             else:
                 on = {"model": under["model"], "path": str(under["path"]), "opened": under["opened"]} if under else None
         return {"model": model, "path": str(folder), "method": method, "base": opened_base, "goal": state.get("goal") or record.get("goal"), "on": on}
+
+    @staticmethod
+    def _trains_experts(folder: str) -> bool:
+        """Whether an adapter trained its mixture's experts themselves (PEFT's
+        target_parameters in its adapter_config.json)."""
+        cfg = read_json(Path(folder) / "adapter_config.json") or {}
+        return any("gate.weight" not in str(p) for p in cfg.get("target_parameters") or [])
 
     def _gpu_shape(self) -> str:
         if not self.gpus:
@@ -816,6 +827,9 @@ class Jobs:
                 # follow; the trainer never decides it from the model's config.
                 "experts_four": bool(job["base"] and (job.get("parallel") or {}).get("bits") == 4
                                      and hub.experts_four(entry, opened=(job.get("parallel") or {}).get("parallel") == "shard")),
+                # Spread, an adapter that leaves alone the experts one GPU's
+                # adapter would train (door/hub.py experts_left).
+                "experts_left": bool((job.get("parallel") or {}).get("expertsLeft")),
                 # The format its experts are made 4 bits in (hub.FORMATS): the
                 # trainer follows it and writes it into model.json, and the
                 # model is served in it.

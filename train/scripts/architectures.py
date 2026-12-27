@@ -26,7 +26,13 @@ Read from the two libraries' own source files, parsed and never run:
   dispatches the tokens to them, every rule of it on the experts), and
   PEFT's adapter leaves them alone (PEFT trains the fused experts of the
   model types transformers converts the way Mixtral's and Qwen2-MoE's files
-  are).
+  are);
+- expertsLeft: the model types that plan their experts so and whose experts
+  PEFT would train: on one GPU the trainer's adapter trains them; spread
+  across GPUs it leaves them alone (trainer/adapter.py leave_experts_alone),
+  so each GPU keeps its own whole, and the engine serves the adapter;
+- fourBitSpread: those of expertsLeft whose experts have the layout read at 4
+  bits, once spread so.
 
 The image's build checks the file against the libraries it installed
 (tests/test_hub.py inside the image), so it cannot drift from them.
@@ -122,7 +128,10 @@ class Lora:
             return False
         tree = self.tree(path)
         self.visiting.add(key)
-        imports: dict[str, Path | None] = {}
+        # A name as this file knows it: the file it comes from, and its name
+        # there (vLLM serves GLM-5.3 with DeepSeek V3.2's class, imported
+        # `as GlmMoeDsaForCausalLM`).
+        imports: dict[str, tuple[Path | None, str]] = {}
         # Imports at the module's level, those under an `if` too: a package
         # that picks its GPU maker's code binds a name once per maker, and
         # NVIDIA's binding is the one kept (the machines are NVIDIA's).
@@ -133,12 +142,12 @@ class Lora:
                 where = self.file_of(node.module or "", path, node.level)
                 for a in node.names:
                     name = a.asname or a.name
-                    if name not in imports or rank(where) < rank(imports[name]):
-                        imports[name] = where
+                    if name not in imports or rank(where) < rank(imports[name][0]):
+                        imports[name] = (where, a.name)
         found = False
         if not any(isinstance(n, ast.ClassDef) and n.name == cls for n in tree.body) and cls in imports:
             # A name the file re-exports from another.
-            found = self.takes(imports[cls], cls, depth + 1)
+            found = self.takes(*imports[cls], depth + 1)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and node.name == cls:
                 for b in node.bases:
@@ -147,7 +156,7 @@ class Lora:
                         continue
                     if name == "SupportsLoRA":
                         found = True
-                    elif name in imports and self.takes(imports[name], name, depth + 1):
+                    elif name in imports and self.takes(*imports[name], depth + 1):
                         found = True
                     elif any(isinstance(n, ast.ClassDef) and n.name == name for n in tree.body) and self.takes(path, name, depth + 1):
                         found = True
@@ -226,10 +235,9 @@ def module_dict(path: Path, name: str) -> dict:
     return out
 
 
-def experts_whole(tf: Path, peft: Path) -> set[str]:
-    """The model types whose experts the trainer keeps whole on their own
-    GPU when spread: a config class in the model's folder plans its experts
-    so, and PEFT does not adapt them."""
+def experts_planned(tf: Path) -> set[str]:
+    """The model types a config class of whose folder plans the experts whole
+    on their own GPU, and nothing else."""
     planned: set[str] = set()
     for path in sorted((tf / "models").glob("*/configuration_*.py")):
         tree = ast.parse(path.read_text("utf-8"))
@@ -250,28 +258,13 @@ def experts_whole(tf: Path, peft: Path) -> set[str]:
                     plans = True
         if plans:
             planned |= types
-    # PEFT's own: model type -> the family its files convert as, and the
-    # families whose fused experts it adapts.
-    conversion = peft / "utils" / "transformers_weight_conversion.py"
-    family = module_dict(tf / "conversion_mapping.py", "_MODEL_TO_CONVERSION_PATTERN")
-    family.update(module_dict(conversion, "_MODEL_TO_CONVERSION_PATTERN"))
-    tree = ast.parse(conversion.read_text("utf-8"))
-    adapted_families: dict[str, set[str]] = {}
-    for node in tree.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for t in targets:
-                if isinstance(t, ast.Name) and t.id in ("_MOE_TARGET_MODULE_MAPPING", "_MOE_FUSED_TARGETS") and isinstance(node.value, ast.Dict):
-                    adapted_families[t.id] = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
-    adapted = adapted_families.get("_MOE_TARGET_MODULE_MAPPING", set()) & adapted_families.get("_MOE_FUSED_TARGETS", set())
-    if not adapted:
-        raise SystemExit(f"{conversion}: no families whose experts PEFT adapts")
-    return {t for t in planned if family.get(t) not in adapted}
+    return planned
 
 
 def peft_leaves_alone(tf: Path, peft: Path, types: set[str]) -> set[str]:
-    """Of these model types, those whose experts PEFT's adapter leaves alone
-    (the same reading as experts_whole's)."""
+    """Of these model types, those whose experts PEFT's adapter leaves alone:
+    PEFT's own map of model types to the family their files convert as, and
+    the families whose fused experts it adapts."""
     conversion = peft / "utils" / "transformers_weight_conversion.py"
     family = module_dict(tf / "conversion_mapping.py", "_MODEL_TO_CONVERSION_PATTERN")
     family.update(module_dict(conversion, "_MODEL_TO_CONVERSION_PATTERN"))
@@ -305,11 +298,10 @@ FOUR_BIT_LAYOUT = {"is_transposed": False, "is_concatenated": True, "has_bias": 
 FOUR_BIT_PARAMS = {"gate_up_proj", "up_proj", "down_proj"}
 
 
-def four_bit_experts(tf: Path, peft: Path) -> set[str]:
-    """The model types whose experts the image reads at 4 bits
-    (architectures.json fourBitExperts): every experts class of the model's
-    modeling file has the layout FOUR_BIT_LAYOUT names and the parameters
-    FOUR_BIT_PARAMS, and PEFT's adapter leaves the experts alone."""
+def four_bit_layout(tf: Path) -> set[str]:
+    """The model types whose experts have the layout the image reads at 4
+    bits: every experts class of the model's modeling file has the layout
+    FOUR_BIT_LAYOUT names and the parameters FOUR_BIT_PARAMS."""
     readable: set[str] = set()
     for folder in sorted(p for p in (tf / "models").iterdir() if p.is_dir()):
         classes, bad = 0, False
@@ -351,7 +343,7 @@ def four_bit_experts(tf: Path, peft: Path) -> set[str]:
                         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                         if any(isinstance(t, ast.Name) and t.id == "model_type" for t in targets) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                             readable.add(node.value.value)
-    return peft_leaves_alone(tf, peft, readable) - NOT_FOUR_BIT.keys()
+    return readable - NOT_FOUR_BIT.keys()
 
 
 def main() -> None:
@@ -376,6 +368,9 @@ def main() -> None:
             serves[arch] = {"adapters": lora.takes(where, cls)}
     version = lambda folder, mod: next((l.split("=", 1)[1].strip().strip('"\'') for l in (folder / mod).read_text("utf-8").splitlines()
                                        if l.startswith("__version__")), None)
+    planned = experts_planned(tf)
+    alone = peft_leaves_alone(tf, pf, planned)
+    four = four_bit_layout(tf)
     out = {
         "about": "Model architectures this training image trains (transformers, no code from the model's repository) and serves (vLLM, and with an adapter): scripts/architectures.py",
         "transformers": version(tf, "__init__.py"),
@@ -384,8 +379,10 @@ def main() -> None:
         "needsLibrary": {k: NEEDS_LIBRARY[k] for k in sorted(NEEDS_LIBRARY)},
         "spreads": sorted((trains & spreading(tf)) - NOT_SPREAD.keys() - NEEDS_LIBRARY.keys()),
         "notSpread": {k: NOT_SPREAD[k] for k in sorted(NOT_SPREAD)},
-        "expertsWhole": sorted(experts_whole(tf, pf)),
-        "fourBitExperts": sorted(four_bit_experts(tf, pf)),
+        "expertsWhole": sorted(alone & planned),
+        "expertsLeft": sorted(planned - alone),
+        "fourBitExperts": sorted(peft_leaves_alone(tf, pf, four)),
+        "fourBitSpread": sorted((planned - alone) & four),
         "notFourBit": {k: NOT_FOUR_BIT[k] for k in sorted(NOT_FOUR_BIT)},
         "serves": {k: serves[k] for k in sorted(serves)},
     }

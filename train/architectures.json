@@ -622,6 +622,37 @@
   "unlimited_ocr_vision_encoder",
   "zaya"
  ],
+ "expertsLeft": [
+  "afmoe",
+  "beam",
+  "cohere2_moe",
+  "deepseek_v2",
+  "deepseek_v3",
+  "deepseek_v32",
+  "dots1",
+  "ernie4_5_moe",
+  "exaone_moe",
+  "flex_olmo",
+  "glm4_moe",
+  "glm4_moe_lite",
+  "glm4v_moe",
+  "glm_moe_dsa",
+  "hunyuan_v1_moe",
+  "longcat_flash",
+  "mellum",
+  "minimax",
+  "minimax_m2",
+  "mixtral",
+  "olmoe",
+  "qwen2_moe",
+  "qwen3_moe",
+  "qwen3_next",
+  "qwen3_omni_moe",
+  "qwen3_omni_moe_text",
+  "qwen3_omni_moe_thinker",
+  "sarvam_mla",
+  "solar_open"
+ ],
  "fourBitExperts": [
   "axk1",
   "axk2",
@@ -705,6 +736,36 @@
   "unlimited_ocr_vision",
   "unlimited_ocr_vision_encoder",
   "zaya"
+ ],
+ "fourBitSpread": [
+  "afmoe",
+  "beam",
+  "cohere2_moe",
+  "deepseek_v2",
+  "deepseek_v3",
+  "deepseek_v32",
+  "dots1",
+  "ernie4_5_moe",
+  "exaone_moe",
+  "flex_olmo",
+  "glm4_moe",
+  "glm4_moe_lite",
+  "glm4v_moe",
+  "glm_moe_dsa",
+  "hunyuan_v1_moe",
+  "longcat_flash",
+  "mellum",
+  "minimax",
+  "minimax_m2",
+  "mixtral",
+  "olmoe",
+  "qwen2_moe",
+  "qwen3_moe",
+  "qwen3_next",
+  "qwen3_omni_moe",
+  "qwen3_omni_moe_text",
+  "qwen3_omni_moe_thinker",
+  "solar_open"
  ],
  "notFourBit": {
   "qwen4_exp": "its n-gram table is an embedding, which 4 bits leave at 16 bits: the 4-bit estimate would plan a machine that cannot hold it",
@@ -974,7 +1035,7 @@
    "adapters": true
   },
   "GlmMoeDsaForCausalLM": {
-   "adapters": false
+   "adapters": true
   },
   "GlmOcrForConditionalGeneration": {
    "adapters": true

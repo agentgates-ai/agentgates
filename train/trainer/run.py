@@ -873,6 +873,14 @@ def main(job_path: str) -> None:
     processes = int(os.environ.get("WORLD_SIZE", "1") or 1)
     spread_config = None
     read_from = weights_of(job)
+    goes_on = start_from["path"] if start_from and start_from.get("method") == "lora" and method == "lora" else None
+    if job.get("experts_left") or (goes_on and adapter.experts_untouched(goes_on)):
+        # Its experts left alone, by the door's plan or as the adapter it
+        # goes on from was: decided before the model is spread, since each
+        # GPU keeps its own experts whole only then (spread.config).
+        adapter.leave_experts_alone(adapter.type_of(read_from))
+        if job.get("experts_left"):
+            say("its experts are left as they are: the adapter trains every other layer, and each GPU keeps its own experts whole")
     if not shard and spread.block_of(read_from) is not None:
         # A checkpoint kept at 8 bits in blocks, opened to 16 bits on one GPU
         # as spread (each value with its own block's scale), and as the

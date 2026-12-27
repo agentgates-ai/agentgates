@@ -1574,7 +1574,7 @@ class DoorTests(DoorCase):
         job = self.wait_state(self.post_json("/jobs", spec)[1]["job"]["id"])
         self.assertEqual(job["state"], "done", job)
         told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
-        self.assertEqual((told["parallel"], told["bits"], told["experts_four"], told["experts_format"]), ("shard", 4, True, "block"))
+        self.assertEqual((told["parallel"], told["bits"], told["experts_four"], told["experts_format"], told["experts_left"]), ("shard", 4, True, "block", False))
         log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
         self.assertIn("its experts alone are read at 4 bits, every other weight at 16, to train an adapter spread across its 2 GPUs, about 18.0 GB on each", log)
         # One process a GPU, as a model spread at 16 bits (one GPU alone only
@@ -1594,7 +1594,15 @@ class DoorTests(DoorCase):
         catalog["models"][0]["moe_layers"] = None
         status, body = self.post_json("/jobs/check", spec)
         self.assertEqual((status, body["code"]), (400, "does_not_fit"), body)
+        # One whose experts one GPU's adapter trains (Qwen3 30B-A3B's kind):
+        # spread, they are left alone and read at 4 bits, and the trainer is
+        # told (session 32); on one GPU nothing of it is read at 4 bits.
         catalog["models"][0].update(moe_layers=40, model_type="qwen3_moe")
+        job = self.wait_state(self.post_json("/jobs", {**spec, "settings": {"bits": 4}})[1]["job"]["id"])
+        self.assertEqual((job["state"], job["parallel"]["expertsLeft"]), ("done", True), job)
+        told = json.loads((self.root / "data" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual((told["experts_left"], told["experts_four"], told["parallel"]), (True, True, "shard"))
+        self.door.jobs.gpus = self.door.jobs.gpus[:1]
         status, body = self.post_json("/jobs/check", {**spec, "settings": {"bits": 4}})
         self.assertEqual((status, body["code"]), (400, "bad_setting"), body)
 

@@ -302,15 +302,15 @@ class HubTests(unittest.TestCase):
     def test_a_mixture_spread_keeps_its_experts_whole_or_counts_them_gathered(self):
         # Spread across GPUs, a mixture whose experts stay whole on their GPU
         # (its model type keeps them so, its experts divide by the GPUs)
-        # holds its share and two layers; one whose experts are gathered
-        # (its adapter trains them) holds twelve layers' worth beside its
-        # share (Train your AI session 22, proof 1a: GLM-4.5 Air on four 80
-        # GB GPUs ran out of memory where two were counted; on four H200s it
-        # reserved about eleven layers' worth).
+        # holds its share and two layers; one whose experts are gathered (a
+        # job that goes on from an adapter that trained them) holds twelve
+        # layers' worth beside its share (Train your AI session 22, proof 1a:
+        # GLM-4.5 Air on four 80 GB GPUs ran out of memory where two were
+        # counted; on four H200s it reserved about eleven layers' worth).
         glm53 = {"params": 321_323_031_390, "layers": 45, "moe": True, "experts": 288, "model_type": "glm5_next",
                  "architecture": "Glm5NextForConditionalGeneration"}
         air = {"params": 110_468_824_832, "layers": 46, "moe": True, "experts": 128, "model_type": "glm4_moe",
-               "architecture": "Glm4MoeForCausalLM"}
+               "architecture": "Glm4MoeForCausalLM", "expertsTrained": True}
         qwen36 = {"params": 35_951_822_704, "layers": 40, "moe": True, "experts": 256, "model_type": "qwen3_5_moe",
                   "architecture": "Qwen3_5MoeForConditionalGeneration"}
         self.assertIn("glm5_next", hub.architectures()["expertsWhole"])
@@ -339,6 +339,52 @@ class HubTests(unittest.TestCase):
         listed = {m["id"]: m for m in json.loads((Path(__file__).resolve().parent.parent / "models.json").read_text())["models"]}
         self.assertEqual((listed["qwen3-30b-a3b"]["experts"], listed["qwen3.6-35b-a3b"]["experts"]), (128, 256))
 
+    # The largest mixtures as their repositories' config.json and headers give
+    # them (Hugging Face, 2026-12-26).
+    GLM53 = {"params": 753_329_940_480, "layers": 78, "moe": True, "experts": 256, "expert_width": 2048, "hidden": 6144, "vocab": 154880, "moe_layers": 75,
+             "model_type": "glm_moe_dsa", "architecture": "GlmMoeDsaForCausalLM", "quantized": "fp8"}
+    V4_PRO = {"params": 1_598_839_674_782, "layers": 61, "moe": True, "experts": 384, "expert_width": 3072, "hidden": 7168, "vocab": 129280, "moe_layers": 61,
+              "model_type": "deepseek_v4", "architecture": "DeepseekV4ForCausalLM", "quantized": "fp8"}
+
+    def test_the_largest_mixtures_across_a_machine_or_a_cluster(self):
+        # Train your AI session 32. GLM-5.3's experts, which one GPU's
+        # adapter trains, are left alone spread across GPUs, so each GPU
+        # keeps its own whole: on 8 B300s or 16 H200s at 16 bits, where 64
+        # B300s were asked for while they were gathered.
+        whole = lambda e, n, gb: {k: v for k, v in (hub.plan_for(e, [float(gb)] * n) or {}).items() if k != "tokens"}
+        self.assertTrue(hub.experts_left(self.GLM53))
+        self.assertEqual(whole(self.GLM53, 8, 268), {"parallel": "shard", "gpus": 8, "perGpuGb": 236.9})
+        self.assertEqual(whole(self.GLM53, 16, 141), {"parallel": "shard", "gpus": 16, "perGpuGb": 119.2})
+        self.assertEqual(whole(self.GLM53, 8, 96), {"parallel": "shard", "gpus": 8, "bits": 4, "perGpuGb": 78.9})
+        # A job that goes on from an adapter that trained them keeps its
+        # shape: gathered, and never at 4 bits.
+        trained = {**self.GLM53, "expertsTrained": True}
+        self.assertFalse(hub.experts_left(trained) or hub.experts_whole(trained, 8))
+        self.assertEqual(whole(trained, 8, 268), {})
+        self.assertEqual(whole(trained, 64, 268)["perGpuGb"], 261.2)
+        self.assertIn("full width", hub.four_bit_problem(trained, opened=True))
+        # DeepSeek V4 Pro: every layer holds experts, though its config names
+        # none dense; a layer being worked on brings the rest of its weights
+        # alone, not its 50 GB of experts.
+        self.assertEqual(hub.moe_layers_of({"model_type": "deepseek_v4", "num_hidden_layers": 61, "n_routed_experts": 384}), 61)
+        self.assertEqual(whole(self.V4_PRO, 8, 268), {"parallel": "shard", "gpus": 8, "bits": 4, "perGpuGb": 168.1})
+        self.assertEqual(whole(self.V4_PRO, 16, 268), {"parallel": "shard", "gpus": 16, "perGpuGb": 253.2})
+        self.assertEqual(whole(self.V4_PRO, 32, 141), {"parallel": "shard", "gpus": 32, "perGpuGb": 128.3})
+        self.assertEqual(whole(self.V4_PRO, 8, 141), {})
+        # Its experts do not divide by 72 GPUs: gathered, and too much.
+        self.assertFalse(hub.experts_whole(self.V4_PRO, 72))
+
+    def test_on_one_gpu_nothing_of_that_changes(self):
+        # Qwen3 30B-A3B's experts are trained by one GPU's adapter, as before,
+        # and it is still not read at 4 bits there.
+        qwen3 = {"params": 30_532_122_624, "layers": 48, "moe": True, "experts": 128, "expert_width": 768, "hidden": 2048, "vocab": 151936, "moe_layers": 48,
+                 "model_type": "qwen3_moe", "architecture": "Qwen3MoeForCausalLM"}
+        self.assertIsNone(hub.plan_for(qwen3, [24.0]))
+        self.assertFalse(hub.experts_four(qwen3))
+        self.assertTrue(hub.experts_four(qwen3, opened=True))
+        self.assertEqual(hub.plan_for(qwen3, [80.0])["parallel"], "one")
+        self.assertEqual({k: v for k, v in hub.plan_for(qwen3, [24.0] * 2).items() if k != "tokens"}["bits"], 4)
+
     def test_a_mixture_at_4_bits_across_gpus_reads_its_experts_alone_at_4_bits(self):
         # Train your AI session 30: a mixture whose experts stay whole on
         # their GPU trains spread across every GPU with its experts alone at 4
@@ -364,14 +410,16 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.plan_for(qwen36, [24, 24]), {"parallel": "shard", "gpus": 2, "bits": 4, "perGpuGb": 18.0, "tokens": 1792})
         self.assertEqual(hub.plan_for(qwen36, [24, 24], bits=4)["parallel"], "shard")
         self.assertIsNone(hub.plan_for(qwen36, [24, 24], bits=16))
-        # One GPU that holds it at 4 bits is still planned first.
-        self.assertEqual(hub.plan_for(qwen36, [48, 48])["parallel"], "one")
+        # Two of 48 GB hold it at 16 bits, its experts never gathered; asked
+        # for 4 bits, one GPU that holds it is planned first.
+        self.assertEqual(hub.plan_for(qwen36, [48, 48]), {"parallel": "shard", "gpus": 2, "perGpuGb": 45.3})
+        self.assertEqual(hub.plan_for(qwen36, [48, 48], bits=4)["parallel"], "one")
         # Its experts' layers unknown, or more than its parameters: no plan.
         self.assertIsNone(hub.plan_for({**qwen36, "moe_layers": None}, [24, 24]))
         self.assertIsNone(hub.plan_for({**qwen36, "moe_layers": 400}, [24, 24]))
         # Its experts divided unevenly across the GPUs, or gathered: no plan.
         self.assertIsNone(hub.plan_for(qwen36, [24, 24, 24]))
-        self.assertIsNone(hub.plan_for({**qwen36, "model_type": "qwen3_moe"}, [24, 24]))
+        self.assertIsNone(hub.plan_for({**qwen36, "model_type": "qwen3_moe", "expertsTrained": True}, [24, 24]))
         # GLM-5.3 Flash, kept at 8 bits in its files (opened to 16 bits first),
         # on eight 80 GB GPUs: about 37 GB a GPU. Not on one GPU at 4 bits.
         glm53 = {"params": 321_323_031_390, "layers": 45, "moe": True, "experts": 288, "expert_width": 2048, "hidden": 4096, "vocab": 154880,
