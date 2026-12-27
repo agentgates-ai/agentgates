@@ -141,6 +141,20 @@ def clean_settings(raw) -> dict:
     return out
 
 
+def rows_at_once(goal: str | None, settings: dict | None) -> int:
+    """How many rows a step of this goal holds together at the least: a pair's
+    two answers, every answer the reward goal writes to a prompt."""
+    return int((settings or {}).get("generations") or 8) if goal == "reward" else 2 if goal == "prefer" else 1
+
+
+def room_words(goal: str | None, settings: dict | None, tokens: int) -> str:
+    """What a step has room for, in words, by its goal."""
+    rows = rows_at_once(goal, settings)
+    if rows == 1:
+        return f"rows of about {tokens} tokens"
+    return f"{'pairs of answers' if goal == 'prefer' else f'{rows} answers at once'}, each with its prompt about {tokens // rows} tokens"
+
+
 class Steps:
     """Whether a preset's trainer still says anything: its progress (each
     step, each part of one, each evaluation batch) and its log."""
@@ -547,7 +561,7 @@ class Jobs:
         if kept and entry.get("moe"):
             # (More than a dense layer's: every expert's own is kept.)
             raise JobError(f'{base} is a mixture of experts: every weight of it trains with each layer\'s work worked out again on the way back. Leave "gradient_checkpointing" out, or true', code="bad_setting")
-        plan = hub.plan_for(entry, sizes, method, bits, copy, kept)
+        plan = hub.plan_for(entry, sizes, method, bits, copy, kept, rows_at_once(goal, settings))
         if plan is not None:
             return plan
         if kept and hub.plan_for(entry, sizes, method, bits, copy) is not None:
@@ -976,13 +990,13 @@ class Jobs:
                 plan = job.get("parallel") or {}
                 if plan.get("parallel") == "shard":
                     self._log(job_id, f"it is spread across the {'machine' if others is None else 'cluster'}'s {plan['gpus']} GPUs to train, about {plan.get('perGpuGb')} GB on each (an estimate)"
-                              + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") and plan.get("bits") != 4 else ""))
+                              + (f", with room for {room_words(job['goal'], job.get('settings'), plan['tokens'])}" if plan.get("tokens") and plan.get("bits") != 4 else ""))
                 if plan.get("bits") == 4:
                     where = (f"its experts alone are read at 4 bits, every other weight at 16, to train an adapter spread across its {plan['gpus']} GPUs, about {plan.get('perGpuGb')} GB on each (an estimate)"
                              if plan.get("parallel") == "shard" else f"its weights are read at 4 bits to train an adapter on one GPU, about {plan.get('perGpuGb')} GB (an estimate)")
-                    self._log(job_id, where + (f", with room for rows of about {plan['tokens']} tokens" if plan.get("tokens") else ""))
+                    self._log(job_id, where + (f", with room for {room_words(job['goal'], job.get('settings'), plan['tokens'])}" if plan.get("tokens") else ""))
                 elif plan.get("tokens") and plan.get("parallel") != "shard" and (job.get("settings") or {}).get("method") != "full":
-                    self._log(job_id, f"about {plan.get('perGpuGb')} GB on {'each GPU, a copy on each' if plan.get('gpus') != 1 else 'the GPU'} (an estimate), with room for rows of about {plan['tokens']} tokens: "
+                    self._log(job_id, f"about {plan.get('perGpuGb')} GB on {'each GPU, a copy on each' if plan.get('gpus') != 1 else 'the GPU'} (an estimate), with room for {room_words(job['goal'], job.get('settings'), plan['tokens'])}: "
                                       "this model's attention takes memory by the square of a row's length")
                 elif plan.get("tokens") and plan.get("parallel") != "shard":
                     where = "each GPU, a copy on each" if plan.get("gpus") != 1 else "the GPU" if len(self.gpus) == 1 else f"the first of its {len(self.gpus)} GPUs (a copy on each would not fit)"

@@ -1593,6 +1593,29 @@ class DoorTests(DoorCase):
         log = (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text()
         self.assertIn("its weights are read at 4 bits to train an adapter on one GPU, about 6.0 GB", log)
 
+    def test_a_reward_step_and_a_pair_have_their_own_room(self):
+        # The second model's third review of Train your AI session 32: on
+        # gpt-oss 20B the reward goal was refused prompts that fit.
+        catalog = json.loads((self.root / "models.json").read_text())
+        catalog["models"][0].update(params=20_914_757_184, weights_bytes=13_700_000_000, layers=24, vocab=201_088, moe=True, model_type="gpt_oss", experts=32,
+                                    expert_width=2880, hidden=2880, moe_layers=24, architecture="GptOssForCausalLM", quantized="mxfp4", heads=64, chosen=4)
+        catalog["models"][0].pop("fits", None)
+        self.door.models.catalog = catalog
+        self.door.jobs.gpus = [{"name": "NVIDIA H100", "memoryGb": 80}]
+        long = " ".join(["word"] * 1500)
+        self.put_file("reward.jsonl", json.dumps({"prompt": long, "outcomes": {"up": 1, "down": -1}}).encode() + b"\n")
+        status, body = self.post_json("/jobs/check", {"goal": "reward", "base": "toy-1b", "data": ["reward.jsonl"]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["job"]["parallel"]["tokens"], 8 * (1952 + 512))
+        self.put_file("pairs.jsonl", b'{"prompt":"a","chosen":"b","rejected":"c"}\n')
+        status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"], "settings": {"max_length": 5000}})
+        self.assertEqual(status, 200, body)
+        self.assertGreater(body["job"]["parallel"]["tokens"], 2 * 5000)
+        status, body = self.post_json("/jobs/check", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"], "settings": {"max_length": 7000}})
+        self.assertEqual((status, body["code"]), (409, "rows_too_long"), body)
+        job = self.wait_state(self.post_json("/jobs", {"goal": "prefer", "base": "toy-1b", "data": ["pairs.jsonl"]})[1]["job"]["id"])
+        self.assertIn("with room for pairs of answers, each with its prompt about", (self.root / "data" / "jobs" / job["id"] / "log.txt").read_text())
+
     def test_the_check_says_when_a_machine_cannot_answer_with_what_it_trains(self):
         # Train your AI session 32: a model spread at 4 bits is trained on
         # cards that cannot answer with it (a layer's experts are read back

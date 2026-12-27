@@ -441,6 +441,27 @@ class HubTests(unittest.TestCase):
         self.assertEqual(hub.plan_for(oss, [80, 80])["parallel"], "replica")
         self.assertNotIn("tokens", hub.plan_for({"params": 14_768_307_200, "layers": 40, "hidden": 5120, "vocab": 151_936, "model_type": "qwen3", "architecture": "Qwen3ForCausalLM", "heads": 40}, [80]))
 
+    def test_several_short_rows_hold_more_than_one_long_one(self):
+        """The second model's third review of Train your AI session 32: a
+        reward step holds eight answers, and the longest single row divided by
+        eight left out prompts of 500 tokens where 1,958 fit."""
+        oss = {"params": 20_914_757_184, "layers": 24, "vocab": 201_088, "moe": True, "model_type": "gpt_oss", "experts": 32, "expert_width": 2880, "hidden": 2880,
+               "architecture": "GptOssForCausalLM", "quantized": "mxfp4", "heads": 64, "chosen": 4}
+        prompts = [hub.plan_for(oss, [float(g)], rows=8)["tokens"] // 8 - 512 for g in (80, 96, 141, 180)]
+        self.assertEqual(prompts, [1952, 2592, 4032, 4992])
+        self.assertTrue(all(got <= fits < got + 64 for got, fits in zip(prompts, (1958, 2611, 4035, 5015))), "by the reviewer's own count")
+        # A pair's two answers: each more than half of the longest row.
+        for entry, n in ((self.V4_PRO, 16), (self.GLM53, 8)):
+            one, two = (hub.plan_for(entry, [268.0] * n, rows=r)["tokens"] for r in (1, 2))
+            self.assertGreater(two / 2, 1.2 * one / 2)
+            room = 2 * hub.row_need(entry, two // 2, spread=True)
+            self.assertLessEqual(room, hub.row_need(entry, one + 256, spread=True))
+        # Whether a model fits does not hang on the goal, and where nothing
+        # goes by the square a step holds what it held.
+        self.assertIsNone(hub.plan_for(oss, [48.0], rows=8))
+        plain = {"params": 27_781_427_952, "vocab": 248_320, "hidden": 5120, "layers": 64, "model_type": "qwen3_5"}
+        self.assertTrue(abs(hub.plan_for(plain, [96.0], rows=8, bits=4)["tokens"] - hub.plan_for(plain, [96.0], bits=4)["tokens"]) <= 512)
+
     def test_which_machine_answers_with_what_it_trained(self):
         """GLM-5.3 Flash trained on four 96 GB cards and ran out of memory
         loading to answer (Train your AI session 32): what answering takes

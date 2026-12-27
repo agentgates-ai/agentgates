@@ -610,23 +610,24 @@ def four_bit_spread_need(entry: dict, gpus: int) -> float | None:
     return share + LAYERS_HELD * rest * 2 / layers + 2 * 2 * experts_layer_values(entry) / gpus
 
 
-def four_bit_spread_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
+def four_bit_spread_plan(entry: dict, gpus_gb: list[float], rows: int = 1) -> dict | None:
     """An adapter on a mixture spread across every GPU of the machine with
     its routed experts alone read at 4 bits (each GPU its own whole experts,
     the rest at 16 bits spread as at full width), or None: one GPU, a model
     whose experts are not kept whole on their GPUs, or one whose experts'
     size the entry does not say, or no room for a row of
-    FOUR_BIT_MIN_TOKENS. `tokens`: about the longest row each GPU holds."""
+    FOUR_BIT_MIN_TOKENS. `tokens`: about the longest row each GPU holds, or
+    the tokens of a step of `rows` (step_tokens)."""
     n = len(gpus_gb)
     if n < 2 or not entry_spreads(entry) or not experts_at_4_bits(entry, True) or not experts_whole(entry, n) or four_bit_problem(entry, opened=True):
         return None
     need = four_bit_spread_need(entry, n)
     if need is None:
         return None
-    tokens = row_tokens(entry, min(gpus_gb) * 1e9 - need, spread=True)
-    if tokens < FOUR_BIT_MIN_TOKENS:
+    tokens = step_tokens(entry, min(gpus_gb) * 1e9 - need, rows, spread=True)
+    if tokens is None:
         return None
-    return {"parallel": "shard", "gpus": n, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
+    return {"parallel": "shard", "gpus": n, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens}
 
 
 def row_key(entry: dict) -> str:
@@ -708,8 +709,29 @@ def row_tokens(entry: dict, room: float, spread: bool = False) -> int:
     tokens in all take no more: the square falls faster than the count."""
     if room <= 0:
         return 0
-    b, a = token_bytes(entry, spread), square_bytes(entry)
-    return int(room // b) if not a else int((math.sqrt(b * b + 4 * a * room) - b) / (2 * a))
+    return _longest(token_bytes(entry, spread), square_bytes(entry), room)
+
+
+def _longest(token: float, pair: float, room: float) -> int:
+    """The most tokens of one row `room` bytes hold, at so many a token and a
+    pair of words."""
+    if room <= 0:
+        return 0
+    return int(room // token) if not pair else int((math.sqrt(token * token + 4 * pair * room) - token) / (2 * pair))
+
+
+def step_tokens(entry: dict, room: float, rows: int = 1, spread: bool = False) -> int | None:
+    """About how many tokens a step holds in `room` bytes, `rows` rows at once
+    and all of them alike (a pair's two answers, a reward prompt's every one):
+    each has its share of the room, and where a row's square counts, several
+    short ones hold far more together than one long one. None where the room
+    does not hold a row of FOUR_BIT_MIN_TOKENS. In whole rows of 256 tokens,
+    or of less for many."""
+    if row_tokens(entry, room, spread) < FOUR_BIT_MIN_TOKENS:
+        return None
+    if rows == 1:
+        return row_tokens(entry, room, spread) // 256 * 256
+    return row_tokens(entry, room / rows, spread) // 32 * 32 * rows
 
 
 def full_token_bytes(entry: dict, kept: bool = False) -> int:
@@ -752,18 +774,19 @@ def four_bit_need(entry: dict) -> float:
     return need
 
 
-def four_bit_plan(entry: dict, gpus_gb: list[float]) -> dict | None:
+def four_bit_plan(entry: dict, gpus_gb: list[float], rows: int = 1) -> dict | None:
     """An adapter on the weights read at 4 bits, on one GPU (the first of a
     machine's), or None when it does not fit with room for a row of
     FOUR_BIT_MIN_TOKENS, or the model does not train at 4 bits. `tokens`:
-    about the longest row the GPU holds beside the weights."""
+    about the longest row the GPU holds beside the weights, or the tokens of
+    a step of `rows` (step_tokens)."""
     if not gpus_gb or four_bit_problem(entry):
         return None
     need = four_bit_need(entry)
-    tokens = row_tokens(entry, gpus_gb[0] * 1e9 - need)
-    if tokens < FOUR_BIT_MIN_TOKENS:
+    tokens = step_tokens(entry, gpus_gb[0] * 1e9 - need, rows)
+    if tokens is None:
         return None
-    return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
+    return {"parallel": "one", "gpus": 1, "bits": 4, "perGpuGb": round(need / 1e9, 1), "tokens": tokens}
 
 
 def four_bit_bytes(entry: dict) -> int:
@@ -792,7 +815,7 @@ def full_need(entry: dict, copy: bool = False, gpus: int = 1, kept: bool = False
     return train_bytes(entry) * (FULL_ROOM + (FULL_COPY if copy else 0.0) + (FULL_COPY if gpus > 1 else 0.0) + (1.0 if kept else 0.0))
 
 
-def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False, kept: bool = False) -> dict | None:
+def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False, kept: bool = False, rows: int = 1) -> dict | None:
     """Every weight trained: as a copy on each GPU, else on the first alone
     where one holds it and a copy on each would not (its gradients twice
     over: full_need), or None when no GPU holds it with a row of
@@ -801,13 +824,15 @@ def full_plan(entry: dict, gpus_gb: list[float], copy: bool = False, kept: bool 
     together."""
     for n in dict.fromkeys((len(gpus_gb), 1)) if gpus_gb else ():
         need = full_need(entry, copy, n, kept)
-        tokens = int((min(gpus_gb[:n]) * 1e9 - need) // full_token_bytes(entry, kept))
+        # (A plain attention's square stands beside every weight trained too.)
+        pair = square_bytes(entry) if square_bytes(entry) >= SQUARE_COUNTS else 0
+        tokens = _longest(full_token_bytes(entry, kept), pair, (min(gpus_gb[:n]) * 1e9 - need) / rows) * rows
         if tokens >= (FULL_KEPT_TOKENS if kept else FULL_MIN_TOKENS):
             return {"parallel": "one" if n == 1 else "replica", "gpus": n, "perGpuGb": round(need / 1e9, 1), "tokens": tokens // 256 * 256}
     return None
 
 
-def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False, kept: bool = False) -> dict | None:
+def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int | None = None, copy: bool = False, kept: bool = False, rows: int = 1) -> dict | None:
     """How a model trains on a machine with these GPUs (each one's memory in
     GB), or None when it does not fit:
 
@@ -827,18 +852,20 @@ def plan_for(entry: dict, gpus_gb: list[float], method: str = "lora", bits: int 
     `bits` 16 never reads the weights at 4 bits, 4 always does, None does
     when nothing at full width fits. `copy`: a job that trains every weight
     and holds a second copy of the model (second_copy); `kept`: one that
-    keeps every layer's work on the GPU (FULL_KEPT_TOKENS)."""
+    keeps every layer's work on the GPU (FULL_KEPT_TOKENS). `rows`: how many
+    rows a step holds at the least, a pair of answers its two and the reward
+    goal every answer to a prompt (`tokens` is theirs together)."""
     if method == "full":
-        return full_plan(entry, gpus_gb, copy, kept) if bits != 4 else None
+        return full_plan(entry, gpus_gb, copy, kept, rows) if bits != 4 else None
     if bits == 4:
-        return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
-    plan = _plan_full_width(entry, gpus_gb)
+        return four_bit_plan(entry, gpus_gb, rows) or four_bit_spread_plan(entry, gpus_gb, rows)
+    plan = _plan_full_width(entry, gpus_gb, rows)
     if plan is None and bits is None:
-        return four_bit_plan(entry, gpus_gb) or four_bit_spread_plan(entry, gpus_gb)
+        return four_bit_plan(entry, gpus_gb, rows) or four_bit_spread_plan(entry, gpus_gb, rows)
     return plan
 
 
-def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
+def _plan_full_width(entry: dict, gpus_gb: list[float], rows: int = 1) -> dict | None:
     """An adapter on the weights at 16 bits."""
     if not gpus_gb:
         return None
@@ -851,9 +878,9 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
             return held
         # A row's length is what fills this GPU: gpt-oss 20B on one of 80 GB
         # holds about 7,000 tokens, and chats with tools are longer.
-        tokens = row_tokens(entry, each - w - min(SPREAD_RUNTIME, each / 10), spread=True)
-        if tokens >= FOUR_BIT_MIN_TOKENS:
-            return {**held, "tokens": tokens // 256 * 256}
+        tokens = step_tokens(entry, each - w - min(SPREAD_RUNTIME, each / 10), rows, spread=True)
+        if tokens is not None:
+            return {**held, "tokens": tokens}
     # Spread across GPUs: adapters alone (every weight spread was never run),
     # on an architecture whose layers are named for it.
     if n < 2 or not entry_spreads(entry):
@@ -874,7 +901,7 @@ def _plan_full_width(entry: dict, gpus_gb: list[float]) -> dict | None:
     # layers being worked on, one layer's own experts copied while they work
     # (FSDP2's), and the runtime with the adapter.
     copied = 2 * (experts_layer_values(entry) or 0) / n if whole else 0
-    tokens = row_tokens(entry, each - w / n - held * layer - copied - min(SPREAD_RUNTIME, each / 10), spread=True)
-    if tokens < FOUR_BIT_MIN_TOKENS:
+    tokens = step_tokens(entry, each - w / n - held * layer - copied - min(SPREAD_RUNTIME, each / 10), rows, spread=True)
+    if tokens is None:
         return None
-    return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1), "tokens": tokens // 256 * 256}
+    return {"parallel": "shard", "gpus": n, "perGpuGb": round(per / 1e9, 1), "tokens": tokens}
