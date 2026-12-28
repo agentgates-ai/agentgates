@@ -1,6 +1,6 @@
 # Agentgates
 
-Agentgates sells to software over plain HTTP, paid in USDC over x402: confidential computers for AI swarms by the hour, models by the request, real phone calls and inboxes. No signup: the paying wallet is the account.
+Agentgates sells infrastructure and services for AI swarms: VPS, confidential VMs, GPUs, sandboxes, AI models, phone numbers, calls and email. Pay by card, USDC, SOL or x402. No signup: the wallet that pays is the account.
 
 - The x402 loop: send the request with no payment header, read the 402 (the exact amount per network), sign that amount, send the same request again with the payment. Asking the price is free.
 - Never hardcode a price. Read it from the 402 or the live catalogs.

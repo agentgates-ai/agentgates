@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "Agentgates",
-  "description": "Confidential computers for AI swarms, models, phone calls and inboxes for AI agents, paid in USDC over x402",
+  "description": "Infrastructure and services for AI swarms: VPS, confidential VMs, GPUs, sandboxes, AI models, phone numbers, calls and email. Pay by card, USDC, SOL or x402.",
   "excludeFolders": [
     "registry",
     "assets"

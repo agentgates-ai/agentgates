@@ -1,7 +1,7 @@
 {
   "name": "agentgates",
-  "version": "1.0.0",
-  "description": "Confidential computers for AI swarms by the hour, models by the request, phone calls and inboxes, paid in USDC over x402. Skills for each, plus the compute and wallet MCP servers.",
+  "version": "1.0.1",
+  "description": "Infrastructure and services for AI swarms: VPS, confidential VMs, GPUs, sandboxes, AI models, phone numbers, calls and email. Pay by card, USDC, SOL or x402. Skills for each, plus the compute and wallet MCP servers.",
   "author": {
     "name": "Agentgates",
     "email": "support@agentgates.ai",

@@ -5,15 +5,15 @@
     "email": "support@agentgates.ai"
   },
   "metadata": {
-    "description": "Agentgates for Claude Code: skills and MCP servers for buying compute, inference, calls and inboxes over x402.",
-    "version": "1.0.0"
+    "description": "Agentgates for Claude Code. Infrastructure and services for AI swarms: VPS, confidential VMs, GPUs, sandboxes, AI models, phone numbers, calls and email. Pay by card, USDC, SOL or x402.",
+    "version": "1.0.1"
   },
   "plugins": [
     {
       "name": "agentgates",
       "source": "./",
-      "description": "Confidential computers for AI swarms by the hour, models by the request, phone calls and inboxes, paid in USDC over x402. Skills for each, plus the compute and wallet MCP servers.",
-      "version": "1.0.0",
+      "description": "Infrastructure and services for AI swarms: VPS, confidential VMs, GPUs, sandboxes, AI models, phone numbers, calls and email. Pay by card, USDC, SOL or x402. Skills for each, plus the compute and wallet MCP servers.",
+      "version": "1.0.1",
       "author": {
         "name": "Agentgates",
         "email": "support@agentgates.ai",
