@@ -1003,5 +1003,46 @@ class PinnedTests(ClusterCase):
             server.server_close()
 
 
+class NetworkName(unittest.TestCase):
+    """The log says which network the machines used, by what NCCL took and not
+    by what it looked at (trainer/run.py network_used, read without PyTorch)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        import re
+
+        tree = ast.parse((HERE.parent / "trainer" / "run.py").read_text("utf-8"))
+        kept = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "network_used"]
+        scope: dict = {"re": re, "Path": Path}
+        exec(compile(ast.Module(kept, []), "run.py", "exec"), scope)  # noqa: S102 - our own file
+        cls.used = staticmethod(scope["network_used"])
+
+    def said(self, *lines: str) -> str | None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "nccl-7.txt").write_text("".join(f"box:7:9 [0] NCCL INFO {x}\n" for x in lines))
+            return self.used(d)
+
+    TCP = "NET/Socket : Using [0]eth1:fd00::2<0>"
+
+    def test_cards_that_are_used(self):
+        ib = "NET/IB : Using [0]mlx5_0:1/IB [1]mlx5_3:1/IB [RO]; OOB ens1:10.0.0.1<0>"
+        for took in ((), ("Using network IB",), ("Using network IBext_v10",), ("Initialized NET plugin IB", "Assigned NET plugin IB to comm")):
+            self.assertEqual(self.said("Bootstrap: Using ens1:10.0.0.1<0>", ib, *took), "InfiniBand or RoCE (mlx5_0, mlx5_3)", took)
+
+    def test_no_card_is_tcp_whatever_the_library_writes(self):
+        empty = "NET/IB : Using [RO]; OOB eth1:fd00::2<0>"
+        for took in ((), ("Using network Socket",), ("Assigned NET plugin Socket to comm",)):
+            for looked in ((), ("NET/IB : No device found.",), ("NET/IB : No device found.", empty)):
+                self.assertEqual(self.said(*looked, self.TCP, *took), "TCP ([0]eth1:fd00::2<0>)", (looked, took))
+
+    def test_cards_there_and_left_alone_are_tcp(self):
+        self.assertEqual(self.said("NET/IB : Using [0]mlx5_0:1/IB [RO]; OOB eth1:10.0.0.1<0>", self.TCP, "Using network Socket"), "TCP ([0]eth1:fd00::2<0>)")
+
+    def test_another_maker_s_and_none(self):
+        self.assertEqual(self.said("Using network AWS Libfabric"), "AWS Libfabric")
+        self.assertIsNone(self.said("Bootstrap: Using ens1:10.0.0.1<0>"))
+
+
 if __name__ == "__main__":
     unittest.main()

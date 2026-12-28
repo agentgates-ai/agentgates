@@ -876,16 +876,24 @@ def alive_while_it_prepares(progress_path: str):
 def network_used(folder: str) -> str | None:
     """Which network NCCL took between the machines, from what it wrote for
     this process (NCCL_DEBUG_FILE, door/cluster.py): InfiniBand or RoCE by
-    its cards, or plain TCP, many times slower."""
+    its cards, or plain TCP, many times slower. "Using network ..." (in newer
+    ones "Assigned NET plugin ... to comm") is its choice. The lines before it are what it looked at: with its InfiniBand
+    libraries there and no card it still writes "NET/IB : Using", the cards
+    left empty (two machines without one, 2026-12-28: called InfiniBand here
+    while every byte went over TCP)."""
     for f in sorted(Path(folder).glob("nccl-*.txt")):
         text = f.read_text("utf-8", "replace")
-        ib = re.search(r"NET/IB\s*:\s*Using (.{3,200})", text)
-        if ib:
-            cards = sorted(set(re.findall(r"\[\d+\]([\w.-]+):", ib.group(1))))
-            return f"InfiniBand or RoCE ({', '.join(cards[:8]) or 'its cards'})"
+        ib = re.search(r"NET/IB\S*\s*:\s*Using (.{3,200})", text)
+        cards = sorted(set(re.findall(r"\[\d+\]([\w.-]+):", ib.group(1).split("; OOB")[0]))) if ib else []
         tcp = re.search(r"NET/Socket\s*:\s*Using (.{3,120})", text)
-        if tcp:
-            return f"TCP ({' '.join(tcp.group(1).split())[:80]})"
+        took = re.search(r"Using network (\S.{0,60})|Assigned NET plugin (\S+) to comm", text)
+        name = (took.group(1) or took.group(2)).strip() if took else "IB" if cards else "Socket" if tcp else ""
+        if name.upper().startswith("IB"):
+            return f"InfiniBand or RoCE ({', '.join(cards[:8]) or name})"
+        if name == "Socket":
+            return f"TCP ({' '.join(tcp.group(1).split())[:80]})" if tcp else "TCP"
+        if name:
+            return name
     return None
 
 
