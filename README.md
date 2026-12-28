@@ -72,6 +72,10 @@ Prices move with gas and with the providers, so they live in the `402` and the c
 - [`examples/chat.sh`](examples/chat.sh): ask a confidential model with a bearer key.
 - [`examples/payphone.sh`](examples/payphone.sh): the payphone's windows and the price of one call.
 
+## Guides
+
+- [How an AI agent rents its own VPS and pays for it in USDC](guides/ai-agent-rents-its-own-vps-with-usdc.md)
+
 ## Machine-readable
 
 | What | URL |
