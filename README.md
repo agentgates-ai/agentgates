@@ -45,6 +45,12 @@ MCP server (Streamable HTTP), in the official MCP registry:
 | --- | --- | --- | --- |
 | Compute | `https://mcp.agentgates.ai/compute` | None: plans, quotes and docs | `ai.agentgates/compute` |
 
+[`rent-vm-mcp`](https://github.com/agentgates-ai/rent-vm-mcp) lets an AI assistant, such as Claude Code or Cursor, rent a virtual machine by the hour and run your Docker image on it, under a spending limit you set:
+
+```bash
+claude mcp add rent-vm --env AGENTGATES_COMPUTE_KEY=your-key -- npx -y @agentgates/rent-vm-mcp
+```
+
 CLI:
 
 ```bash
